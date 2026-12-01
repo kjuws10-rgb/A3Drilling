@@ -94,45 +94,62 @@
                         <Setter Property="Foreground" Value="{DynamicResource TextInvertedBrush}" />
                         <Setter Property="FontSize" Value="12" />
                         <Setter Property="FontWeight" Value="SemiBold" />
-                        <Setter Property="Padding" Value="10,0" />
+                        <Setter Property="Padding" Value="4,0" />
+                        <Setter Property="HorizontalContentAlignment" Value="Center" />
+                        <Setter Property="VerticalContentAlignment" Value="Center" />
                         <Setter Property="BorderBrush" Value="{DynamicResource PanelBorderBrush}" />
                     </Style>
                     <Style TargetType="DataGridCell">
                         <Setter Property="Background" Value="{DynamicResource PanelBackgroundBrush}" />
                         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
                         <Setter Property="BorderBrush" Value="{DynamicResource PanelBorderBrush}" />
-                        <Setter Property="Padding" Value="8,0" />
+                        <Setter Property="Padding" Value="4,0" />
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                         <Setter Property="VerticalContentAlignment" Value="Center" />
+                    </Style>
+                    <Style x:Key="CenteredStatusCellText" TargetType="TextBlock">
+                        <Setter Property="HorizontalAlignment" Value="Stretch" />
+                        <Setter Property="VerticalAlignment" Value="Center" />
+                        <Setter Property="TextAlignment" Value="Center" />
+                        <Setter Property="TextTrimming" Value="CharacterEllipsis" />
                     </Style>
                 </DataGrid.Resources>
                 <DataGrid.Columns>
                     <DataGridTextColumn Header="No."
                                         Binding="{Binding No}"
-                                        Width="64" />
+                                        ElementStyle="{StaticResource CenteredStatusCellText}"
+                                        Width="50" />
                     <DataGridTextColumn Header="Nick Name"
                                         Binding="{Binding NickName}"
-                                        Width="150" />
+                                        ElementStyle="{StaticResource CenteredStatusCellText}"
+                                        Width="130" />
                     <DataGridTextColumn Header="Type"
                                         Binding="{Binding InterfaceType}"
-                                        Width="120" />
+                                        ElementStyle="{StaticResource CenteredStatusCellText}"
+                                        Width="95" />
                     <DataGridTemplateColumn Header="State"
-                                            Width="Auto"
-                                            MinWidth="130">
+                                            Width="116">
                         <DataGridTemplateColumn.CellTemplate>
                             <DataTemplate>
                                 <TextBlock Text="{Binding State}"
                                            Foreground="{Binding StateBrush}"
                                            FontWeight="SemiBold"
-                                           VerticalAlignment="Center" />
+                                           HorizontalAlignment="Stretch"
+                                           VerticalAlignment="Center"
+                                           TextAlignment="Center"
+                                           TextTrimming="CharacterEllipsis" />
                             </DataTemplate>
                         </DataGridTemplateColumn.CellTemplate>
                     </DataGridTemplateColumn>
                     <DataGridTextColumn Header="Endpoint"
                                         Binding="{Binding Endpoint}"
+                                        ElementStyle="{StaticResource CenteredStatusCellText}"
+                                        MinWidth="110"
                                         Width="*" />
                     <DataGridTextColumn Header="Last Changed"
                                         Binding="{Binding LastChangedText}"
-                                        Width="150" />
+                                        ElementStyle="{StaticResource CenteredStatusCellText}"
+                                        Width="142" />
                 </DataGrid.Columns>
             </DataGrid>
 

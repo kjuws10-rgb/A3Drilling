@@ -18,6 +18,8 @@
             "INSPECTION_METHOD", 
             "RUN_TYPE",
             "RESULT_STATUS", 
+            "STAGE_SIMULATION",
+            "VISION_SIMULATION",
             "TOTAL_COUNT", 
             "RULE", 
             "RULE_SCOPE", 
@@ -81,8 +83,14 @@
 
             var fullPath = Path.GetFullPath(path);
             var metadataRow = sourceRows[0];
+            if (sourceRows.Select(row => ReadFirstText(row, "GLASS_ID", "GLASS_NAME")).Distinct(StringComparer.OrdinalIgnoreCase).Count() != 1
+                || sourceRows.Select(row => ReadOptionalDouble(row, "SHIFT_OFFSET_X")).Distinct().Count() != 1
+                || sourceRows.Select(row => ReadOptionalDouble(row, "SHIFT_OFFSET_Y")).Distinct().Count() != 1)
+                throw new InvalidDataException("Review Result의 기판/Shift 기준이 행마다 다릅니다. 혼합 결과를 표시·적용하지 않습니다.");
             return Task.FromResult(new ST_REVIEW_RESULT_FILE_DATA(fullPath, Path.GetFileName(fullPath), recipeIds[0], rows.Max(row => row.SavedAt), rows)
             {
+                IsStageSimulation = ReadConsistentMode(sourceRows, "STAGE_SIMULATION", "StageSimulation"),
+                IsVisionSimulation = ReadConsistentMode(sourceRows, "VISION_SIMULATION", "VisionSimulation"),
                 GlassId = ReadFirstText(metadataRow, "GLASS_ID", "GLASS_NAME"),
                 InspectionMethod = ReadFirstText(metadataRow, "INSPECTION_METHOD", "METHOD"),
                 RunType = ReadFirstText(metadataRow, "RUN_TYPE", "ORIGIN"),
@@ -100,6 +108,14 @@
                 ShiftOffsetX = ReadOptionalDouble(metadataRow, "SHIFT_OFFSET_X"),
                 ShiftOffsetY = ReadOptionalDouble(metadataRow, "SHIFT_OFFSET_Y")
             });
+        }
+
+        private static bool? ReadConsistentMode(IEnumerable<IReadOnlyDictionary<string, string>> rows, params string[] names)
+        {
+            static bool? Parse(string value) => value.Trim().ToUpperInvariant() switch
+            { "ON" or "TRUE" or "1" => true, "OFF" or "FALSE" or "0" => false, _ => null };
+            var values = rows.Select(row => Parse(ReadFirstText(row, names))).Distinct().ToArray();
+            return values.Length == 1 ? values[0] : null;
         }
 
         public override Task Save(ST_REVIEW_RESULT_DATA result, CancellationToken cancellationToken = default)
@@ -124,9 +140,7 @@
             _lastSavedPath = null;
             if (string.IsNullOrWhiteSpace(result.TargetFilePath))
             {
-                var resultType = result.Plan.ResultType.Equals("ONE_LINE", StringComparison.OrdinalIgnoreCase)
-                    ? "ONE_LINE"
-                    : "ALL_SHOT";
+                var resultType = CReviewResultCategory.Manual(result.Plan.ResultType) ?? "ALL_SHOT";
                 var directory = ManualDirectory(result.Plan.RecipeId, resultType);
                 _lastSavedPath = WriteUniqueCsv(directory, ResultFileStem(result.GlassId, result.SavedAt), Headers, rows.Select(point => ToRow(result, point, metadata)), cancellationToken);
             }
@@ -183,6 +197,17 @@
                 cancellationToken);
         }
 
+        public override Task<string> SaveJudgeRevision(
+            ST_REVIEW_RESULT_FILE_DATA source, IReadOnlyList<ST_REVIEW_RESULT_JUDGE_UPDATE> updates,
+            DateTimeOffset savedAt, CancellationToken cancellationToken = default)
+        {
+            // 공통 수정본 저장 경로를 쓰되, 판정 전용 수정에서는 좌표 열에 쓰지 않는다.
+            var revisions = updates.Select(update => new ST_REVIEW_REINSPECTION_UPDATE(
+                update.CellNo, update.ShotKey, update.ShotName, update.SourceBeamNo, update.SourceBeamNo,
+                0, 0, 0, 0, update.Judge)).ToArray();
+            return SaveRevision(source, revisions, savedAt, "EDIT", ApplyJudgeResultUpdate, cancellationToken);
+        }
+
         private Task<string> SaveRevision(
             ST_REVIEW_RESULT_FILE_DATA source,
             IReadOnlyList<ST_REVIEW_REINSPECTION_UPDATE> updates,
@@ -218,6 +243,26 @@
                 throw new InvalidOperationException("BEAM INSPECTION 결과는 결과 갱신 파일로 저장할 수 없습니다.");
             }
 
+            var addBeamColumn = revisionType == "REINSP" && !headerSet.Contains("BEAM_NO")
+                && updates.Any(update => update.BeamNo != update.SourceBeamNo);
+            if (addBeamColumn)
+            {
+                headers = headers.Append("BEAM_NO").ToArray();
+                headerSet.Add("BEAM_NO");
+            }
+
+            if (revisionType == "REINSP")
+            {
+                AddModeColumn("STAGE_SIMULATION", "StageSimulation", updates.Any(update => update.IsStageSimulation.HasValue));
+                AddModeColumn("VISION_SIMULATION", "VisionSimulation", updates.Any(update => update.IsVisionSimulation.HasValue));
+            }
+
+            void AddModeColumn(string name, string legacyName, bool hasNewValue)
+            {
+                if (!hasNewValue || headerSet.Contains(legacyName) || !headerSet.Add(name)) return;
+                headers = headers.Append(name).ToArray();
+            }
+
             var rows = CCsvParser.Read(sourcePath)
                 .Select(row => new Dictionary<string, string>(row, StringComparer.OrdinalIgnoreCase))
                 .ToArray();
@@ -229,6 +274,8 @@
             foreach (var row in rows)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (addBeamColumn)
+                    row["BEAM_NO"] = source.BeamNo.ToString(CultureInfo.InvariantCulture);
                 if (headerSet.Contains("SAVED_AT"))
                 {
                     row["SAVED_AT"] = FormatRevisionSavedAt(row.GetValueOrDefault("SAVED_AT") ?? "", savedAt);
@@ -354,8 +401,18 @@
             IReadOnlySet<string> headers,
             ST_REVIEW_REINSPECTION_UPDATE update)
         {
-            // @상태 [재검사] 측정값 - 다시 측정한 행만 Beam과 X/Y/Judge를 교체하고 RESULT_SOURCE를 MEASURED로 기록한다.
+            // @상태 [재검사] 측정값 - 다시 측정한 행에만 실제 장치 모드와 측정값을 기록한다.
             SetIfPresent(row, headers, "BEAM_NO", update.BeamNo.ToString(CultureInfo.InvariantCulture));
+            if (update.IsStageSimulation is bool stage)
+            {
+                SetIfPresent(row, headers, "STAGE_SIMULATION", stage ? "ON" : "OFF");
+                SetIfPresent(row, headers, "StageSimulation", stage ? "ON" : "OFF");
+            }
+            if (update.IsVisionSimulation is bool vision)
+            {
+                SetIfPresent(row, headers, "VISION_SIMULATION", vision ? "ON" : "OFF");
+                SetIfPresent(row, headers, "VisionSimulation", vision ? "ON" : "OFF");
+            }
 
             var hasCoordinates = false;
             hasCoordinates |= SetCoordinatePair(row, headers, "RECV_TARGET_MINUS_HOLE_X", "RECV_TARGET_MINUS_HOLE_Y", update.RawResultX, update.RawResultY);
@@ -372,7 +429,7 @@
             SetIfPresent(row, headers, "STATE", update.Judge.ToUpperInvariant());
             SetIfPresent(row, headers, "RESULT_SOURCE", "MEASURED");
             SetIfPresent(row, headers, "VISION_RESULT_CODE", "");
-            SetIfPresent(row, headers, "NG_REASON", update.Judge.Equals("NG", StringComparison.OrdinalIgnoreCase) ? CReviewNgReasons.Reinspection : "");
+            SetIfPresent(row, headers, "NG_REASON", update.Judge.Equals("NG", StringComparison.OrdinalIgnoreCase) ? update.NgReason ?? CReviewNgReasons.Reinspection : "");
         }
 
         private static void ApplyEditedResultUpdate(
@@ -396,10 +453,20 @@
                 throw new InvalidDataException("BASE 검사 결과 파일에 수정 가능한 X/Y 결과 열이 없습니다.");
             }
 
-            SetIfPresent(row, headers, "JUDGE", update.Judge.ToUpperInvariant());
-            SetIfPresent(row, headers, "STATE", update.Judge.ToUpperInvariant());
-            SetIfPresent(row, headers, "RESULT_SOURCE", "EDITED");
+            ApplyJudgeResultUpdate(row, headers, update);
             SetIfPresent(row, headers, "VISION_RESULT_CODE", "");
+        }
+
+        private static void ApplyJudgeResultUpdate(
+            IDictionary<string, string> row, IReadOnlySet<string> headers, ST_REVIEW_REINSPECTION_UPDATE update)
+        {
+            if (!headers.Contains("JUDGE") && !headers.Contains("STATE") && !headers.Contains("GROUP_JUDGE"))
+                throw new InvalidDataException("BASE 검사 결과 파일에 수정 가능한 판정 열이 없습니다.");
+            var judge = update.Judge.ToUpperInvariant();
+            SetIfPresent(row, headers, "JUDGE", judge);
+            SetIfPresent(row, headers, "STATE", judge);
+            SetIfPresent(row, headers, "GROUP_JUDGE", judge);
+            SetIfPresent(row, headers, "RESULT_SOURCE", "EDITED");
             SetIfPresent(row, headers, "NG_REASON", update.Judge.Equals("NG", StringComparison.OrdinalIgnoreCase) ? "RESULT_EDIT" : "");
         }
 
@@ -518,6 +585,8 @@
                 GroupRow = ReadOneBasedIndex(row, "INDEX_Y", "ROW"),
                 DesignX = ReadOptionalNullableFiniteDouble(row, "DESIGN_X"),
                 DesignY = ReadOptionalNullableFiniteDouble(row, "DESIGN_Y"),
+                DesignXStoredAtMicrometerPrecision = HasThreeDecimalPlaces(CCsvParser.Get(row, "DESIGN_X")),
+                DesignYStoredAtMicrometerPrecision = HasThreeDecimalPlaces(CCsvParser.Get(row, "DESIGN_Y")),
                 ResultSource = CCsvParser.Get(row, "RESULT_SOURCE").Trim().ToUpperInvariant(),
                 VisionResultCode = ReadOptionalNullableInt(row, "VISION_RESULT_CODE"),
                 NgReason = CCsvParser.Get(row, "NG_REASON").Trim().ToUpperInvariant()
@@ -541,6 +610,8 @@
                 ["INSPECTION_METHOD"] = result.InspectionMethod,
                 ["RUN_TYPE"] = plan.ResultType,
                 ["RESULT_STATUS"] = NormalizeResultStatus(result.ResultStatus),
+                ["STAGE_SIMULATION"] = result.IsStageSimulation.HasValue ? result.IsStageSimulation.Value ? "ON" : "OFF" : "",
+                ["VISION_SIMULATION"] = result.IsVisionSimulation.HasValue ? result.IsVisionSimulation.Value ? "ON" : "OFF" : "",
                 ["TOTAL_COUNT"] = Math.Max(result.TotalCount, plan.ReviewPoints.Count).ToString(CultureInfo.InvariantCulture),
                 ["RULE"] = metadata.Rule,
                 ["RULE_SCOPE"] = metadata.RuleScope,
@@ -692,6 +763,14 @@
             return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value)
                 ? value
                 : null;
+        }
+
+        private static bool HasThreeDecimalPlaces(string value)
+        {
+            var text = value.AsSpan().Trim();
+            var dot = text.IndexOf('.');
+            return dot >= 0 && text.Length == dot + 4
+                && char.IsAsciiDigit(text[^1]) && char.IsAsciiDigit(text[^2]) && char.IsAsciiDigit(text[^3]);
         }
 
         private static string NormalizeResultStatus(string? resultStatus)
@@ -1044,7 +1123,7 @@
                     ["RECIPE_ID"] = data.Plan.RecipeId,
                     ["GLASS_ID"] = string.IsNullOrWhiteSpace(data.GlassId) ? "UNLINKED" : data.GlassId,
                     ["RESULT_STATUS"] = "COMPLETED",
-                    ["RUN_TYPE"] = "MANUAL",
+                    ["RUN_TYPE"] = "ONE_SHOT",
                     ["METHOD"] = data.Method.ToString().ToUpperInvariant(),
                     ["ACTION"] = data.Action.ToString().ToUpperInvariant(),
                     ["TOTAL_COUNT"] = "1",
@@ -1077,7 +1156,7 @@
                     ["JUDGE"] = point.Judge
                 }
             ];
-            var path = WriteUniqueCsv(ManualDirectory(data.Plan.RecipeId, "ONE_SHOT"), ResultFileStem(data.GlassId, data.SavedAt), headers, rows, cancellationToken);
+            var path = WriteUniqueCsv(ManualDirectory(data.Plan.RecipeId, "SELECT"), ResultFileStem(data.GlassId, data.SavedAt), headers, rows, cancellationToken);
             _lastSavedPath = path;
             return Task.FromResult(path);
         }

@@ -16,7 +16,7 @@
     using System.Windows.Threading;
     using System.ComponentModel;
 
-    public sealed partial class CMenuReview : CMenuBase
+    public sealed partial class CMenuReview : CMenuBase, Drilling.UI.Views.ISampleInspectionPreviewProvider
     {
 #region 공유 상태·초기값
         private ST_BEAM_INSPECTION_SNAPSHOT? _beamInspectionSnapshot;
@@ -836,6 +836,11 @@
             _fineLineCount = count;
             _lastCorrectionRulePlan = null;
             RefreshSampleRuleUi();
+        }
+
+        internal void EnsureBeamInspectionMode()
+        {
+            if (!IsBeamInspectionMode) SelectMode("BEAM INSPECTION");
         }
 
         private void SelectMode(object? parameter)
@@ -1814,7 +1819,7 @@
         {
             get
             {
-                return _oneShotRunning || _isStartRequestPending || _reviewManager.SequenceState is EN_REVIEW_SEQUENCE_STATE.Running or EN_REVIEW_SEQUENCE_STATE.Stopping;
+                return IsSampleReviewActive || _oneShotRunning || _isStartRequestPending || _reviewManager.SequenceState is EN_REVIEW_SEQUENCE_STATE.Running or EN_REVIEW_SEQUENCE_STATE.Stopping;
             }
         }
 
@@ -1833,7 +1838,7 @@
                 // Only this menu's operation owns its navigation lock. AUTO or
                 // Correction may use the shared manager while this menu is idle.
                 var cancellation = _oneShotRunning ? _oneShotCancellation : _beamInspectionCancellation ?? _reviewCancellation;
-                return (_oneShotRunning || _isStartRequestPending) && cancellation?.IsCancellationRequested != true;
+                return IsSampleReviewActive || ((_oneShotRunning || _isStartRequestPending) && cancellation?.IsCancellationRequested != true);
             }
         }
 
@@ -2484,6 +2489,11 @@
 
         public override Task StopForHeavyAlarm()
         {
+            if (IsSampleReviewActive)
+            {
+                StopSampleReview();
+                return Task.CompletedTask;
+            }
             _oneShotCancellation?.Cancel();
             _beamInspectionCancellation?.Cancel();
             _reviewCancellation?.Cancel();
@@ -2563,6 +2573,8 @@
 
         private void RequestReviewStop(Func<string, string, bool>? confirm = null)
         {
+            if (IsSampleReviewActive)
+                return;
             if (!StopCommand.CanExecute(null))
                 return;
             if (IsAllShotStyleReviewMode || IsBeamInspectionMode)

@@ -64,15 +64,25 @@
                        FontSize="18"
                        FontWeight="SemiBold" />
 
-            <TextBox x:Name="ValueTextBox"
-                     Grid.Row="1"
-                     Height="52"
-                     Margin="0,12,0,8"
-                     Padding="12,8"
-                     FontSize="21"
-                     IsReadOnly="False"
-                     PreviewTextInput="ValueTextBoxPreviewTextInput"
-                     VerticalContentAlignment="Center" />
+            <Grid Grid.Row="1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition x:Name="SecondInputColumn" Width="0" />
+                </Grid.ColumnDefinitions>
+                <StackPanel x:Name="FirstInputPanel">
+                    <Label x:Name="XLabel" Content="X (mm)" Target="{Binding ElementName=ValueTextBox}"
+                           Margin="0,8,0,0" Padding="0" Visibility="Collapsed" />
+                    <TextBox x:Name="ValueTextBox" Height="52" Margin="0,12,0,8" Padding="12,8"
+                             FontSize="21" VerticalContentAlignment="Center"
+                             PreviewTextInput="ValueTextBoxPreviewTextInput" />
+                </StackPanel>
+                <StackPanel x:Name="SecondInputPanel" Grid.Column="1" Margin="6,0,0,0" Visibility="Collapsed">
+                    <Label Content="Y (mm)" Target="{Binding ElementName=YValueTextBox}" Margin="0,8,0,0" Padding="0" />
+                    <TextBox x:Name="YValueTextBox" Height="52" Margin="0,4,0,8" Padding="12,8"
+                             FontSize="21" VerticalContentAlignment="Center"
+                             PreviewTextInput="ValueTextBoxPreviewTextInput" />
+                </StackPanel>
+            </Grid>
 
             <TextBlock x:Name="RangeText"
                        Grid.Row="2"

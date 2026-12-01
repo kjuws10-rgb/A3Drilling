@@ -1,4 +1,4 @@
-﻿namespace Drilling.UI.Menu.Menus
+namespace Drilling.UI.Menu.Menus
 {
     using Drilling.Common.Interface;
     using System.Globalization;
@@ -97,6 +97,11 @@
         private bool _isMelsecWriteUnlocked;
         private bool _liveRefreshRunning;
         private int? _lastLiveRefreshHash;
+        private bool _coordinateReviewOffsetRefreshRunning;
+        private string _coordinateReviewOffsetVersion = "";
+        private string _coordinateReviewOffsetError = "";
+        private string _coordinateReviewSavedInfo = "";
+        private string _coordinateReviewSavedToolTip = "";
         private static readonly string[] MonitorTabs = ["PRODUCT", "LASER", "ATTENUATOR", "BET", "MELSEC", "XPS", "PICO MOTOR", "COORDINATE VIEWER", "LOG VIEWER"];
         private static readonly string[] HomeTypeOptions = ["1: Current Position as HOME", "4: Negative End Limit as HOME", "5: End Run Offset Init (Service)"];
         public IReadOnlyList<ST_SCREEN_SECTION> DeviceTabs { get; private set; } = [];
@@ -166,6 +171,11 @@
         public string CoordinateShotCoordinateSummary { get; private set; } = "Select a cell to view all shot coordinates.";
         public string CoordinateGlassPreviewSummary { get; private set; } = "0 Cells / 0 Shot Centers";
         public string CoordinateCalculationSummary { get; private set; } = "Select a cell and shot.";
+        public string CoordinateReviewSavedInfoText => string.IsNullOrEmpty(_coordinateReviewOffsetError)
+            ? _coordinateReviewSavedInfo ?? ""
+            : "CSV 갱신 실패 · 이전 표시값 유지\n" + (_coordinateReviewSavedInfo ?? "");
+        public string CoordinateReviewSavedInfoToolTip => (_coordinateReviewSavedToolTip ?? "")
+            + (string.IsNullOrEmpty(_coordinateReviewOffsetError) ? "" : "\n갱신 오류: " + _coordinateReviewOffsetError);
         public ImageSource? CoordinateOffsetPreviewImage { get; private set; }
         public string CoordinateOffsetPreviewSummary { get; private set; } = "Select a shot to compare its basis position.";
         public string CoordinateOffsetPreviewMinimumText
@@ -906,10 +916,10 @@
                     return Task.CompletedTask;
                 }
 
-                if (selectedTab is "COORDINATE VIEWER" or "LOG VIEWER")
-                {
+                if (selectedTab == "COORDINATE VIEWER")
+                    return RefreshCoordinateReviewOffsets(cancellationToken);
+                if (selectedTab == "LOG VIEWER")
                     return Task.CompletedTask;
-                }
 
                 if (OperationFields.Count > 0)
                 {
@@ -1045,6 +1055,61 @@
 
             return Task.CompletedTask;
         }
+
+        // The coordinate viewer is mostly static. Poll the authoritative Review file version,
+        // and rebuild only when that model's saved offset changes (including Undo/Redo/Init).
+        // Never write Recipe parameters or issue a device operation from this display refresh.
+        private async Task RefreshCoordinateReviewOffsets(CancellationToken token)
+        {
+            if (_coordinateReviewOffsetRefreshRunning) return;
+            var selectedRecipe = (_selectedRecipeIdProvider() ?? "").Trim();
+            _coordinateReviewOffsetRefreshRunning = true;
+            bool StillSelected() => NormalizeMonitorScreenTab(_selectedTabAccessor()) == "COORDINATE VIEWER"
+                && selectedRecipe.Equals((_selectedRecipeIdProvider() ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
+            try
+            {
+                var recipe = await LoadSelectedCoordinateRecipe(token);
+                if (recipe is null)
+                {
+                    if (StillSelected() && _coordinateReviewOffsetVersion != UnavailableCoordinateRecipeVersion(selectedRecipe))
+                        await _refreshCurrentScreen();
+                    return;
+                }
+                var saved = await Task.Run(() => _reviewOffsetFile.LoadLatest(recipe.Id, token), token);
+                token.ThrowIfCancellationRequested();
+                if (!StillSelected()) return;
+                var version = CoordinateReviewOffsetVersion(recipe.Id, saved);
+                if (version != _coordinateReviewOffsetVersion)
+                    await _refreshCurrentScreen();
+                if (!StillSelected()) return;
+                // A successful unchanged read ends an earlier error episode as well.
+                _coordinateReviewOffsetError = "";
+                NotifyCoordinateReviewSavedInfo();
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception error)
+            {
+                // An old model/tab's delayed failure must not label the new selection as stale.
+                if (!StillSelected()) return;
+                if (_coordinateReviewOffsetError != error.Message)
+                    _setStatusMessage("Review Offset 화면 갱신 실패: " + error.Message);
+                _coordinateReviewOffsetError = error.Message;
+                NotifyCoordinateReviewSavedInfo();
+            }
+            finally { _coordinateReviewOffsetRefreshRunning = false; }
+        }
+
+        private void NotifyCoordinateReviewSavedInfo()
+        {
+            OnPropertyChanged(nameof(CoordinateReviewSavedInfoText));
+            OnPropertyChanged(nameof(CoordinateReviewSavedInfoToolTip));
+        }
+
+        private static string UnavailableCoordinateRecipeVersion(string selectedRecipe)
+            => "UNAVAILABLE|" + selectedRecipe.Trim().ToUpperInvariant();
+
+        internal static string CoordinateReviewOffsetVersion(string recipeId, ST_REVIEW_OFFSET_FILE_DATA file)
+            => CReviewOffsetDisplaySnapshot.GetRevisionIdentity(recipeId, file);
 
         private int CreateLiveRefreshHash(string selectedTab, ST_MONITOR_STATUS_SNAPSHOT monitorSnapshot)
         {
@@ -3103,39 +3168,29 @@
 
         private async Task<ST_MONITOR_COORDINATE_VIEWER_DATA> BuildCoordinateViewerData(CancellationToken cancellationToken)
         {
-            var recipe = await LoadSelectedCoordinateRecipe(cancellationToken);
+            var requestedSelection = (_selectedRecipeIdProvider() ?? "").Trim();
+            bool SameSelection() => requestedSelection.Equals((_selectedRecipeIdProvider() ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
+            ST_MONITOR_COORDINATE_VIEWER_DATA SelectionChanged() => BuildUnavailableCoordinateViewerData(
+                (_selectedRecipeIdProvider() ?? "").Trim(), selectionChanged: true);
+            ST_RECIPE_DEFINITION? recipe;
+            try { recipe = await LoadSelectedCoordinateRecipe(cancellationToken); }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested && !SameSelection()) { return SelectionChanged(); }
+            if (!SameSelection()) return SelectionChanged();
             var settings = new List<ST_SYSTEM_PARAMETER>();
             settings.AddRange(_settingManager.LoadSection(EN_SETTING_TAB.Option, cancellationToken));
             settings.AddRange(_settingManager.LoadSection(EN_SETTING_TAB.Motor, cancellationToken));
             var basis = NormalizeCoordinateBasis(_coordinateBasis);
             _coordinateBasis = string.IsNullOrWhiteSpace(basis) ? "DESIGN" : basis;
-            if (recipe is null)
-            {
-                return new ST_MONITOR_COORDINATE_VIEWER_DATA(
-                    CreateCoordinateBasisOptions(_coordinateBasis), 
-                    [new("RECIPE", "SELECTED", "Recipe", "-", "", "No recipe is loaded.")], 
-                    null, 
-                    [], 
-                    [], 
-                    null, 
-                    680.0, 
-                    420.0, 
-                    [], 
-                    [],
-                    null,
-                    "0 Cells / 0 Shot Centers", 
-                    "Select a cell and shot.", 
-                    "Select a cell to view all shot coordinates.",
-                    "Select a shot to compare its basis position.",
-                    "-", 
-                    GetCoordinateBasisName(_coordinateBasis), 
-                    GetCoordinateBasisDescription(_coordinateBasis)
-                );
-            }
+            if (recipe is null) return BuildUnavailableCoordinateViewerData(requestedSelection);
 
             var parameterMap = BuildCoordinateParameterMap(recipe, settings);
-            var reviewOffsetFile = await _reviewOffsetFile.LoadLatest(recipe.Id, cancellationToken);
-            CMenuCorrection.ApplyReviewOffsetsToOutputViewerParameters(parameterMap, reviewOffsetFile);
+            ST_REVIEW_OFFSET_FILE_DATA reviewOffsetFile;
+            try { reviewOffsetFile = await _reviewOffsetFile.LoadLatest(recipe.Id, cancellationToken); }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested && !SameSelection()) { return SelectionChanged(); }
+            if (!SameSelection()) return SelectionChanged();
+            // The latest model file is authoritative. Validate its model and rows before drawing;
+            // never let Recipe/Setting preview values become a second Review Offset store.
+            parameterMap = CReviewOffsetDisplaySnapshot.Create(recipe.Id, reviewOffsetFile).ApplyToCopy(parameterMap);
             var recipeCellCount = Math.Max(CCellPatternCalculator.MinCellCount, ReadCoordinateInt(parameterMap, CCellPatternCalculator.MinCellCount, "MAX_CELL_NUMBER"));
             if (_coordinateIsCellDetailVisible)
             {
@@ -3302,6 +3357,10 @@
                 parameterMap,
                 cellCount,
                 currentCellNo);
+            if (!SameSelection()) return SelectionChanged();
+            _coordinateReviewOffsetVersion = CoordinateReviewOffsetVersion(recipe.Id, reviewOffsetFile);
+            _coordinateReviewOffsetError = "";
+            var reviewInfo = BuildCoordinateReviewSavedInfo(recipe, reviewOffsetFile, selectedShot, parameterMap);
             return new ST_MONITOR_COORDINATE_VIEWER_DATA(
                 CreateCoordinateBasisOptions(_coordinateBasis), 
                 valueRows, 
@@ -3321,7 +3380,25 @@
                 $"{recipe.Id} / {recipe.Name}", 
                 GetCoordinateBasisName(_coordinateBasis), 
                 GetCoordinateBasisDescription(_coordinateBasis)
-            );
+            ) { ReviewSavedInfoText = reviewInfo.Text, ReviewSavedInfoToolTip = reviewInfo.ToolTip };
+        }
+
+        private ST_MONITOR_COORDINATE_VIEWER_DATA BuildUnavailableCoordinateViewerData(string requested, bool selectionChanged = false)
+        {
+            _coordinateReviewOffsetVersion = selectionChanged ? "" : UnavailableCoordinateRecipeVersion(requested);
+            _coordinateReviewOffsetError = "";
+            var info = selectionChanged ? "모델 전환 중 · 이전 모델의 CSV를 표시하지 않습니다. 다음 갱신에서 다시 확인합니다."
+                : requested.Length == 0 ? "선택된 모델 없음 · 저장 CSV를 연결하지 않았습니다."
+                : $"선택 모델 {requested}을 찾을 수 없습니다 · 다른 모델의 CSV를 연결하지 않았습니다.";
+            return ST_MONITOR_COORDINATE_VIEWER_DATA.Empty with
+            {
+                BasisOptions = CreateCoordinateBasisOptions(_coordinateBasis),
+                ValueRows = [new("RECIPE", "SELECTED", "Recipe", "-", "", info)],
+                BasisName = GetCoordinateBasisName(_coordinateBasis),
+                BasisDescription = GetCoordinateBasisDescription(_coordinateBasis),
+                ReviewSavedInfoText = info,
+                ReviewSavedInfoToolTip = "현재 선택: " + requested + "\n현재 선택 모델을 다시 확인하세요. 이전 모델의 저장값은 표시하지 않습니다."
+            };
         }
 
         private async Task<ST_RECIPE_DEFINITION?> LoadSelectedCoordinateRecipe(CancellationToken cancellationToken)
@@ -3338,7 +3415,9 @@
                 return recipe.Name.Equals(selectedRecipeId, StringComparison.OrdinalIgnoreCase);
             }
 
-            return recipes.FirstOrDefault(MatchesItem) ?? recipes.FirstOrDefault(MatchesItem2) ?? recipes.FirstOrDefault();
+            // An explicit missing selection must not borrow the first model's CSV.
+            return recipes.FirstOrDefault(MatchesItem) ?? recipes.FirstOrDefault(MatchesItem2)
+                ?? (selectedRecipeId.Length == 0 ? recipes.FirstOrDefault() : null);
         }
 
         private static Dictionary<string, string> BuildCoordinateParameterMap(ST_RECIPE_DEFINITION recipe, IReadOnlyList<ST_SYSTEM_PARAMETER> settings)
@@ -3468,7 +3547,7 @@
                 return[new("CALC", "SELECTED SHOT", "Review X", FormatCoordinateValue(reviewPosition.CameraX), "mm", "CALC_REVIEW_CAMERA_X"), new("CALC", "SELECTED SHOT", "Stage Y", FormatCoordinateValue(reviewPosition.StageY), "mm", "CALC_REVIEW_STAGE_Y")];
             }
 
-            return[new("CALC", "SELECTED SHOT", "Design X", FormatCoordinateValue(GetOffsetAppliedDesignPosition(point).X), "mm", "CALC_DESIGN_X"), new("CALC", "SELECTED SHOT", "Design Y", FormatCoordinateValue(GetOffsetAppliedDesignPosition(point).Y), "mm", "CALC_DESIGN_Y")];
+            return[new("CALC", "SELECTED SHOT", "Design X", FormatCoordinateValue(GetOffsetAppliedDesignPosition(point, parameters).X), "mm", "CALC_DESIGN_X"), new("CALC", "SELECTED SHOT", "Design Y", FormatCoordinateValue(GetOffsetAppliedDesignPosition(point, parameters).Y), "mm", "CALC_DESIGN_Y")];
         }
 
         private ST_MONITOR_COORDINATE_CALCULATION_RESULT BuildCoordinateCalculationRows(
@@ -3498,7 +3577,7 @@
                 ("RECIPE", "RECIPE OFFSET", recipeDesignOffset.X, recipeDesignOffset.Y, point.RecipeOffsetX, point.RecipeOffsetY, "Per-shot recipe offset"),
                 ("HEAD_DEFAULT", "HEAD DEFAULT OFFSET", point.HeadDefaultOffsetX, point.HeadDefaultOffsetY, headDefaultScannerOffset.X, headDefaultScannerOffset.Y, "Head installation correction"),
                 ("FIRST_BEAM", "FIRST BEAM OFFSET", point.FirstBeamOffsetX, point.FirstBeamOffsetY, firstBeamScannerOffset.X, firstBeamScannerOffset.Y, "DOE first-beam correction"),
-                ("REVIEW", "REVIEW OFFSET", reviewDesignOffset.X, reviewDesignOffset.Y, point.ReviewOffsetX, point.ReviewOffsetY, "Saved review correction"),
+                ("REVIEW", "REVIEW OFFSET", reviewDesignOffset.X, reviewDesignOffset.Y, point.ReviewOffsetX, point.ReviewOffsetY, BuildCoordinateReviewOffsetDescription(point, parameters)),
                 ("ALIGN", "ALIGN OFFSET", point.AlignOffsetX, point.AlignOffsetY, point.AlignScannerOffsetX, point.AlignScannerOffsetY, "Align / distortion correction"),
                 ("SHIFT", "SHIFT OFFSET", point.ShiftOffsetX, point.ShiftOffsetY, point.ShiftScannerOffsetX, point.ShiftScannerOffsetY, "Current manual process shift")
             };
@@ -3581,11 +3660,12 @@
                     deltaY += converted.Y;
                 }
 
+                var emptyReview = component.Key == "REVIEW" && !CReviewOffsetData.HasMeasurementValue(parameters, CoordinateReviewOffsetPrefix(point));
                 rows.Add(new ST_MONITOR_COORDINATE_CALCULATION_ROW(
                     component.Key,
                     component.Name,
-                    FormatCoordinateValue(converted.X),
-                    FormatCoordinateValue(converted.Y),
+                    emptyReview ? "—" : component.Key == "REVIEW" ? converted.X.ToString("F6", CultureInfo.InvariantCulture) : FormatCoordinateValue(converted.X),
+                    emptyReview ? "—" : component.Key == "REVIEW" ? converted.Y.ToString("F6", CultureInfo.InvariantCulture) : FormatCoordinateValue(converted.Y),
                     "mm",
                     isReviewCamera && component.Key != "SHIFT"
                         ? $"{component.Description}; machining point only, Review Camera position unchanged"
@@ -3760,7 +3840,7 @@
                 return $"{headName}\nReview X {FormatCoordinateValue(reviewPosition.CameraX)}\nStage Y {FormatCoordinateValue(reviewPosition.StageY)}";
             }
 
-            var basisPosition = GetCoordinateBasisPosition(_coordinateBasis, point);
+            var basisPosition = GetCoordinateBasisPosition(_coordinateBasis, point, parameters);
             return $"{headName}\nX {FormatCoordinateValue(basisPosition.X)}\nY {FormatCoordinateValue(basisPosition.Y)}";
         }
 
@@ -3781,6 +3861,8 @@
             CoordinateOffsetPreviewImage = data.OffsetPreviewImage;
             CoordinateGlassPreviewSummary = data.GlassPreviewSummary;
             CoordinateCalculationSummary = data.CalculationSummary;
+            _coordinateReviewSavedInfo = data.ReviewSavedInfoText;
+            _coordinateReviewSavedToolTip = data.ReviewSavedInfoToolTip;
             CoordinateOffsetPreviewSummary = data.OffsetPreviewSummary;
             CoordinateSelectedRecipeName = data.RecipeName;
             CoordinateSelectedBasisName = data.BasisName;
@@ -3813,7 +3895,9 @@
                 nameof(CoordinateOffsetPreviewMaximumText),
                 nameof(CoordinateOffsetPreviewGridText),
                 nameof(CoordinateGlassPreviewSummary), 
-                nameof(CoordinateCalculationSummary), 
+                nameof(CoordinateCalculationSummary),
+                nameof(CoordinateReviewSavedInfoText),
+                nameof(CoordinateReviewSavedInfoToolTip),
                 nameof(CoordinateOffsetPreviewSummary),
                 nameof(CoordinateHasCalculationRows), 
                 nameof(CoordinateIsGlassPreviewVisible), 
@@ -4199,14 +4283,14 @@
             };
         }
 
-        private static (double X, double Y) GetCoordinateBasisPosition(string basis, ST_HEAD_SHOT_POINT point)
+        private static (double X, double Y) GetCoordinateBasisPosition(string basis, ST_HEAD_SHOT_POINT point, IReadOnlyDictionary<string, string> parameters)
         {
             return NormalizeCoordinateBasis(basis) switch
             {
                 "STAGE" => (point.StageX, point.StageY),
                 "SCANNER" => GetViewerScannerPosition(point),
                 "REVIEW_CAMERA" => (point.DesignX, point.DesignY),
-                _ => GetOffsetAppliedDesignPosition(point)};
+                _ => GetOffsetAppliedDesignPosition(point, parameters)};
         }
 
         private static (double Gx, double Gy) GetViewerScannerPosition(ST_HEAD_SHOT_POINT point)
@@ -4222,9 +4306,56 @@
             return (reviewCameraAlignKeyPosX + GetDesignXFromAlignKey(point, parameters), reviewCameraAlignKeyPosY + (stageScanDirectionY * GetDesignYFromAlignKey(point, parameters)));
         }
 
-        private static (double X, double Y) GetOffsetAppliedDesignPosition(ST_HEAD_SHOT_POINT point)
+        private static (double X, double Y) GetOffsetAppliedDesignPosition(ST_HEAD_SHOT_POINT point, IReadOnlyDictionary<string, string> parameters)
         {
-            return (point.DesignX + point.RecipeOffsetX + point.ReviewOffsetX, point.DesignY + point.RecipeOffsetY + point.ReviewOffsetY);
+            // Planner fields are current Head GX/GY contributions (including Review scale),
+            // so they must be converted back before adding them to a DESIGN position.
+            var recipe = CScannerAxisTransform.ScannerOffsetToDesign(parameters, point.HeadNo, point.RecipeOffsetX, point.RecipeOffsetY);
+            var review = CScannerAxisTransform.ScannerOffsetToDesign(parameters, point.HeadNo, point.ReviewOffsetX, point.ReviewOffsetY);
+            return (point.DesignX + recipe.X + review.X, point.DesignY + recipe.Y + review.Y);
+        }
+
+        private static (string Text, string ToolTip) BuildCoordinateReviewSavedInfo(
+            ST_RECIPE_DEFINITION recipe, ST_REVIEW_OFFSET_FILE_DATA saved, ST_HEAD_SHOT_POINT? point,
+            IReadOnlyDictionary<string, string> parameters)
+        {
+            var hasFile = !string.IsNullOrWhiteSpace(saved.FilePath);
+            var shortSha = string.IsNullOrWhiteSpace(saved.ContentSha256) ? "확인 필요"
+                : saved.ContentSha256[..Math.Min(12, saved.ContentSha256.Length)];
+            var source = hasFile ? $"CSV {saved.FileName} · SHA {shortSha}" : "저장된 Review CSV 없음";
+            var toolTip = $"모델 {recipe.Id} / {recipe.Name}\n파일: {(hasFile ? saved.FilePath : "없음")}\nSHA-256: {saved.ContentSha256}";
+            if (point is null) return (source + "\nCell/Shot을 선택하면 저장 원값과 적용 기여분을 비교합니다.", toolTip);
+            var prefix = CoordinateReviewOffsetPrefix(point);
+            var shot = CReviewShotNameFormatter.ToMatrixName(point.CellShotNo, point.GroupCountX);
+            toolTip += $"\nCell {point.CellNo} / Shot {shot} / Head {point.HeadNo:00}";
+            if (!CReviewOffsetData.HasMeasurementValue(parameters, prefix))
+                return (source + "\n측정 보정값 없음 / Offset Init · 좌표 계산 중립값 0", toolTip);
+            var storedX = ReadCoordinateDouble(parameters, 0, prefix + "X");
+            var storedY = ReadCoordinateDouble(parameters, 0, prefix + "Y");
+            var isDesign = CReviewOffsetData.IsDesignCoordinate(parameters, prefix);
+            var design = CReviewOffsetData.ToDesign(parameters, point.HeadNo, storedX, storedY, isDesign);
+            var scale = ReadCoordinateDouble(parameters, 100, "REVIEW_OFFSET_SCALE");
+            string Um(double value) => (value * 1000).ToString("0.000", CultureInfo.InvariantCulture);
+            string Mm(double value) => value.ToString("F6", CultureInfo.InvariantCulture);
+            toolTip += $"\n원본 좌표계 {(isDesign ? "DESIGN" : "SCANNER")} / mm: X {Mm(storedX)} / Y {Mm(storedY)}"
+                + "\n저장 원값과 Scale 적용 기여분은 합산 대상이 서로 다릅니다. 아래 REVIEW OFFSET은 현재 선택 좌표계의 mm입니다.";
+            return (source + $"\n저장 DESIGN µm: X {Um(design.X)} / Y {Um(design.Y)}"
+                + $"\n적용 SCANNER mm: X {Mm(point.ReviewOffsetX)} / Y {Mm(point.ReviewOffsetY)} · Scale {scale.ToString("0.###", CultureInfo.InvariantCulture)}%", toolTip);
+        }
+
+        private static string CoordinateReviewOffsetPrefix(ST_HEAD_SHOT_POINT point)
+            => $"CELL{point.CellNo}_{CReviewShotNameFormatter.ToMatrixName(point.CellShotNo, point.GroupCountX)}_REVIEW_OFFSET_";
+
+        private static string BuildCoordinateReviewOffsetDescription(ST_HEAD_SHOT_POINT point, IReadOnlyDictionary<string, string> parameters)
+        {
+            var prefix = CoordinateReviewOffsetPrefix(point);
+            if (!CReviewOffsetData.HasMeasurementValue(parameters, prefix))
+                return "저장된 측정 보정 없음 / Offset Init · 좌표 계산에는 중립값 0 사용";
+            var space = CReviewOffsetData.IsDesignCoordinate(parameters, prefix) ? "DESIGN" : "SCANNER";
+            var x = ReadCoordinateDouble(parameters, 0, prefix + "X");
+            var y = ReadCoordinateDouble(parameters, 0, prefix + "Y");
+            var scale = ReadCoordinateDouble(parameters, 100, "REVIEW_OFFSET_SCALE");
+            return $"최신 모델 저장값 ({space}, mm): X {x.ToString("F6", CultureInfo.InvariantCulture)} / Y {y.ToString("F6", CultureInfo.InvariantCulture)} · 적용 비율 {scale.ToString("0.###", CultureInfo.InvariantCulture)}% · 표는 현재 좌표계로 변환한 적용 기여분";
         }
 
         private static double GetAbsoluteStageY(ST_HEAD_SHOT_POINT point, IReadOnlyDictionary<string, string> parameters)
@@ -6801,6 +6932,8 @@
         string BasisDescription
     )
     {
+        public string ReviewSavedInfoText { get; init; } = "";
+        public string ReviewSavedInfoToolTip { get; init; } = "";
         public static ST_MONITOR_COORDINATE_VIEWER_DATA Empty { get; } = new([], [], null, [], [], null, 680.0, 420.0, [], [], null, "0 Cells / 0 Shot Centers", "Select a cell and shot.", "Select a cell to view all shot coordinates.", "Select a shot to compare its basis position.", "-", "Design", "Recipe design coordinate from Align Key / Glass");
     }
 

@@ -22,6 +22,7 @@ namespace Drilling.UI.Menu.Menus
             private readonly Action<string> _statusReporter;
             private readonly Func<Task> _rollbackReviewOffset;
             private readonly Func<string, IReadOnlyList<ST_REVIEW_OFFSET_ROW>, string, Task<ST_REVIEW_OFFSET_FILE_DATA?>> _saveReviewOffsetFromResult;
+            private readonly Func<string, IReadOnlyList<ST_REVIEW_OFFSET_ROW>, string, ST_REVIEW_OFFSET_FILE_DATA, Task<ST_REVIEW_OFFSET_FILE_DATA?>> _saveReviewOffsetIfUnchanged;
             private readonly bool _inspectionResultsOnly;
             private readonly Func<string>? _inspectionResultTypeProvider;
             private bool _isBusy;
@@ -41,7 +42,8 @@ namespace Drilling.UI.Menu.Menus
                 Func<Task> rollbackReviewOffset,
                 Func<string, IReadOnlyList<ST_REVIEW_OFFSET_ROW>, string, Task<ST_REVIEW_OFFSET_FILE_DATA?>> saveReviewOffsetFromResult,
                 bool inspectionResultsOnly = false,
-                Func<string>? inspectionResultTypeProvider = null)
+                Func<string>? inspectionResultTypeProvider = null,
+                Func<string,IReadOnlyList<ST_REVIEW_OFFSET_ROW>,string,ST_REVIEW_OFFSET_FILE_DATA,Task<ST_REVIEW_OFFSET_FILE_DATA?>>? saveReviewOffsetIfUnchanged = null)
             {
                 _reviewResultFile = reviewResultFile;
                 _reviewOffsetFile = reviewOffsetFile;
@@ -52,6 +54,8 @@ namespace Drilling.UI.Menu.Menus
                 _statusReporter = statusReporter;
                 _rollbackReviewOffset = rollbackReviewOffset;
                 _saveReviewOffsetFromResult = saveReviewOffsetFromResult;
+                _saveReviewOffsetIfUnchanged = saveReviewOffsetIfUnchanged ?? ((_,_,_,_) =>
+                    throw new NotSupportedException("Review Offset 기준 확인 저장이 연결되지 않았습니다."));
                 _inspectionResultsOnly = inspectionResultsOnly;
                 _inspectionResultTypeProvider = inspectionResultTypeProvider;
                 RefreshCommand = new CButtonCommand(RefreshRequested, _ => !IsBusy);
@@ -362,10 +366,11 @@ namespace Drilling.UI.Menu.Menus
                         recipe.Key,
                         "RECIPE",
                         $"{recipe.Count():N0}",
-                        new[] { "ALL_SHOT", "ONE_SHOT", "ONE_LINE", "BEAM_INSPECTION", "ROUGH", "FINE" }
+                        CReviewResultCategory.ManualTypes
                             .Select(type =>
                             {
-                                var typeResults = recipe.Where(result => result.ResultType.Equals(type, StringComparison.OrdinalIgnoreCase)).OrderByDescending(result => result.SavedAt).ToArray();
+                                var typeResults = recipe.Where(result => CReviewResultCategory.Manual(result.ResultType) == type)
+                                    .OrderByDescending(result => result.SavedAt).ToArray();
                                 return new ST_REVIEW_RESULT_TREE_NODE(type.Replace('_', ' '), "TYPE", $"{typeResults.Length:N0}", typeResults.Select(CreateResultNode).ToArray(), null, false);
                             })
                             .ToArray(),
@@ -494,7 +499,7 @@ namespace Drilling.UI.Menu.Menus
                 }
 
                 return result.Source.Equals("MANUAL", StringComparison.OrdinalIgnoreCase)
-                    && result.ResultType.Equals(inspectionResultType, StringComparison.OrdinalIgnoreCase);
+                    && CReviewResultCategory.Manual(result.ResultType) == inspectionResultType;
             }
 
             private static string InspectionResultDisplayName(string resultType)
@@ -506,19 +511,12 @@ namespace Drilling.UI.Menu.Menus
 
             private static string NormalizeInspectionResultType(string? resultType)
             {
-                var normalized = (resultType ?? "ALL_SHOT")
-                    .Trim()
-                    .Replace('-', '_')
-                    .Replace(' ', '_')
-                    .ToUpperInvariant();
-                return normalized is "ALL_SHOT" or "ONE_SHOT" or "ONE_LINE" or "BEAM_INSPECTION" or "ROUGH" or "FINE"
-                    ? normalized
-                    : "ALL_SHOT";
+                return CReviewResultCategory.Manual(resultType) ?? "ALL_SHOT";
             }
 
             private static bool IsInspectionOffsetResultType(string? resultType)
             {
-                return NormalizeInspectionResultType(resultType) is "ALL_SHOT" or "ONE_SHOT" or "ONE_LINE" or "ROUGH" or "FINE";
+                return NormalizeInspectionResultType(resultType) is "ALL_SHOT" or "SELECT" or "ROUGH" or "FINE";
             }
 
             private static ST_REVIEW_RESULT_TREE_NODE CreateResultNode(ST_REVIEW_RESULT_CATALOG_ITEM result)

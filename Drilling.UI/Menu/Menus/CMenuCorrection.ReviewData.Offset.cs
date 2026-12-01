@@ -16,6 +16,7 @@ namespace Drilling.UI.Menu.Menus
         public sealed partial class CReviewDataPanel
         {
             private bool _isOffsetBusy;
+            public Action<ST_REVIEW_OFFSET_FILE_DATA>? OffsetsInitialized { get; set; }
 
             public bool CanEditOffsets => !IsInspectionOffsetRestricted
                 && HasLoadedData
@@ -49,8 +50,7 @@ namespace Drilling.UI.Menu.Menus
                     return _loadedCatalog.ResultType.ToUpperInvariant() switch
                     {
                         "ALL_SHOT" => "ALL SHOT의 측정 OK 값을 같은 Shot의 Review Offset에 직접 누적합니다.",
-                        "ONE_SHOT" => "ONE SHOT의 측정 OK 값을 선택 Shot의 Review Offset에 직접 누적합니다.",
-                        "ONE_LINE" => "ONE LINE의 측정 OK 값을 검사한 같은 Shot의 Review Offset에만 직접 누적합니다.",
+                        "SELECT" or "ONE_SHOT" or "ONE_LINE" => "SELECT의 측정 OK 값을 검사한 같은 Shot의 Review Offset에만 직접 누적합니다.",
                         "ROUGH" => "ROUGH 결과의 HEAD 또는 HEAD + CELL 범위에 측정 OK 값을 누적합니다.",
                         "FINE" => "FINE 측정값을 Cell 열별로 보간하여 Review Offset에 누적합니다.",
                         "AUTO" => "AUTO 검사 측정값을 Cell 열별로 보간하여 Review Offset에 누적합니다.",
@@ -118,7 +118,7 @@ namespace Drilling.UI.Menu.Menus
                         throw new InvalidOperationException("팝업을 확인하는 동안 Review Offset 파일이 변경되었습니다. DATA LOAD 상태는 유지되므로 OFFSET APPLY를 다시 열어 확인해 주세요.");
                     }
 
-                    var saved = await _saveReviewOffsetFromResult(recipe.Id, plan.SavedRows, sourcePath);
+                    var saved = await _saveReviewOffsetIfUnchanged(recipe.Id, plan.SavedRows, sourcePath,latest);
                     if (saved is null)
                     {
                         _statusReporter("Review Data Offset Apply: 동일한 검사 결과의 중복 적용을 취소했습니다.");
@@ -162,7 +162,7 @@ namespace Drilling.UI.Menu.Menus
 
                     if (!CRecipeConfirmDialog.ShowConfirmation(
                             "Review Offset Init",
-                            $"현재 레시피: {recipe.Name}\n대상: {points.Select(point => point.CellNo).Distinct().Count():N0} Cells / {points.Length:N0} Shots\n\n기존 Review Offset X/Y를 모두 0.000으로 초기화하시겠습니까?\n새 REVIEW OFFSET 파일을 생성합니다.",
+                            $"현재 레시피: {recipe.Name}\n대상: {points.Select(point => point.CellNo).Distinct().Count():N0} Cells / {points.Length:N0} Shots\n\n측정 Review 보정값을 모두 없음 상태로 초기화하시겠습니까?\n초기화는 실측 오차 0이 아닙니다. 기존 파일은 보존하고 새 REVIEW OFFSET 파일을 생성합니다.",
                             "초기화",
                             useDangerStyle: true))
                     {
@@ -181,7 +181,8 @@ namespace Drilling.UI.Menu.Menus
                             {
                                 rows[(row.CellId, shot)] = new ST_REVIEW_OFFSET_ROW(row.CellId, shot, 0.0, 0.0)
                                 {
-                                    IsDesignCoordinate = true
+                                    IsDesignCoordinate = true,
+                                    IsMeasurementOffsetInitialized = true
                                 };
                             }
                         }
@@ -191,15 +192,18 @@ namespace Drilling.UI.Menu.Menus
                             var shot = NormalizeReviewOffsetShotId(CReviewShotNameFormatter.ToMatrixName(point.ShotNo, point.PixelCountX));
                             rows[(point.CellNo, shot)] = new ST_REVIEW_OFFSET_ROW(point.CellNo, shot, 0.0, 0.0)
                             {
-                                IsDesignCoordinate = true
+                                IsDesignCoordinate = true,
+                                IsMeasurementOffsetInitialized = true
                             };
                         }
 
-                        return await _reviewOffsetFile.SaveNew(
+                        return await _reviewOffsetFile.SaveNewIfLatestUnchanged(
                             recipe.Id,
+                            latest,
                             rows.Values.OrderBy(row => row.CellId).ThenBy(row => row.ShotId, StringComparer.OrdinalIgnoreCase).ToArray());
                     });
-                    var message = $"{points.Length:N0}개 Shot의 Review Offset을 0.000으로 초기화했습니다.\n{saved.FileName}";
+                    OffsetsInitialized?.Invoke(saved);
+                    var message = $"{points.Length:N0}개 Shot의 측정 Review 보정값을 없음 상태로 초기화했습니다.\n{saved.FileName}";
                     _statusReporter(message.Replace(Environment.NewLine, " "));
                     CRecipeConfirmDialog.ShowCompletion("Review Offset Init 완료", message);
                 }
@@ -286,7 +290,7 @@ namespace Drilling.UI.Menu.Menus
                 var applicationType = CreateApplicationType(resultType, result);
                 IReadOnlyList<ST_REVIEW_OFFSET_DELTA> deltas = resultType switch
                 {
-                    "ALL_SHOT" or "ONE_SHOT" or "ONE_LINE" => BuildDirectDeltas(result.Rows, pointLookup),
+                    "ALL_SHOT" or "SELECT" or "ONE_SHOT" or "ONE_LINE" => BuildDirectDeltas(result.Rows, pointLookup),
                     "ROUGH" => BuildRoughDeltas(result, allPoints, pointLookup),
                     "FINE" or "AUTO" => BuildFineDeltas(result, allPoints, pointLookup),
                     _ => throw new InvalidOperationException($"{catalog.ResultType} 결과는 Review Offset 적용을 지원하지 않습니다.")
@@ -322,8 +326,11 @@ namespace Drilling.UI.Menu.Menus
                     var current = previous is null
                         ? (X: 0.0, Y: 0.0)
                         : CReviewOffsetData.ToDesign(parameters, point.HeadNo, previous.ReviewOffsetX, previous.ReviewOffsetY, previous.IsDesignCoordinate);
-                    var finalX = CAlignShotOffsetData.RoundValue(current.X + delta.X);
-                    var finalY = CAlignShotOffsetData.RoundValue(current.Y + delta.Y);
+                    // Result CSV rows are already Vision-flipped Stage mm. Convert only
+                    // the new increment, never flip or rescale the saved DESIGN baseline.
+                    var designDelta = CReviewMeasurementOffset.StageToDesign(parameters,delta.X,delta.Y);
+                    var finalX = CAlignShotOffsetData.RoundValue(current.X + designDelta.X);
+                    var finalY = CAlignShotOffsetData.RoundValue(current.Y + designDelta.Y);
                     latestByKey[key] = new ST_REVIEW_OFFSET_ROW(point.CellNo, shotName, finalX, finalY)
                     {
                         IsDesignCoordinate = true
@@ -335,10 +342,11 @@ namespace Drilling.UI.Menu.Menus
                         point.ShotKey,
                         current.X,
                         current.Y,
-                        delta.X,
-                        delta.Y,
+                        designDelta.X,
+                        designDelta.Y,
                         finalX,
-                        finalY));
+                        finalY)
+                    { HasCurrentMeasurementValue = previous is { IsMeasurementOffsetInitialized: false } });
                 }
 
                 var orderedRows = displayRows
@@ -517,8 +525,7 @@ namespace Drilling.UI.Menu.Menus
                 return resultType switch
                 {
                     "ALL_SHOT" => new("DIRECT_ALL", "DIRECT / ALL SHOT", "측정 OK Shot의 변환된 X/Y를 같은 Shot에 직접 누적"),
-                    "ONE_SHOT" => new("DIRECT_ONE", "DIRECT / ONE SHOT", "선택 검사 Shot의 변환된 X/Y를 같은 Shot에 직접 누적"),
-                    "ONE_LINE" => new("DIRECT_LINE", "DIRECT / ONE LINE", "검사한 Line의 측정 OK X/Y를 같은 Shot에만 직접 누적"),
+                    "SELECT" or "ONE_SHOT" or "ONE_LINE" => new("DIRECT_SELECT", "DIRECT / SELECT", "선택 검사 Shot의 변환된 X/Y를 같은 Shot에 직접 누적"),
                     "ROUGH" => new("ROUGH", $"ROUGH / {result.RuleScope.Trim().ToUpperInvariant().Replace("_", " + ", StringComparison.Ordinal)}", "측정 OK 값을 같은 Head 또는 Head + Cell 범위에 누적"),
                     "FINE" => new("FINE", $"FINE / {Math.Max(result.LineCount, result.FineLineCount)} LINE", "Cell의 같은 X 열에서 측정값을 Y 방향 보간 후 누적"),
                     "AUTO" => new("AUTO_FINE", $"AUTO / {Math.Max(result.LineCount, result.FineLineCount)} LINE", "자동 검사 측정값을 Cell의 같은 X 열에서 Y 방향 보간 후 누적"),
@@ -528,7 +535,7 @@ namespace Drilling.UI.Menu.Menus
 
             private static bool IsOffsetApplicableResultType(string resultType)
             {
-                return resultType.Trim().ToUpperInvariant() is "ALL_SHOT" or "ONE_SHOT" or "ONE_LINE" or "ROUGH" or "FINE" or "AUTO";
+                return resultType.Trim().ToUpperInvariant() is "ALL_SHOT" or "SELECT" or "ONE_SHOT" or "ONE_LINE" or "ROUGH" or "FINE" or "AUTO";
             }
 
             private void EnsureLoadedResultUnchanged(string filePath, string recipeId)
@@ -547,7 +554,8 @@ namespace Drilling.UI.Menu.Menus
             {
                 return expected.FilePath.Equals(current.FilePath, StringComparison.OrdinalIgnoreCase)
                     && expected.SavedAt.Equals(current.SavedAt)
-                    && expected.Rows.Count == current.Rows.Count;
+                      && expected.Rows.Count == current.Rows.Count
+                      && expected.ContentSha256.Equals(current.ContentSha256,StringComparison.OrdinalIgnoreCase);
             }
 
             private void SetOffsetBusy(bool value)
@@ -726,10 +734,11 @@ namespace Drilling.UI.Menu.Menus
             double FinalX,
             double FinalY)
         {
+            public bool HasCurrentMeasurementValue { get; init; } = true;
             public string Head => $"H{HeadNo:00}";
             public string Cell => $"CELL{CellNo:00}";
-            public string CurrentXText => CurrentX.ToString("F3", CultureInfo.InvariantCulture);
-            public string CurrentYText => CurrentY.ToString("F3", CultureInfo.InvariantCulture);
+            public string CurrentXText => HasCurrentMeasurementValue ? CurrentX.ToString("F3", CultureInfo.InvariantCulture) : "—";
+            public string CurrentYText => HasCurrentMeasurementValue ? CurrentY.ToString("F3", CultureInfo.InvariantCulture) : "—";
             public string AddXText => AddX.ToString("F3", CultureInfo.InvariantCulture);
             public string AddYText => AddY.ToString("F3", CultureInfo.InvariantCulture);
             public string FinalXText => FinalX.ToString("F3", CultureInfo.InvariantCulture);

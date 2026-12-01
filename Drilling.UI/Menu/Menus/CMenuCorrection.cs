@@ -1,4 +1,4 @@
-﻿namespace Drilling.UI.Menu.Menus
+namespace Drilling.UI.Menu.Menus
 {
     using System.ComponentModel;
     using System.Globalization;
@@ -44,6 +44,7 @@
         private string _currentSettingDetail = "Vision Flip: -\nScanner Flip: -";
         private string _calculatedSettingDetail = "";
         private string _currentReviewOffsetRecipeName = "Recipe: -";
+        private ST_REVIEW_OFFSET_FILE_DATA? _reviewOffsetPreviewBasis;
         private bool _outputViewerIsCellDetailVisible;
         private int _outputViewerSelectedCellNo;
         private int _outputViewerRefreshVersion;
@@ -95,7 +96,7 @@
             = CRecipeConfirmDialog.ShowDuplicateOffsetConfirmation;
 
         private CancellationTokenSource? _roughCancellation;
-        internal bool BlocksMenuNavigation => Review?.BlocksMenuNavigation == true
+        internal bool BlocksMenuNavigation => ManualInspection.BlocksNavigation || Review?.BlocksMenuNavigation == true
             || _isReviewOperationRunning
             || _fineCancellation is { IsCancellationRequested: false }
             || _roughCancellation is { IsCancellationRequested: false }
@@ -140,6 +141,13 @@
             _alignOffsetLogFile = alignOffsetLogFile;
             _defaultManager = defaultManager;
             _defaultScriptFile = defaultScriptFile;
+            ManualInspection = new CManualInspectionController(new CManualInspectionBackend(
+                reviewManager, recipeManager, settingManager, reviewResultFile, reviewOffsetFile,
+                selectedRecipeIdProvider, defaultManager, GuardManualInspection), statusReporter,
+                reviewLevelSettingsProvider: () => CReviewResultLevelSettings.Read(settingManager.LoadSection(EN_SETTING_TAB.Option)));
+            ManualInspection.EnableAutomaticUpdates();
+            if (System.Windows.Application.Current is { } application)
+                application.Exit += (_, _) => ManualInspection.DisableAutomaticUpdates();
             ReviewData = new CReviewDataPanel(
                 _reviewResultFile,
                 _reviewOffsetFile,
@@ -149,7 +157,8 @@
                 _selectedRecipeIdProvider,
                 _statusReporter,
                 () => ExecuteReviewOffsetRollback(),
-                SaveReviewOffsetFromResult);
+                SaveReviewOffsetFromResult,
+                saveReviewOffsetIfUnchanged: SaveReviewOffsetFromResult);
             InspectionReviewData = new CReviewDataPanel(
                 _reviewResultFile,
                 _reviewOffsetFile,
@@ -161,7 +170,8 @@
                 () => ExecuteReviewOffsetRollback(),
                 SaveReviewOffsetFromResult,
                 inspectionResultsOnly: true,
-                inspectionResultTypeProvider: () => Review?.SelectedInspectionResultType ?? "ALL_SHOT");
+                inspectionResultTypeProvider: () => Review?.SelectedInspectionResultType ?? "ALL_SHOT",
+                saveReviewOffsetIfUnchanged: SaveReviewOffsetFromResult);
             if (defaultManager is not null && defaultScriptFile is not null)
                 DefaultOffset.ExecuteAction = ExecuteDefaultAction;
             DefaultOffset.SourceInvalidated += () => { if (_defaultOwnSave) return; _defaultCancellation?.Cancel(); if (_defaultCancellation is null) _defaultRun = null; };
@@ -173,6 +183,8 @@
                 ShowLineDetails = CFineLineDetailsDialog.Show
             };
             Fine.SourceInvalidated += () => _fineCancellation?.Cancel();
+            ReviewData.OffsetsInitialized = ObserveSharedReviewInitialization;
+            InspectionReviewData.OffsetsInitialized = ObserveSharedReviewInitialization;
             InitializeRough(interfaceManager);
             SelectTabCommand = new CButtonCommand(SelectTab);
             ExecuteCommand = new CButtonCommand(Execute, _ => !_isReviewOperationRunning);
@@ -264,11 +276,24 @@
             get => _selectedReviewTabIndex;
             set
             {
-                var normalized = Math.Clamp(value, 0, 1);
+                var normalized = Math.Clamp(value, 0, 2);
+                if (_selectedReviewTabIndex != normalized && BlocksMenuNavigation)
+                {
+                    OnPropertyChanged(nameof(SelectedReviewTabIndex));
+                    return;
+                }
                 if (_selectedReviewTabIndex == normalized)
                     return;
 
                 _selectedReviewTabIndex = normalized;
+                // A different Review tab may have saved/initialized the shared model offsets.
+                // Refresh only at navigation boundaries, never while a sequence/save owns them.
+                if (!_isReviewOperationRunning && !Simple.IsOffsetOperationRunning
+                    && Rough.Inspection?.IsRunning != true && !Fine.IsRunning)
+                {
+                    _simpleOffsetLoad = null;
+                    _lastReviewOffsetWarning = "";
+                }
                 OnPropertyChanged(nameof(SelectedReviewTabIndex));
                 if (IsReviewCorrectionTab)
                     _ = _refreshCurrentScreen();
@@ -403,8 +428,17 @@
         public void ConfigureReview(CMenuReview review)
         {
             Review = review ?? throw new ArgumentNullException(nameof(review));
+            Review.SampleResultFile = _reviewResultFile;
+            Review.SampleOffsetFile = _reviewOffsetFile;
+            Review.SaveSampleOffsetFromResultAsync = SaveReviewOffsetFromResult;
+            Review.ChangeSampleOffsetHistoryAsync = initialize => initialize
+                ? ExecuteSampleOffsetInit() : ExecuteReviewOffsetRollback();
             Review.OpenSavedReviewResultAsync = OpenSavedReviewResult;
-            Review.RefreshInspectionResultsAsync = () => InspectionReviewData.ReloadForInspectionModeChange();
+            Review.RefreshInspectionResultsAsync = async () =>
+            {
+                await InspectionReviewData.ReloadForInspectionModeChange();
+                await RefreshManualInspectionAfterReview();
+            };
             Review.RefreshInspectionRunModeAsync = RefreshInspectionRunModePanel;
             Review.IsExternalInspectionOperationActive = () => _isReviewOperationRunning;
         }
@@ -461,6 +495,19 @@
             if (showFine)
             {
                 Fine.Update(recipe, settings);
+                if (recipe is not null)
+                {
+                    try
+                    {
+                        if (_simpleOffsetLoad is null || _simpleOffsetLoad.IsCanceled || _simpleOffsetLoad.IsFaulted || _simpleOffsetRecipeId != recipe.Id)
+                        {
+                            _simpleOffsetRecipeId = recipe.Id;
+                            _simpleOffsetLoad = Task.Run(() => _reviewOffsetFile.LoadLatest(recipe.Id, cancellationToken), cancellationToken);
+                        }
+                        Fine.ObserveOffsetInitializations(await _simpleOffsetLoad.WaitAsync(cancellationToken));
+                    }
+                    catch (CReviewOffsetValidationException error) { ReportInvalidReviewOffset(error); }
+                }
                 return;
             }
 
@@ -503,6 +550,20 @@
 
             _isReviewOperationRunning = value;
             Review?.NotifyExternalInspectionExecutionStateChanged();
+            // Rough/Fine/Simple and Init/Rollback all end here. Refresh only the display;
+            // a completed legacy operation must never implicitly apply a Manual candidate.
+            if (!value) _ = RefreshManualInspectionAfterReview();
+        }
+
+        private async Task RefreshManualInspectionAfterReview()
+        {
+            try { await ManualInspection.NotifyExternalReviewChangedAsync(); }
+            catch (Exception error)
+            {
+                // The result/offset is already committed. A display error must not turn a
+                // successful save into a reported failure or cause the caller to retry a write.
+                System.Diagnostics.Trace.TraceWarning("Manual Inspection display refresh: " + error.Message);
+            }
         }
 
         private async Task OpenSavedReviewResult(string resultPath)
@@ -514,6 +575,7 @@
             SelectedReviewTabIndex = 1;
             Review?.ShowInspectionResultWorkspace();
             await loadTask;
+            await RefreshManualInspectionAfterReview();
         }
 
         public override async Task<CScreenViewModel> Build(CancellationToken cancellationToken = default)
@@ -553,21 +615,24 @@
             if (IsReviewCorrectionTab)
             {
                 var showSimple = _selectedReviewTabIndex == 0;
-                var showInspection = _selectedReviewTabIndex == 1;
-                var showRough = showInspection && Review?.IsRoughInspectionMode == true;
-                var showFine = showInspection && Review?.IsFineInspectionMode == true;
+                var showBeam = _selectedReviewTabIndex == 1;
+                var showInspection = _selectedReviewTabIndex == 2;
                 try
                 {
                     if (showInspection)
                     {
+                        await ManualInspection.EnsureLoaded(cancellationToken);
                         if (Review is not null)
-                            await Review.Build(cancellationToken);
+                            await Review.PrepareSampleInspectionPreviewAsync(cancellationToken);
+                    }
+                    else if (showBeam && Review is not null)
+                    {
+                        Review.EnsureBeamInspectionMode();
+                        await Review.Build(cancellationToken);
                     }
 
-                    if (showSimple || showRough || showFine)
-                    {
-                        await UpdateReviewCorrectionPanel(showSimple, showRough, showFine, cancellationToken);
-                    }
+                    if (showSimple)
+                        await UpdateReviewCorrectionPanel(true, false, false, cancellationToken);
                 }
                 catch (OperationCanceledException)when (cancellationToken.IsCancellationRequested)
                 {
@@ -575,14 +640,11 @@
                 }
                 catch (Exception exception)
                 {
-                    if (showSimple || showRough)
-                        ReportInvalidReviewOffset(exception);
                     if (showSimple)
+                    {
+                        ReportInvalidReviewOffset(exception);
                         Simple.Clear($"Glass preview unavailable: {exception.Message}");
-                    else if (showRough)
-                        Rough.Clear($"Glass preview unavailable: {exception.Message}");
-                    else if (showFine)
-                        Fine.Clear($"Glass preview unavailable: {exception.Message}");
+                    }
                 }
             }
 
@@ -605,6 +667,8 @@
 
         private void SelectTab(object? parameter)
         {
+            if (Review?.IsSampleReviewActive == true)
+                return;
             var tabName = parameter?.ToString()?.Trim();
             if (string.IsNullOrWhiteSpace(tabName))
             {
@@ -1618,6 +1682,7 @@
                     return (CurrentRows: currentRows, CalculatedRows: calculatedRows);
                 });
                 CurrentOffsetRows = calculation.CurrentRows;
+                _reviewOffsetPreviewBasis = currentReviewOffsetFile;
                 CalculatedOffsetRows = calculation.CalculatedRows;
                 ApplyPreviewRows = [];
                 _calculatedSettingDetail = _currentSettingDetail;
@@ -1832,17 +1897,18 @@
                     selectedRecipeId = NormalizeRecipeId(_loadedReviewResult.RecipeId);
                 }
 
-                var latestOffsets = await _reviewOffsetFile.LoadLatest(selectedRecipeId);
+                var basis = _reviewOffsetPreviewBasis ?? throw new InvalidOperationException("Review Offset 계산 기준이 없습니다. 다시 계산해 주세요.");
                 var offsetRecipe = await LoadReviewResultRecipe(_loadedReviewResult);
                 var offsetParameters = BuildOutputViewerParameterMap(offsetRecipe, LoadSimpleOffsetSettings());
                 var mergedRows = await Task.Run(() => MergeReviewOffsetRows(
-                    latestOffsets.Rows,
+                    basis.Rows,
                     ApplyPreviewRows,
                     offsetParameters));
                 var savedOffsetFile = await SaveReviewOffsetFromResult(
                     selectedRecipeId,
                     mergedRows,
-                    _loadedReviewResult.FilePath);
+                    _loadedReviewResult.FilePath,
+                    basis);
                 if (savedOffsetFile is null)
                 {
                     await ReportReviewDataCommand(
@@ -1928,7 +1994,8 @@
                 var shotKey = NormalizeReviewShotKey(row.ShotKey, row.CellNo);
                 var saved = offsetValues.GetValueOrDefault(shotKey);
                 var offset = saved is null ? (0.0, 0.0) : CReviewOffsetData.ToScanner(parameters, row.HeadNo, saved.ReviewOffsetX, saved.ReviewOffsetY, saved.IsDesignCoordinate);
-                rows.Add(new ST_CORRECTION_REVIEW_OFFSET_ROW(shotKey, $"H{row.HeadNo:00}", offset.Item1, offset.Item2, "CURRENT"));
+                rows.Add(new ST_CORRECTION_REVIEW_OFFSET_ROW(shotKey, $"H{row.HeadNo:00}", offset.Item1, offset.Item2,
+                    saved is null || saved.IsMeasurementOffsetInitialized ? "EMPTY" : "CURRENT"));
             }
 
             return rows;
@@ -2077,7 +2144,8 @@
                 var shotKey = NormalizeReviewShotKey(point.ShotKey, point.CellNo);
                 var saved = offsetValues.GetValueOrDefault(shotKey);
                 var offset = saved is null ? (0.0, 0.0) : CReviewOffsetData.ToScanner(parameters, point.HeadNo, saved.ReviewOffsetX, saved.ReviewOffsetY, saved.IsDesignCoordinate);
-                rows.Add(new ST_CORRECTION_REVIEW_OFFSET_ROW(shotKey, $"H{point.HeadNo:00}", offset.Item1, offset.Item2, "CURRENT"));
+                rows.Add(new ST_CORRECTION_REVIEW_OFFSET_ROW(shotKey, $"H{point.HeadNo:00}", offset.Item1, offset.Item2,
+                    saved is null || saved.IsMeasurementOffsetInitialized ? "EMPTY" : "CURRENT"));
             }
 
             return rows;
@@ -2399,10 +2467,15 @@
             return normalized.StartsWith("CELL", StringComparison.Ordinal) ? normalized : $"CELL{cellNo}_{normalized}";
         }
 
+        private Task<ST_REVIEW_OFFSET_FILE_DATA?> SaveReviewOffsetFromResult(
+            string recipeId,IReadOnlyList<ST_REVIEW_OFFSET_ROW> rows,string sourceResultFile)
+            => throw new InvalidOperationException("Review Offset 계산 기준을 함께 전달해야 합니다. 최신 기준으로 다시 계산하세요.");
+
         private async Task<ST_REVIEW_OFFSET_FILE_DATA?> SaveReviewOffsetFromResult(
             string recipeId,
             IReadOnlyList<ST_REVIEW_OFFSET_ROW> rows,
-            string sourceResultFile)
+            string sourceResultFile,
+            ST_REVIEW_OFFSET_FILE_DATA basis)
         {
             if (string.IsNullOrWhiteSpace(sourceResultFile))
             {
@@ -2427,11 +2500,14 @@
 
             try
             {
-                return await Task.Run(() => _reviewOffsetFile.SaveNewFromSource(
+                var saved = await Task.Run(() => _reviewOffsetFile.SaveNewFromSourceIfUnchanged(
                     recipeId,
+                    basis,
                     rows,
                     sourceResultFile,
                     allowDuplicate));
+                await RefreshManualInspectionAfterReview();
+                return saved;
             }
             catch (CReviewOffsetDuplicateSourceException duplicate) when (!allowDuplicate)
             {
@@ -2441,11 +2517,14 @@
                     return null;
                 }
 
-                return await Task.Run(() => _reviewOffsetFile.SaveNewFromSource(
+                var saved = await Task.Run(() => _reviewOffsetFile.SaveNewFromSourceIfUnchanged(
                     recipeId,
+                    basis,
                     rows,
                     sourceResultFile,
                     allowDuplicate: true));
+                await RefreshManualInspectionAfterReview();
+                return saved;
             }
         }
 
@@ -2685,6 +2764,7 @@
 #region Alarm
         public override async Task StopForHeavyAlarm()
         {
+            var manualInspectionStop = ManualInspection.StopAsync();
             if (Review is not null)
                 await Review.StopForHeavyAlarm();
             _roughCancellation?.Cancel();
@@ -2693,6 +2773,7 @@
             if (_isReviewOperationRunning)
                 _reviewManager.Stop();
             if (_defaultStopped is { } stopped) await stopped.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await manualInspectionStop;
         }
 
 #endregion
@@ -3097,7 +3178,7 @@
                 token.ThrowIfCancellationRequested();
                 if (initial)
                     Fine.SetShiftOffset(shiftOffsetX, shiftOffsetY);
-                var request = Fine.CreateRequest(start, resume);
+                var request = Fine.CreateRequest(start, resume, ResolveManualFineGlassId());
                 if (version != Fine.SourceVersion)
                     throw new InvalidOperationException("검사 대상이 변경되었습니다. 다시 확인해 주세요.");
                 token.ThrowIfCancellationRequested();
@@ -3141,6 +3222,16 @@
             }
         }
 
+        private string ResolveManualFineGlassId()
+        {
+            var product = _defaultManager?.Product().Current;
+            return product is not null
+                && product.RecipeId.Equals(Fine.RecipeId, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(product.GlassId)
+                    ? product.GlassId.Trim()
+                    : "UNLINKED";
+        }
+
 #endregion
 #region FineOffset
         private async Task ExecuteFineOffsetAction(
@@ -3177,12 +3268,15 @@
                 var settings = LoadSimpleOffsetSettings();
                 EnsureSource(recipe, settings);
                 // Capture full-precision results on the UI dispatcher. Calculation and file I/O run off the UI thread.
+                if (!initialize)
+                    ObserveSharedReviewInitialization(await _reviewOffsetFile.LoadLatest(recipe.Id));
                 var input = initialize ? null : Fine.CreateOffsetInput();
                 var targets = Fine.GetOffsetTargets();
                 var deltas = initialize ? targets.Select(point => new ST_FINE_OFFSET_DELTA(point, 0, 0)).ToArray() : await Task.Run(() => CReviewManager.CalculateFineOffsets(input!.Targets, input.Measurements, input.Flip));
                 var cells = deltas.Select(delta => delta.Shot.CellNo).Distinct().Count();
                 var preserved = Fine.GetOffsetTargets().Count - deltas.Count;
-                var message = $"현재 레시피: {recipe.Name}\n대상: {cells:N0} Cells / {deltas.Count:N0} Shots\n\n" + (initialize ? "레시피 전체 Shot의 Review Offset X/Y를 0.000으로 초기화하시겠습니까?\n되돌릴 수 없습니다." : $"{Fine.LineCount} Line · 같은 Cell/열 기준 " + (Fine.LineCount == 1 ? "측정값" : "Y 방향 Lagrange 보간값") + "을 기존 Review Offset에 누적하시겠습니까?\nVision Flip 변환값을 설계 좌표로 저장합니다." + (preserved > 0 ? $"\n검사 기준값이 없는 {preserved:N0}개 Shot은 기존 값을 유지합니다." : "")) + "\n새 REVIEW OFFSET 파일을 생성합니다.";
+                var message = $"현재 레시피: {recipe.Name}\n대상: {cells:N0} Cells / {deltas.Count:N0} Shots\n\n" + (initialize ? "레시피 전체 Shot의 측정 Review 보정값을 없음 상태로 초기화하시겠습니까?\n실측 오차 0으로 표시하지 않으며 이전 파일은 보존합니다." : $"{Fine.LineCount} Line · 같은 Cell/열 기준 " + (Fine.LineCount == 1 ? "측정값" : "Y 방향 Lagrange 보간값") + "을 기존 Review Offset에 누적하시겠습니까?\nVision Flip·Y 주행 방향을 변환한 설계 좌표로 저장합니다." + (preserved > 0 ? $"\n검사 기준값이 없는 {preserved:N0}개 Shot은 기존 값을 유지합니다." : "")) + "\n새 REVIEW OFFSET 파일을 생성합니다.";
+                if (!initialize) message += "\n\n현재 보정을 반영해 새로 가공한 결과의 잔차인지 확인하세요. 같은 가공 흔적을 다시 측정한 오차를 반복 누적하면 과보정될 수 있습니다.";
                 if (!confirm(title, message))
                     return;
                 recipe = await LoadSelectedOutputViewerRecipe(CancellationToken.None, fallbackToFirst: false) ?? throw new InvalidOperationException("현재 레시피가 없습니다.");
@@ -3203,20 +3297,22 @@
                         var key = (point.CellNo, NormalizeReviewOffsetShotId(name));
                         var previous = rows.GetValueOrDefault(key);
                         var current = initialize || previous is null ? (X: 0.0, Y: 0.0) : CReviewOffsetData.ToDesign(parameters, point.HeadNo, previous.ReviewOffsetX, previous.ReviewOffsetY, previous.IsDesignCoordinate);
-                        rows[key] = new(point.CellNo, key.Item2, CAlignShotOffsetData.RoundValue(current.X + delta.X), CAlignShotOffsetData.RoundValue(current.Y + delta.Y))
+                        var designDelta = CReviewMeasurementOffset.StageToDesign(parameters,delta.X,delta.Y);
+                        rows[key] = new(point.CellNo, key.Item2, CAlignShotOffsetData.RoundValue(current.X + designDelta.X), CAlignShotOffsetData.RoundValue(current.Y + designDelta.Y))
                         {
-                            IsDesignCoordinate = true
+                            IsDesignCoordinate = true,
+                            IsMeasurementOffsetInitialized = initialize
                         };
                     }
 
-                    return rows.Values
+                    return (Basis: latest,Rows: rows.Values
                         .OrderBy(row => row.CellId)
                         .ThenBy(row => row.ShotId)
-                        .ToArray();
+                        .ToArray());
                 });
                 var saved = initialize
-                    ? await Task.Run(() => _reviewOffsetFile.SaveNew(recipe.Id, mergedRows))
-                    : await SaveReviewOffsetFromResult(recipe.Id, mergedRows, sourceResultFile);
+                    ? await Task.Run(() => _reviewOffsetFile.SaveNewIfLatestUnchanged(recipe.Id, mergedRows.Basis,mergedRows.Rows))
+                    : await SaveReviewOffsetFromResult(recipe.Id, mergedRows.Rows, sourceResultFile,mergedRows.Basis);
                 if (saved is null)
                 {
                     _statusReporter("FINE Offset Apply: 동일한 검사 결과의 중복 적용을 취소했습니다.");
@@ -3233,6 +3329,7 @@
                     if (!initialize)
                         _reviewManager?.FineMonitor.MarkOffsetSaved(Fine.MonitorRunId, saved.FileName);
                 }
+                if (initialize) ObserveSharedReviewInitialization(saved);
 
                 _statusReporter($"{title}: {saved.FileName}");
                 completed($"{title} 완료", $"{deltas.Count:N0}개 Shot의 Review Offset을 {(initialize ? "초기화" : "누적 적용")}했습니다.\n{saved.FileName}");
@@ -4089,8 +4186,17 @@
 
                 if (action is not ("OFFSET_APPLY" or "OFFSET_INIT"))
                     return;
+                if (!initialize)
+                {
+                    // Tab refresh is asynchronous. Recheck the authoritative reset metadata before
+                    // capturing deltas so a fast Apply click cannot use a pre-Init representative.
+                    ObserveSharedReviewInitialization(await _reviewOffsetFile.LoadLatest(recipe.Id));
+                    if (!request.Rows.Any(row => inspection.HasApplicableMeasurement(
+                            request.TargetHeads.GetValueOrDefault((row.CellId, row.ShotId), request.HeadNo), row.CellId)))
+                        throw new InvalidOperationException("적용할 새 ROUGH 측정값이 없습니다. 초기화한 범위는 다시 측정하세요.");
+                }
                 var deltas = request.Rows.ToDictionary(row => (row.CellId, row.ShotId), row => initialize ? (X: 0.0, Y: 0.0) : inspection.IncrementForShot(request.TargetHeads.GetValueOrDefault((row.CellId, row.ShotId), request.HeadNo), row.CellId));
-                if (!confirm(initialize ? "Offset Init" : "Offset Apply", $"현재 레시피: {recipe.Name}\n{Rough.SelectedHeadsText} / {inspection.Rows.Count}개 기준 Shot / {request.Rows.Count:N0}개 적용 Shot\n\n" + (initialize ? "이 범위의 Review Offset X/Y를 0.000으로 초기화하시겠습니까?" : "OK 결과의 보정량만 기존 설계 Review Offset에 누적하시겠습니까?\nNG·미검사·이미 적용한 결과는 0.000을 누적하여 기존값을 유지합니다.") + "\n새 REVIEW OFFSET 파일을 생성합니다."))
+                if (!confirm(initialize ? "Offset Init" : "Offset Apply", $"현재 레시피: {recipe.Name}\n{Rough.SelectedHeadsText} / {inspection.Rows.Count}개 기준 Shot / {request.Rows.Count:N0}개 적용 Shot\n\n" + (initialize ? "이 범위의 측정 Review 보정값을 없음 상태로 초기화하시겠습니까?" : "OK 결과의 보정량만 기존 설계 Review Offset에 누적하시겠습니까?\nNG·미검사·이미 적용한 결과의 기존 보정값과 없음 상태는 유지합니다.\n\n현재 보정을 반영한 새 가공의 잔차인지 확인하세요. 같은 가공 흔적의 오차를 반복 누적하면 과보정될 수 있습니다.") + "\n새 REVIEW OFFSET 파일을 생성합니다."))
                     return;
                 EnsureSimpleOffsetSource(request, await LoadSelectedOutputViewerRecipe(CancellationToken.None, false) ?? throw new InvalidOperationException("현재 레시피가 없습니다."), LoadSimpleOffsetSettings());
                 var parameters = BuildOutputViewerParameterMap(recipe, settings);
@@ -4105,23 +4211,30 @@
                     {
                         var key = (target.CellId, target.ShotId);
                         var previous = merged.GetValueOrDefault(key);
+                        var hasMeasurement = inspection.HasApplicableMeasurement(request.TargetHeads.GetValueOrDefault(key, request.HeadNo), target.CellId);
+                        // NG, unmeasured and already-consumed representatives add no new evidence.
+                        // Preserve their old state/absence instead of inventing a measured zero row.
+                        if (!initialize && !hasMeasurement)
+                            continue;
                         var current = previous is null ? (X: 0.0, Y: 0.0) : CReviewOffsetData.ToDesign(parameters, request.TargetHeads.GetValueOrDefault(key, request.HeadNo), previous.ReviewOffsetX, previous.ReviewOffsetY, previous.IsDesignCoordinate);
                         var delta = deltas[key];
-                        merged[key] = previous is { IsDesignCoordinate: true } && !initialize && delta == (0, 0) ? previous : target with
+                        merged[key] = previous is { IsDesignCoordinate: true } && !initialize && delta == (0, 0) ? previous with { IsMeasurementOffsetInitialized = false, MeasurementInitializedAt = null } : target with
                         {
                             ReviewOffsetX = initialize ? 0 : CRoughCorrectionPanel.Round(current.X + delta.X),
-                            ReviewOffsetY = initialize ? 0 : CRoughCorrectionPanel.Round(current.Y + delta.Y)
+                            ReviewOffsetY = initialize ? 0 : CRoughCorrectionPanel.Round(current.Y + delta.Y),
+                            IsMeasurementOffsetInitialized = initialize,
+                            MeasurementInitializedAt = null
                         };
                     }
 
-                    return merged.Values
+                    return (Basis: latest,Rows: merged.Values
                         .OrderBy(row => row.CellId)
                         .ThenBy(row => row.ShotId)
-                        .ToArray();
+                        .ToArray());
                 });
                 var saved = initialize
-                    ? await Task.Run(() => _reviewOffsetFile.SaveNew(recipe.Id, mergedRows))
-                    : await SaveReviewOffsetFromResult(recipe.Id, mergedRows, sourceResultFile);
+                    ? await Task.Run(() => _reviewOffsetFile.SaveNewIfLatestUnchanged(recipe.Id, mergedRows.Basis,mergedRows.Rows))
+                    : await SaveReviewOffsetFromResult(recipe.Id, mergedRows.Rows, sourceResultFile,mergedRows.Basis);
                 if (saved is null)
                 {
                     _statusReporter("ROUGH Offset Apply: 동일한 검사 결과의 중복 적용을 취소했습니다.");
@@ -4133,6 +4246,7 @@
                 inspection.MarkApplied(initialize);
                 Rough.AcceptSavedOffsets(saved, request.Rows, recipe, settings);
                 Simple.Update(recipe, settings, saved);
+                if (initialize) ObserveSharedReviewInitialization(saved);
                 _statusReporter($"ROUGH Review Offset 저장: {saved.FileName}");
                 completed(initialize ? "Offset Init 완료" : "Offset Apply 완료", $"{saved.FileName}\n{request.Rows.Count:N0}개 Shot의 Review Offset을 저장했습니다.");
             }
@@ -4161,13 +4275,13 @@
 
 #endregion
 #region SimpleOffset
-        private async Task ExecuteReviewOffsetRollback(
+        private async Task<bool> ExecuteReviewOffsetRollback(
             Func<string, string, bool>? confirm = null,
             Action<string, string>? completed = null,
             Action<string, string>? warn = null)
         {
             if (_isReviewOperationRunning)
-                return;
+                return false;
 
             const string title = "Offset Rollback";
             confirm ??= (caption, message) => CRecipeConfirmDialog.ShowConfirmation(
@@ -4200,7 +4314,7 @@
                     + "이전 파일이 없으면 Review Offset이 없는 상태(0.000)로 돌아갑니다.\n"
                     + "롤백 후 기존 가공 준비 데이터는 무효화되므로 DoReady를 다시 실행해야 합니다.";
                 if (!confirm(title, message))
-                    return;
+                    return false;
 
                 recipe = await LoadSelectedOutputViewerRecipe(CancellationToken.None, fallbackToFirst: false)
                     ?? throw new InvalidOperationException("현재 선택된 레시피가 없습니다.");
@@ -4231,11 +4345,13 @@
                 var resultMessage = $"{rollback.RemovedFileName}을 롤백했습니다.\n{activeText}\n가공 전 DoReady를 다시 실행해 주세요.";
                 _statusReporter(resultMessage.Replace(Environment.NewLine, " "));
                 completed("Offset Rollback 완료", resultMessage);
+                return true;
             }
             catch (Exception exception)
             {
                 _statusReporter($"{title}: {exception.Message}");
                 warn($"{title} 확인", exception.Message);
+                return false;
             }
             finally
             {
@@ -4300,7 +4416,7 @@
                 }
 
                 EnsureSimpleOffsetSource(request!, recipe, settings);
-                var message = $"현재 레시피: {recipe.Name}\n대상: {request!.Scope} / {request.Rows.Count:N0} Shot\n" + $"Design Offset: X {request.X:0.000} / Y {request.Y:0.000} mm\n\n" + (action == "OFFSET_INIT" ? "해당 범위의 Review Offset X/Y를 모두 0.000으로 초기화하시겠습니까?" : "해당 범위의 모든 Shot을 입력한 X/Y 값으로 덮어쓰시겠습니까?") + "\n선택 범위 밖의 값은 유지하고 새 REVIEW OFFSET 파일을 생성합니다.";
+                var message = $"현재 레시피: {recipe.Name}\n대상: {request!.Scope} / {request.Rows.Count:N0} Shot\n" + (action == "OFFSET_INIT" ? "측정 보정값 없음 · 실측 오차 0이 아님\n\n" : $"Design Offset: X {request.X:0.000} / Y {request.Y:0.000} mm\n\n") + (action == "OFFSET_INIT" ? "해당 범위의 측정 Review 보정값을 없음 상태로 초기화하시겠습니까?" : "해당 범위의 모든 Shot을 입력한 X/Y 값으로 덮어쓰시겠습니까?") + "\n선택 범위 밖의 값은 유지하고 새 REVIEW OFFSET 파일을 생성합니다.";
                 if (!confirm(title, message))
                     return;
                 recipe = await LoadSelectedOutputViewerRecipe(CancellationToken.None, fallbackToFirst: false) ?? throw new InvalidOperationException("현재 선택된 레시피가 없습니다.");
@@ -4320,13 +4436,14 @@
                         };
                     }
 
-                    return await _reviewOffsetFile.SaveNew(recipe.Id, rows.Values.OrderBy(row => row.CellId).ThenBy(row => row.ShotId, StringComparer.Ordinal).ToArray());
+                    return await _reviewOffsetFile.SaveNewIfLatestUnchanged(recipe.Id, latest, rows.Values.OrderBy(row => row.CellId).ThenBy(row => row.ShotId, StringComparer.Ordinal).ToArray());
                 });
                 _simpleOffsetRecipeId = result.RecipeId;
                 _simpleOffsetLoad = Task.FromResult(result);
                 Simple.AcceptSavedOffsets(result, request.Rows, recipe, settings);
                 Rough.Update(recipe, settings, result);
-                var resultMessage = $"{request.Scope} / {request.Rows.Count:N0} Shot의 Review Offset을 " + (action == "OFFSET_INIT" ? "0.000으로 초기화했습니다." : "입력값으로 저장했습니다.") + $"\n{result.FileName}";
+                if (action == "OFFSET_INIT") ObserveSharedReviewInitialization(result);
+                var resultMessage = $"{request.Scope} / {request.Rows.Count:N0} Shot의 Review Offset을 " + (action == "OFFSET_INIT" ? "없음 상태로 초기화했습니다." : "입력값으로 저장했습니다.") + $"\n{result.FileName}";
                 _statusReporter(resultMessage);
                 completed($"{title} 완료", resultMessage);
             }
@@ -4345,6 +4462,15 @@
         }
 
         private ST_SYSTEM_PARAMETER[] LoadSimpleOffsetSettings() => _settingManager.LoadSection(EN_SETTING_TAB.Option).Concat(_settingManager.LoadSection(EN_SETTING_TAB.Motor)).ToArray();
+        private void ObserveSharedReviewInitialization(ST_REVIEW_OFFSET_FILE_DATA saved)
+        {
+            _simpleOffsetRecipeId = saved.RecipeId;
+            _simpleOffsetLoad = Task.FromResult(saved);
+            Rough.Inspection?.ObserveOffsetInitializations(saved);
+            Fine.ObserveOffsetInitializations(saved);
+            _ = RefreshManualInspectionAfterReview();
+        }
+
         private static void EnsureSimpleOffsetSource(ST_SIMPLE_OFFSET_CHANGE request, ST_RECIPE_DEFINITION recipe, IReadOnlyList<ST_SYSTEM_PARAMETER> settings)
         {
             var parameters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -5887,7 +6013,9 @@
                 GroupCountY = shot.GroupCountY,
                 IsMasked = state.IsMasked,
                 IsChessSkipped = state.IsChessSkipped,
-                StoredTitle = "Design Offset (mm)"
+                StoredTitle = "Design Offset (mm)",
+                HasMeasurementValue = !_reviewOffsets || CReviewOffsetData.HasMeasurementValue(_parameters,
+                    $"CELL{shot.CellNo}_{CReviewShotNameFormatter.ToMatrixName(shot.CellShotNo, shot.GroupCountX)}_REVIEW_OFFSET_")
             };
         }
 
@@ -6080,10 +6208,11 @@
         public bool IsMasked { get; init; }
         public bool IsChessSkipped { get; init; }
         public string StoredTitle { get; init; } = "Design Offset (mm)";
-        public string DesignOffsetX => Format(StoredX);
-        public string DesignOffsetY => Format(StoredY);
-        public string ScannerOffsetGx => Format(ScannerX);
-        public string ScannerOffsetGy => Format(ScannerY);
+        public bool HasMeasurementValue { get; init; } = true;
+        public string DesignOffsetX => HasMeasurementValue ? Format(StoredX) : "—";
+        public string DesignOffsetY => HasMeasurementValue ? Format(StoredY) : "—";
+        public string ScannerOffsetGx => HasMeasurementValue ? Format(ScannerX) : "—";
+        public string ScannerOffsetGy => HasMeasurementValue ? Format(ScannerY) : "—";
         public string CoordinateDetail => $"{HeadTransform}\n{(IsMasked ? "MASKING" : IsChessSkipped ? "CHESS / LASER OFF" : "SHOT")}";
 
         private static string Format(double value) => CAlignShotOffsetData.RoundValue(value).ToString("F3", CultureInfo.InvariantCulture);
@@ -6119,6 +6248,9 @@
         private int _sourceVersion;
         private bool _operationRunning;
         private readonly Dictionary<string, ST_FINE_REVIEW_LINE> _lastSnapshots = new();
+        private readonly Dictionary<string, DateTimeOffset> _seenOffsetInitializations = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DateTimeOffset> _measurementObservedAt = new(StringComparer.OrdinalIgnoreCase);
+        private string _initializationRecipeId = "";
         private double _width = 780, _height = 660;
         public event PropertyChangedEventHandler? PropertyChanged;
         public event Action? SourceInvalidated;
@@ -6138,6 +6270,7 @@
         public double PreviewHeight { get; private set; } = 660;
         public IReadOnlyList<ST_FINE_CELL_VISUAL> Cells { get; private set; } = [];
         public IReadOnlyList<CFineInspectionLine> Lines { get; private set; } = [];
+        public IReadOnlyList<ST_REVIEW_PLAN_POINT> PlannedInspectionPoints { get; private set; } = [];
         public IReadOnlyList<ST_FINE_LINE_VISUAL> LineVisuals { get; private set; } = [];
         public IReadOnlyList<PointCollection> Connections { get; private set; } = [];
 
@@ -6295,6 +6428,7 @@
             SourceInvalidated?.Invoke();
             _lastSnapshots.Clear();
             _recipe = null;
+            _seenOffsetInitializations.Clear(); _measurementObservedAt.Clear(); _initializationRecipeId = "";
             LastResultPath = "";
             _offsetApplied = false;
             RecipeId = "";
@@ -6306,6 +6440,7 @@
             _parameters = new Dictionary<string, string>();
             PreviewImage = null;
             Lines = [];
+            PlannedInspectionPoints = [];
             Cells = [];
             LineVisuals = [];
             Connections = [];
@@ -6322,6 +6457,7 @@
         {
             if (_source is null)
             {
+                PlannedInspectionPoints = [];
                 Notify();
                 return;
             }
@@ -6334,7 +6470,11 @@
             _offsetApplied = false;
             _shiftOffsetX = 0.0;
             _shiftOffsetY = 0.0;
+            _measurementObservedAt.Clear();
             var selection = CReviewRulePlanBuilder.Build(_source, new(EN_REVIEW_CORRECTION_RULE.Fine, EN_REVIEW_CORRECTION_SCOPE.HeadCell, SelectedBeam, "", EN_REVIEW_REFERENCE_LINE.First, LineCount)).ShotKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            PlannedInspectionPoints = _source.Points
+                .Where(point => selection.Contains(point.ShotKey))
+                .ToArray();
             var cellModels = _source.Points.Select(point => point.CellNo).Distinct().ToDictionary(cell => cell, cell => CRecipeModelPixelCountReader.ReadCellModelType(_parameters, cell));
             var counts = cellModels.Values.GroupBy(model => model).ToDictionary(group => group.Key, group => group.Count());
             var result = new List<CFineInspectionLine>();
@@ -6429,7 +6569,7 @@
             Notify();
         }
 
-        public ST_FINE_REVIEW_REQUEST CreateRequest(int startLineNo = 1, bool resume = false)
+        public ST_FINE_REVIEW_REQUEST CreateRequest(int startLineNo = 1, bool resume = false, string? glassId = null)
         {
             if (_recipe is null)
                 throw new InvalidOperationException("현재 레시피가 없습니다.");
@@ -6454,9 +6594,10 @@
                 ShiftOffsetX = _shiftOffsetX,
                 ShiftOffsetY = _shiftOffsetY
             };
+            var resolvedGlassId = string.IsNullOrWhiteSpace(glassId) ? "UNLINKED" : glassId.Trim();
             return new(plan, Array.AsReadOnly(lines), IsFlying ? EN_FINE_INSPECTION_METHOD.Flying : EN_FINE_INSPECTION_METHOD.PtoP, startLineNo, resume)
             {
-                Context = new(RecipeName, "-", "MANUAL FINE", LineCount, new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(new Dictionary<string, string>(_parameters)))
+                Context = new(RecipeName, resolvedGlassId, "MANUAL FINE", LineCount, new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(new Dictionary<string, string>(_parameters)))
             };
         }
 
@@ -6531,6 +6672,8 @@
             {
                 if (_lastSnapshots.GetValueOrDefault(incoming.Key) == incoming || !byKey.TryGetValue(incoming.Key, out var line))
                     continue;
+                foreach (var point in incoming.Points.Where(point => point.State is EN_REVIEW_POINT_STATE.Ok or EN_REVIEW_POINT_STATE.Ng || point.Judge == "ERROR"))
+                    _measurementObservedAt[point.ShotKey] = DateTimeOffset.UtcNow;
                 layoutChanged |= line.ApplyProgress(incoming, _source!.VisionFlipType);
                 _lastSnapshots[incoming.Key] = incoming;
             }
@@ -6779,9 +6922,78 @@
         }
 
         private void RefreshOffsetEligibility() => _allOffsetResultsOk = Lines.Count > 0 && Lines.All(line => line.State == EN_FINE_LINE_STATE.Complete && line.NgCount == 0 && line.Points.All(point => point.State == EN_REVIEW_POINT_STATE.Ok && string.Equals(point.Judge?.Trim(), "OK", StringComparison.OrdinalIgnoreCase)));
+
+        /// <summary>Invalidate pre-Init anchors for affected Cell/design-X interpolation columns.
+        /// Init of a non-inspected Shot still affects the anchors that produce that whole column.
+        /// Repeated reads of the same row epoch must never clear a later fresh measurement.</summary>
+        public void ObserveOffsetInitializations(ST_REVIEW_OFFSET_FILE_DATA file)
+        {
+            if (_source is null || !string.Equals(file.RecipeId, RecipeId, StringComparison.OrdinalIgnoreCase)) return;
+            if (_initializationRecipeId != RecipeId)
+            {
+                _initializationRecipeId = RecipeId;
+                _seenOffsetInitializations.Clear();
+            }
+            static string Key(int cell, string shot) => $"{cell}:{shot.Trim().Replace('-', '_').Replace('.', '_').ToUpperInvariant()}";
+            var targets = _source.Points.ToDictionary(point => Key(point.CellNo,
+                CReviewShotNameFormatter.ToMatrixName(point.ShotNo, point.PixelCountX)), StringComparer.OrdinalIgnoreCase);
+            var columns = new Dictionary<(int Cell, double X), DateTimeOffset>();
+            foreach (var row in file.Rows.Where(row => row.IsMeasurementOffsetInitialized))
+            {
+                var key = Key(row.CellId, row.ShotId);
+                if (!targets.TryGetValue(key, out var target)) continue;
+                var epoch = row.MeasurementInitializedAt ?? file.SavedAt;
+                if (_seenOffsetInitializations.TryGetValue(key, out var seen) && seen == epoch) continue;
+                _seenOffsetInitializations[key] = epoch;
+                var column = (target.CellNo, Math.Round(target.DesignX, 6));
+                if (!columns.TryGetValue(column, out var previous) || previous < epoch) columns[column] = epoch;
+            }
+            var cleared = false;
+            foreach (var line in Lines)
+            {
+                var changed = false;
+                var points = line.Points.Select(point =>
+                {
+                    if (!columns.TryGetValue((point.CellNo, Math.Round(point.DesignX, 6)), out var epoch)
+                        || _measurementObservedAt.GetValueOrDefault(point.ShotKey, DateTimeOffset.MinValue) > epoch
+                        || point.State == EN_REVIEW_POINT_STATE.Ready && point.Judge == "WAIT") return point;
+                    changed = true;
+                    return point with { State = EN_REVIEW_POINT_STATE.Ready, Judge = "WAIT", ErrorX = 0, ErrorY = 0 };
+                }).ToArray();
+                if (!changed) continue;
+                line.UpdateRoute(points);
+                line.ApplyResults(points.Where(point => point.State is EN_REVIEW_POINT_STATE.Ok or EN_REVIEW_POINT_STATE.Ng or EN_REVIEW_POINT_STATE.Current || point.Judge == "ERROR")
+                    .Select(point => new ST_FINE_SHOT_RESULT(point.ShotKey,
+                        point.State is EN_REVIEW_POINT_STATE.Ok or EN_REVIEW_POINT_STATE.Ng ? point.ErrorX : null,
+                        point.State is EN_REVIEW_POINT_STATE.Ok or EN_REVIEW_POINT_STATE.Ng ? point.ErrorY : null,
+                        point.State == EN_REVIEW_POINT_STATE.Current ? "RUNNING" : point.Judge)).ToArray(), _source.VisionFlipType);
+                line.Update(line.NgCount > 0 ? EN_FINE_LINE_STATE.Ng : EN_FINE_LINE_STATE.Wait);
+                cleared = true;
+            }
+            if (!cleared) return;
+            _lastSnapshots.Clear(); LastResultPath = ""; _offsetApplied = false;
+            RefreshOffsetEligibility();
+            Status = "측정 보정 초기화 · 해당 보정 열의 이전 측정은 새 검사 후 적용하세요.";
+            Notify();
+        }
+
         public void AcceptOffsetSave(bool initialize, string fileName)
         {
             _offsetApplied = !initialize;
+            if (initialize)
+            {
+                // The historic CSV is retained, but an Init is not a fresh zero measurement.
+                // Remove current residual/OK eligibility just as the Manual Inspection workspace does.
+                _lastSnapshots.Clear();
+                LastResultPath = "";
+                foreach (var line in Lines)
+                {
+                    line.UpdateRoute(line.Points.Select(point => point with { State = EN_REVIEW_POINT_STATE.Ready, Judge = "WAIT", ErrorX = 0, ErrorY = 0 }).ToArray());
+                    line.ApplyResults([], _source?.VisionFlipType ?? EN_VISION_FLIP_TYPE.Normal);
+                    line.Update(EN_FINE_LINE_STATE.Wait);
+                }
+                RefreshOffsetEligibility();
+            }
             Status = $"Review Offset {(initialize ? "초기화" : "누적 적용")} 완료 · {fileName}";
             Notify();
         }
@@ -7135,7 +7347,7 @@
         {
             get
             {
-                return FormatDisplayValue(OffsetXValue);
+                return State == "EMPTY" ? "—" : FormatDisplayValue(OffsetXValue);
             }
         }
 
@@ -7143,7 +7355,7 @@
         {
             get
             {
-                return FormatDisplayValue(OffsetYValue);
+                return State == "EMPTY" ? "—" : FormatDisplayValue(OffsetYValue);
             }
         }
 
@@ -7151,7 +7363,7 @@
         {
             get
             {
-                return CStatusBrush.ForDisplayState(State);
+                return State == "EMPTY" ? CStatusBrush.Muted : CStatusBrush.ForDisplayState(State);
             }
         }
 
@@ -7161,6 +7373,7 @@
             {
                 return State.Trim().ToUpperInvariant() switch
                 {
+                    "EMPTY" => CStatusBrush.Muted,
                     "PENDING" => CStatusBrush.Wait,
                     "SAVED" => CStatusBrush.Online,
                     _ => CStatusBrush.PrimaryText
@@ -7273,15 +7486,17 @@
                     break;
             }
 
+            var emptyReview = selectedKind == "REVIEW" && !CReviewOffsetData.HasMeasurementValue(_parameters,
+                $"CELL{shot.CellNo}_{name}_REVIEW_OFFSET_");
             return new(
                 shot.ShotKey,
                 name,
                 $"H{shot.HeadNo:00}",
-                Number(saved.X),
-                Number(saved.Y),
-                Number(converted.X),
-                Number(converted.Y),
-                detail,
+                emptyReview ? "—" : Number(saved.X),
+                emptyReview ? "—" : Number(saved.Y),
+                emptyReview ? "—" : Number(converted.X),
+                emptyReview ? "—" : Number(converted.Y),
+                emptyReview ? detail + "\n측정 보정값 없음 · 미적용 또는 초기화" : detail,
                 shot.ShotKey.Equals(_selectedShotKey, StringComparison.OrdinalIgnoreCase));
         }
 
@@ -7343,6 +7558,9 @@
             CAlignKeyMarginSettings.DefaultMarginY);
         private IReadOnlyDictionary<string, string> _parameters = new Dictionary<string, string>();
         private string _targetSignature = "";
+        private readonly Dictionary<string, DateTimeOffset> _seenOffsetInitializations = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DateTimeOffset> _measurementObservedAt = new(StringComparer.OrdinalIgnoreCase);
+        private string _initializationRecipeId = "";
         private int _sourceVersion;
         private const int DefaultBeamNo = 11;
         private int _selectedBeam = DefaultBeamNo;
@@ -7400,6 +7618,7 @@
                 SourceInvalidated?.Invoke();
                 _targetSignature = "";
                 Rows = [];
+                _measurementObservedAt.Clear();
                 LastResultPath = "";
                 _shiftOffsetX = 0.0;
                 _shiftOffsetY = 0.0;
@@ -7418,6 +7637,7 @@
         public void Clear()
         {
             _sourceVersion++;
+            _seenOffsetInitializations.Clear(); _measurementObservedAt.Clear(); _initializationRecipeId = "";
             SourceInvalidated?.Invoke();
             _recipe = null;
             _targetSignature = "";
@@ -7439,7 +7659,7 @@
             if (_targetSignature == signature)
             {
                 foreach (var row in Rows)
-                    row.SetCurrent(ReadDesignOffset(row.Point.HeadNo, row.Point.CellNo, row.ShotName));
+                    row.SetCurrent(ReadDesignOffset(row.Point.HeadNo, row.Point.CellNo, row.ShotName), HasStoredMeasurement(row));
                 return;
             }
 
@@ -7469,7 +7689,7 @@
 
             Rows = CReviewManager.OrderRoughTargets(points).Select((point, index) => new CRoughCorrectionRow(point with { PointNo = index + 1 }, byKey[point.ShotKey].Name, DeltaToDesign)).ToArray();
             foreach (var row in Rows)
-                row.SetCurrent(ReadDesignOffset(row.Point.HeadNo, row.Point.CellNo, row.ShotName));
+                row.SetCurrent(ReadDesignOffset(row.Point.HeadNo, row.Point.CellNo, row.ShotName), HasStoredMeasurement(row));
             Status = "검사 대기";
             Notify();
         }
@@ -7531,7 +7751,11 @@
             var points = snapshot.Points.ToDictionary(point => point.ShotKey, StringComparer.OrdinalIgnoreCase);
             foreach (var row in Rows)
                 if (points.TryGetValue(row.Point.ShotKey, out var point))
+                {
+                    if (point.State is EN_REVIEW_POINT_STATE.Ok or EN_REVIEW_POINT_STATE.Ng || point.Judge == "ERROR")
+                        _measurementObservedAt[point.ShotKey] = DateTimeOffset.UtcNow;
                     row.Update(point);
+                }
             Status = snapshot.Message;
             LastResultPath = snapshot.ResultFilePath;
             RefreshFeedback();
@@ -7585,6 +7809,51 @@
             return row is { Applied: false, Point.State: EN_REVIEW_POINT_STATE.Ok } ? row.DesignDelta : (0, 0);
         }
 
+        public bool HasApplicableMeasurement(int headNo, int cellNo) =>
+            Rows.FirstOrDefault(item => item.Point.HeadNo == headNo && (owner.IsHeadScope || item.Point.CellNo == cellNo))
+                is { Applied: false, Point.State: EN_REVIEW_POINT_STATE.Ok };
+
+        /// <summary>A representative covers its Head/Head+Cell range, not just its measured Shot.</summary>
+        public void ObserveOffsetInitializations(ST_REVIEW_OFFSET_FILE_DATA file)
+        {
+            if (_recipe is null || !string.Equals(file.RecipeId, _recipe.Id, StringComparison.OrdinalIgnoreCase)) return;
+            if (_initializationRecipeId != _recipe.Id)
+            {
+                _initializationRecipeId = _recipe.Id;
+                _seenOffsetInitializations.Clear();
+            }
+            static string Key(int cell, string shot) => $"{cell}:{shot.Trim().Replace('-', '_').Replace('.', '_').ToUpperInvariant()}";
+            var assigned = _assigned.ToDictionary(shot => Key(shot.CellNo, shot.Name), StringComparer.OrdinalIgnoreCase);
+            var affected = new List<(int Head, int Cell, DateTimeOffset Epoch)>();
+            foreach (var value in file.Rows.Where(row => row.IsMeasurementOffsetInitialized))
+            {
+                var key = Key(value.CellId, value.ShotId);
+                if (!assigned.TryGetValue(key, out var target)) continue;
+                var epoch = value.MeasurementInitializedAt ?? file.SavedAt;
+                if (_seenOffsetInitializations.TryGetValue(key, out var seen) && seen == epoch) continue;
+                _seenOffsetInitializations[key] = epoch;
+                affected.Add((target.HeadNo, target.CellNo, epoch));
+            }
+            var cleared = false;
+            foreach (var row in Rows)
+            {
+                var epoch = affected.Where(target => target.Head == row.Point.HeadNo && (owner.IsHeadScope || target.Cell == row.Point.CellNo))
+                    .Select(target => target.Epoch).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
+                if (epoch == DateTimeOffset.MinValue || _measurementObservedAt.GetValueOrDefault(row.Point.ShotKey, DateTimeOffset.MinValue) > epoch
+                    || row.Point.State == EN_REVIEW_POINT_STATE.Ready && row.Point.Judge == "WAIT") continue;
+                row.Applied = false;
+                row.Update(row.Point with { State = EN_REVIEW_POINT_STATE.Ready, Judge = "WAIT", ErrorX = 0, ErrorY = 0 });
+                cleared = true;
+            }
+            if (!cleared) return;
+            LastResultPath = "";
+            Status = "측정 보정 초기화 · 해당 대표 범위를 다시 검사하세요.";
+            Notify(); owner.RefreshInspectionDisplay();
+        }
+
+        private bool HasStoredMeasurement(CRoughCorrectionRow row) => CReviewOffsetData.HasMeasurementValue(_parameters,
+            $"CELL{row.Point.CellNo}_{row.ShotName}_REVIEW_OFFSET_");
+
         public void MarkApplied(bool initialize)
         {
             foreach (var row in Rows)
@@ -7612,9 +7881,10 @@
         private (double X, double Y) DeltaToDesign(ST_REVIEW_PLAN_POINT point)
         {
             var plan = CreatePlan();
-            // Vision Flip defines the received camera error in design coordinates.
-            // Stage direction and Head flips belong to the later script conversion.
-            var design = CReviewManager.VisionErrorToStageOffset(point.ErrorX, point.ErrorY, plan.VisionFlipType);
+            // Keep raw Vision errors untouched; Flip yields Stage mm, then remove the
+            // Stage direction before this increment joins the stored DESIGN baseline.
+            var stage = CReviewManager.VisionErrorToStageOffset(point.ErrorX, point.ErrorY, plan.VisionFlipType);
+            var design = CReviewMeasurementOffset.StageToDesign(_parameters,stage.X,stage.Y);
             return (Round(design.X), Round(design.Y));
         }
 
@@ -7632,8 +7902,8 @@
         public string Title => $"{Point.PointNo}. H{Point.HeadNo:00} / Cell{Point.CellNo:00}-{ShotName}";
         public string ReviewX => Point.ReviewTargetX.ToString("0.000", CultureInfo.InvariantCulture);
         public string StageY => Point.ReviewTargetY.ToString("0.000", CultureInfo.InvariantCulture);
-        public string CurrentX { get; private set; } = "0.000";
-        public string CurrentY { get; private set; } = "0.000";
+        public string CurrentX { get; private set; } = "—";
+        public string CurrentY { get; private set; } = "—";
         public bool Applied { get; set; }
         public (double X, double Y) DesignDelta => Point.State is EN_REVIEW_POINT_STATE.Ok or EN_REVIEW_POINT_STATE.Ng ? toDesign(Point) : (0, 0);
         public string DeltaX => Point.State is EN_REVIEW_POINT_STATE.Ok or EN_REVIEW_POINT_STATE.Ng ? CRoughCorrectionPanel.Round(Point.ErrorX).ToString("0.000", CultureInfo.InvariantCulture) : "-";
@@ -7660,10 +7930,10 @@
             Notify();
         }
 
-        public void SetCurrent((double X, double Y) value)
+        public void SetCurrent((double X, double Y) value, bool hasMeasurementValue = true)
         {
-            var x = value.X.ToString("0.000", CultureInfo.InvariantCulture);
-            var y = value.Y.ToString("0.000", CultureInfo.InvariantCulture);
+            var x = hasMeasurementValue ? value.X.ToString("0.000", CultureInfo.InvariantCulture) : "—";
+            var y = hasMeasurementValue ? value.Y.ToString("0.000", CultureInfo.InvariantCulture) : "—";
             if (CurrentX == x && CurrentY == y)
                 return;
             CurrentX = x;
@@ -7729,6 +7999,11 @@
         public bool IsHeadCellScope => _selectedScope == "HEAD_CELL";
         public IReadOnlyList<ST_SIMPLE_CORRECTION_FIRST_SHOT> FirstShotRows { get; private set; } = [];
         public IReadOnlyList<ST_SIMPLE_CORRECTION_CALLOUT> FirstShotCallouts { get; private set; } = [];
+        public IReadOnlyList<ST_SIMPLE_CORRECTION_SHOT> SelectableShots => _cells.Values
+            .SelectMany(shots => shots)
+            .Where(shot => shot.CanProcess && _selectedHeads.Contains(shot.HeadNo))
+            .OrderBy(shot => shot.SequenceNo)
+            .ToArray();
         public IReadOnlyList<CSimpleCorrectionInput> CorrectionRows { get; private set; } = [];
         public Visibility CorrectionEmptyVisibility => CorrectionRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         public string CorrectionEmptyText => _selectedHead == 0 ? "Head를 선택해 주세요." : _referenceShotKeys.Count == 0 ? "실제로 가공하는 기준 Shot이 없습니다." : "프리뷰의 Shot 박스를 선택해 주세요.";
@@ -7783,7 +8058,10 @@
             }
 
             if (RecipeId == recipe.Id && RecipeName == recipe.Name && ErrorText.Length == 0 && _parameters.Count == parameters.Count && parameters.All(item => _parameters.GetValueOrDefault(item.Key) == item.Value))
+            {
+                if (currentOffsets is not null) Inspection?.ObserveOffsetInitializations(currentOffsets);
                 return;
+            }
             var assignment = new Dictionary<string, string>(parameters, StringComparer.OrdinalIgnoreCase)
             {
                 ["HEAD_COUNT"] = "8"
@@ -7851,6 +8129,7 @@
             ErrorText = "";
             RefreshHeadPreview();
             UpdateCell();
+            if (currentOffsets is not null) Inspection?.ObserveOffsetInitializations(currentOffsets);
             Notify();
         }
 
@@ -7977,7 +8256,8 @@
             var input = CorrectionRows.SingleOrDefault() ?? throw new InvalidOperationException("프리뷰의 Shot 박스를 선택해 주세요.");
             var x = initialize ? 0 : double.Parse(input.InputX, CultureInfo.InvariantCulture);
             var y = initialize ? 0 : double.Parse(input.InputY, CultureInfo.InvariantCulture);
-            var rows = _cells.Values.SelectMany(shots => shots).Where(shot => shot.HeadNo == _selectedHead && (IsHeadScope || shot.CellNo == input.CellNo)).Select(shot => new ST_REVIEW_OFFSET_ROW(shot.CellNo, shot.Name, x, y) { IsDesignCoordinate = true }).ToArray();
+            var rows = _cells.Values.SelectMany(shots => shots).Where(shot => shot.HeadNo == _selectedHead && (IsHeadScope || shot.CellNo == input.CellNo)).Select(shot => new ST_REVIEW_OFFSET_ROW(shot.CellNo, shot.Name, x, y)
+            { IsDesignCoordinate = true, IsMeasurementOffsetInitialized = initialize }).ToArray();
             if (rows.Length == 0)
                 throw new InvalidOperationException("적용할 Shot이 없습니다.");
             return new(
@@ -8070,7 +8350,8 @@
                 }
 
                 var design = CReviewOffsetData.ToDesign(_parameters, _selectedHead, Current("X"), Current("Y"), CReviewOffsetData.IsDesignCoordinate(_parameters, $"CELL{row.CellNo}_{row.ShotName}_REVIEW_OFFSET_"));
-                input.UpdateCurrent(design.X, design.Y);
+                input.UpdateCurrent(design.X, design.Y, CReviewOffsetData.HasMeasurementValue(_parameters,
+                    $"CELL{row.CellNo}_{row.ShotName}_REVIEW_OFFSET_"));
                 return input;
             }).ToArray();
             OffsetActionCommand.NotifyCanExecuteChanged();
@@ -8320,8 +8601,8 @@
         public string ShotKey { get; } = shotKey;
         public string ShotName { get; } = shotName;
         public string Title { get; } = $"Cell{cellNo:00}-{shotName}";
-        public string CurrentX { get; private set; } = "0.000";
-        public string CurrentY { get; private set; } = "0.000";
+        public string CurrentX { get; private set; } = "—";
+        public string CurrentY { get; private set; } = "—";
         public bool HasPendingChanges => (_editedX || _editedY)
             && (!_inputX.Equals(CurrentX, StringComparison.Ordinal)
                 || !_inputY.Equals(CurrentY, StringComparison.Ordinal));
@@ -8348,18 +8629,18 @@
             }
         }
 
-        public void UpdateCurrent(double x, double y)
+        public void UpdateCurrent(double x, double y, bool hasMeasurementValue = true)
         {
-            var currentX = Format(x);
-            var currentY = Format(y);
+            var currentX = hasMeasurementValue ? Format(x) : "—";
+            var currentY = hasMeasurementValue ? Format(y) : "—";
             if (CurrentX == currentX && CurrentY == currentY)
                 return;
             CurrentX = currentX;
             CurrentY = currentY;
             if (!_editedX)
-                _inputX = currentX;
+                _inputX = Format(x);
             if (!_editedY)
-                _inputY = currentY;
+                _inputY = Format(y);
             Notify();
         }
 

@@ -290,21 +290,11 @@
 
     <Grid Visibility="{Binding CurrentScreen.IsSettingLayout, Converter={StaticResource BooleanToVisibilityConverter}}">
         <Grid.RowDefinitions>
-            <RowDefinition Height="70" />
+            <RowDefinition Height="0" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <StackPanel Grid.Row="0">
-            <TextBlock Text="SETTING / PARAMETER CONFIG"
-                       Foreground="{DynamicResource TextPrimaryBrush}"
-                       FontSize="31"
-                       FontWeight="SemiBold" />
-            <TextBlock Text="Direct grid edit for option, interface, IO and motor parameters"
-                       Foreground="{DynamicResource TextSecondaryBrush}"
-                       FontSize="16" />
-        </StackPanel>
-
-        <Grid Grid.Row="1" Margin="0,8,0,0">
+        <Grid Grid.Row="1">
             <Grid.RowDefinitions>
                 <RowDefinition Height="*" />
                 <RowDefinition Height="230" />

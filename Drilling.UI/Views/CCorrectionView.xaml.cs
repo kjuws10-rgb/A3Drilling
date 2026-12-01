@@ -27,10 +27,16 @@ public partial class CCorrectionView : UserControl
         }
 
         var review = root.CurrentScreen.Review;
-        if (review?.IsInspectionNavigationLocked == true && !ReferenceEquals(selected, _lastCorrectionReviewTab))
+        var correction = root.CurrentScreen.Correction;
+        var reviewRunning = review?.BlocksMenuNavigation == true;
+        if (correction?.BlocksMenuNavigation == true && !ReferenceEquals(selected, _lastCorrectionReviewTab))
         {
             RestoreCorrectionReviewTab(tabs);
-            CRecipeConfirmDialog.ShowWarning("검사 진행 중", "현재 검사를 중지한 후 다른 탭으로 이동해 주세요.");
+            CRecipeConfirmDialog.ShowWarning(
+                reviewRunning ? "검사 진행 중" : "작업 진행 중",
+                reviewRunning
+                    ? "현재 검사를 중지한 후 다른 탭으로 이동해 주세요."
+                    : "현재 작업이 끝난 후 다른 탭으로 이동해 주세요.");
             return;
         }
 

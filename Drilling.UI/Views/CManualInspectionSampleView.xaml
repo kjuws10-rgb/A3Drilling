@@ -1,0 +1,856 @@
+<UserControl x:Class="Drilling.UI.Views.CManualInspectionSampleView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:Drilling.UI"
+             xmlns:views="clr-namespace:Drilling.UI.Views"
+             Loaded="View_Loaded"
+             Unloaded="View_Unloaded"
+             DataContextChanged="View_DataContextChanged">
+    <UserControl.Resources>
+        <Style x:Key="SampleReviewInput" TargetType="FrameworkElement">
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding InspectionPreviewProvider.IsSampleReviewActive, RelativeSource={RelativeSource AncestorType=views:CManualInspectionSampleView}}" Value="True">
+                    <Setter Property="IsEnabled" Value="False" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="SampleHeading" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style x:Key="SampleLabel" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
+            <Setter Property="FontSize" Value="11" />
+        </Style>
+        <Style x:Key="SampleMapHeading" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style x:Key="SamplePreviewCellButton" TargetType="Button">
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Background" Value="#F4F7FA" />
+            <Setter Property="BorderBrush" Value="#3F6F98" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Foreground" Value="#203446" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="FontSize" Value="9" />
+            <Setter Property="FontWeight" Value="Bold" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="2" SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="SampleModeButton" TargetType="RadioButton">
+            <Setter Property="Height" Value="26" />
+            <Setter Property="MinWidth" Value="64" />
+            <Setter Property="Margin" Value="1,0" />
+            <Setter Property="Padding" Value="7,0" />
+            <Setter Property="Background" Value="{DynamicResource ButtonSecondaryBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource ButtonSecondaryBorderBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="FontSize" Value="10" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="ModeSurface" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"
+                                CornerRadius="3" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="ModeSurface" Property="Background" Value="{DynamicResource ButtonPrimaryBrush}" />
+                                <Setter TargetName="ModeSurface" Property="BorderBrush" Value="{DynamicResource ButtonPrimaryBorderBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource ButtonTextOnColorBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ModeSurface" Property="BorderBrush" Value="{DynamicResource MenuItemSelectedBorderBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="ModeSurface" Property="Background" Value="{DynamicResource HeaderNavPressedBackgroundBrush}" />
+                                <Setter TargetName="ModeSurface" Property="BorderBrush" Value="{DynamicResource ButtonPrimaryBorderBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="ModeSurface" Property="Opacity" Value="0.55" />
+                                <Setter Property="Cursor" Value="Arrow" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="SampleFilterToggle" TargetType="ToggleButton">
+            <Setter Property="Height" Value="26" />
+            <Setter Property="MinWidth" Value="102" />
+            <Setter Property="Margin" Value="1,0" />
+            <Setter Property="Padding" Value="7,0" />
+            <Setter Property="Background" Value="{DynamicResource ButtonSecondaryBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource ButtonSecondaryBorderBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="FontSize" Value="10" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="FilterSurface" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"
+                                CornerRadius="3" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="FilterSurface" Property="Background" Value="{DynamicResource ButtonPrimaryBrush}" />
+                                <Setter TargetName="FilterSurface" Property="BorderBrush" Value="{DynamicResource ButtonPrimaryBorderBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource ButtonTextOnColorBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="FilterSurface" Property="BorderBrush" Value="{DynamicResource MenuItemSelectedBorderBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="SampleHeadToggle" TargetType="ToggleButton">
+            <Setter Property="Width" Value="38" />
+            <Setter Property="Height" Value="30" />
+            <Setter Property="Margin" Value="1,0" />
+            <Setter Property="Padding" Value="2,0" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="Background" Value="{DynamicResource ButtonSecondaryBackgroundBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource ButtonSecondaryBorderBrush}" />
+            <Setter Property="FontSize" Value="10" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="HeadSurface" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"
+                                CornerRadius="2" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="HeadSurface" Property="Background" Value="{DynamicResource ButtonPrimaryBrush}" />
+                                <Setter TargetName="HeadSurface" Property="BorderBrush" Value="{DynamicResource ButtonPrimaryBorderBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource ButtonTextOnColorBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="HeadSurface" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="SampleCircleButton" TargetType="Button">
+            <Setter Property="Width" Value="26" />
+            <Setter Property="Height" Value="26" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Grid Width="26" Height="26">
+                            <Ellipse x:Name="Circle" Width="22" Height="22"
+                                     Fill="{DynamicResource PanelBackgroundBrush}"
+                                     Stroke="{DynamicResource ButtonSecondaryBorderBrush}" StrokeThickness="1.2" />
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Circle" Property="Stroke" Value="{DynamicResource AccentBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Circle" Property="Stroke" Value="{DynamicResource AccentBrush}" />
+                                <Setter TargetName="Circle" Property="StrokeThickness" Value="2" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="SampleAxisInput" TargetType="TextBox">
+            <Setter Property="Width" Value="58" />
+            <Setter Property="Height" Value="26" />
+            <Setter Property="Padding" Value="5,2" />
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="HorizontalContentAlignment" Value="Right" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="Background" Value="{DynamicResource GridBackgroundBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource ButtonSecondaryBorderBrush}" />
+        </Style>
+        <Style x:Key="SampleAxisLabel" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="10" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style x:Key="SampleAxisUnit" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="9" />
+            <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Margin" Value="3,0,0,0" />
+        </Style>
+        <Style x:Key="SampleComboBoxItem" TargetType="ComboBoxItem">
+            <Setter Property="Background" Value="{DynamicResource GridBackgroundBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="Padding" Value="10,6" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBoxItem">
+                        <Border x:Name="ItemBorder" Background="{TemplateBinding Background}"
+                                BorderBrush="Transparent" BorderThickness="1" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource MenuItemSelectedBackgroundBrush}" />
+                                <Setter TargetName="ItemBorder" Property="BorderBrush" Value="{DynamicResource MenuItemSelectedBorderBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource MenuItemSelectedTextBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource ButtonPrimaryBrush}" />
+                                <Setter TargetName="ItemBorder" Property="BorderBrush" Value="{DynamicResource ButtonPrimaryBorderBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource ButtonTextOnColorBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="SampleComboBox" TargetType="ComboBox">
+            <Setter Property="Height" Value="34" />
+            <Setter Property="MinWidth" Value="110" />
+            <Setter Property="HorizontalAlignment" Value="Stretch" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="Background" Value="{DynamicResource GridBackgroundBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource ButtonSecondaryBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="ItemContainerStyle" Value="{StaticResource SampleComboBoxItem}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton x:Name="ToggleButton" Focusable="False" ClickMode="Press"
+                                          IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border x:Name="Shell" Background="{DynamicResource GridBackgroundBrush}"
+                                                BorderBrush="{DynamicResource ButtonSecondaryBorderBrush}" BorderThickness="1"
+                                                CornerRadius="2" TextElement.Foreground="{DynamicResource TextPrimaryBrush}">
+                                            <Grid>
+                                                <ContentPresenter Margin="9,0,30,0" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                                                  RecognizesAccessKey="True"
+                                                                  Content="{Binding SelectionBoxItem, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                                  ContentTemplate="{Binding SelectionBoxItemTemplate, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                                  ContentStringFormat="{Binding SelectionBoxItemStringFormat, RelativeSource={RelativeSource AncestorType=ComboBox}}" />
+                                                <Path Data="M 0 0 L 5 5 L 10 0 Z" Fill="{DynamicResource TextSecondaryBrush}"
+                                                      Width="10" Height="5" Stretch="Fill" HorizontalAlignment="Right"
+                                                      VerticalAlignment="Center" Margin="0,0,10,0" />
+                                            </Grid>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Shell" Property="Background" Value="{DynamicResource MenuItemSelectedBackgroundBrush}" />
+                                                <Setter TargetName="Shell" Property="BorderBrush" Value="{DynamicResource MenuItemSelectedBorderBrush}" />
+                                                <Setter TargetName="Shell" Property="TextElement.Foreground" Value="{DynamicResource MenuItemSelectedTextBrush}" />
+                                            </Trigger>
+                                            <Trigger Property="IsChecked" Value="True">
+                                                <Setter TargetName="Shell" Property="Background" Value="{DynamicResource MenuItemSelectedBackgroundBrush}" />
+                                                <Setter TargetName="Shell" Property="BorderBrush" Value="{DynamicResource ButtonPrimaryBorderBrush}" />
+                                                <Setter TargetName="Shell" Property="TextElement.Foreground" Value="{DynamicResource MenuItemSelectedTextBrush}" />
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom"
+                                   AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
+                                <Border Background="{DynamicResource GridBackgroundBrush}"
+                                        BorderBrush="{DynamicResource ButtonSecondaryBorderBrush}" BorderThickness="1"
+                                        MinWidth="{Binding ActualWidth, ElementName=ToggleButton}">
+                                    <ScrollViewer MaxHeight="220"><ItemsPresenter /></ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45" /></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="SampleCompactComboBox" TargetType="ComboBox" BasedOn="{StaticResource SampleComboBox}">
+            <Setter Property="Height" Value="30" />
+            <Setter Property="MinWidth" Value="90" />
+            <Setter Property="Padding" Value="8,3" />
+            <Setter Property="FontSize" Value="11" />
+        </Style>
+        <Style x:Key="SampleReviewCommandButton" TargetType="Button">
+            <Setter Property="Height" Value="34" />
+            <Setter Property="Margin" Value="0,2" />
+            <Setter Property="Padding" Value="6,0" />
+            <Setter Property="Foreground" Value="{DynamicResource ButtonTextOnColorBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="HorizontalContentAlignment" Value="Center" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="CommandSurface"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="3" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="CommandSurface" Property="Opacity" Value="0.86" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="CommandSurface" Property="Opacity" Value="0.7" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="CommandSurface" Property="Opacity" Value="0.45" />
+                                <Setter Property="Cursor" Value="Arrow" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="SampleResultLoadButton" TargetType="Button" BasedOn="{StaticResource SampleReviewCommandButton}">
+            <Setter Property="Width" Value="92" />
+            <Setter Property="Height" Value="26" />
+            <Setter Property="Margin" Value="0,0,4,0" />
+            <Setter Property="Background" Value="{DynamicResource ButtonSecondaryBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource ButtonSecondaryBorderBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+        </Style>
+        <Style x:Key="SampleOffsetActionButton" TargetType="Button" BasedOn="{StaticResource SampleReviewCommandButton}">
+            <Setter Property="Height" Value="26" />
+            <Setter Property="Margin" Value="0,2" />
+            <Setter Property="Background" Value="{DynamicResource ButtonSecondaryBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource ButtonSecondaryBorderBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Style.Triggers>
+                <Trigger Property="Tag" Value="ActivePreview">
+                    <Setter Property="Background" Value="{DynamicResource ButtonPrimaryBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource ButtonPrimaryBorderBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource ButtonTextOnColorBrush}" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+    </UserControl.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="160" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <Grid Grid.Row="0" Margin="0,0,0,5">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <Border x:Name="InspectionPanel" Grid.Column="0" Style="{StaticResource PanelBorder}" Margin="0,0,5,0" Padding="12,6">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="1" />
+                        <ColumnDefinition Width="128" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Column="0" Text="INSPECTION" Style="{StaticResource SampleHeading}" />
+
+                    <StackPanel Grid.Row="1" Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Style="{StaticResource SampleReviewInput}">
+                        <TextBlock Text="MODE" Style="{StaticResource SampleAxisLabel}" Margin="0,0,8,0" />
+                        <ComboBox x:Name="InspectionModeSelector" Width="155" Style="{StaticResource SampleCompactComboBox}"
+                                  SelectionChanged="InspectionModeSelector_SelectionChanged" />
+                    </StackPanel>
+
+                    <Grid Grid.Row="2" Grid.Column="0" VerticalAlignment="Center" Style="{StaticResource SampleReviewInput}">
+                        <DockPanel x:Name="ResultEditFilesPanel" Visibility="Collapsed" LastChildFill="False">
+                            <Button x:Name="SampleResultFileButton" Content="FILE SELECT" Style="{StaticResource SampleResultLoadButton}" Click="SampleResultFile_Click" />
+                            <Button x:Name="SampleLastResultButton" Content="LAST RESULT" Style="{StaticResource SampleResultLoadButton}" Click="SampleLastResult_Click" />
+                        </DockPanel>
+                        <StackPanel x:Name="RoughOptionsPanel" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="HEAD" Style="{StaticResource SampleAxisLabel}" Margin="0,0,8,0" />
+                            <ItemsControl x:Name="InspectionHeadItems" VerticalAlignment="Center">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate><StackPanel Orientation="Horizontal" /></ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <ToggleButton Content="{Binding Label}" Tag="{Binding Number}"
+                                                      IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                                                      Style="{StaticResource SampleHeadToggle}"
+                                                      Click="InspectionHeadToggle_Click" />
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <TextBlock x:Name="InspectionHeadSelectionText" Style="{StaticResource SampleLabel}"
+                                       VerticalAlignment="Center" Margin="7,0,0,0" />
+                            <TextBlock Text="기준" Style="{StaticResource SampleAxisLabel}" Margin="12,0,8,0" />
+                            <RadioButton x:Name="RoughHeadScope" Content="HEAD" GroupName="RoughScope" IsChecked="True"
+                                         Style="{StaticResource SampleModeButton}" Click="RoughScope_Click" />
+                            <RadioButton x:Name="RoughHeadCellScope" Content="HEAD + CELL" GroupName="RoughScope"
+                                         Style="{StaticResource SampleModeButton}" MinWidth="96" Click="RoughScope_Click" />
+                        </StackPanel>
+                        <StackPanel x:Name="FineOptionsPanel" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+                            <TextBlock Text="LINE" Style="{StaticResource SampleAxisLabel}" Margin="0,0,8,0" />
+                            <RadioButton x:Name="FineLine1" Content="1" GroupName="FineLine" IsChecked="True" Style="{StaticResource SampleModeButton}" MinWidth="48" Click="InspectionOption_Click" />
+                            <RadioButton x:Name="FineLine3" Content="3" GroupName="FineLine" Style="{StaticResource SampleModeButton}" MinWidth="48" Click="InspectionOption_Click" />
+                            <RadioButton x:Name="FineLine5" Content="5" GroupName="FineLine" Style="{StaticResource SampleModeButton}" MinWidth="48" Click="InspectionOption_Click" />
+                            <RadioButton x:Name="FineLine7" Content="7" GroupName="FineLine" Style="{StaticResource SampleModeButton}" MinWidth="48" Click="InspectionOption_Click" />
+                        </StackPanel>
+                        <StackPanel x:Name="SelectionOptionsPanel" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+                            <TextBlock Text="선택 기준" Style="{StaticResource SampleAxisLabel}" Margin="0,0,8,0" />
+                            <RadioButton x:Name="SelectionCellScope" Content="CELL" GroupName="SelectionScope" IsChecked="True"
+                                         Style="{StaticResource SampleModeButton}" MinWidth="68" Click="SelectionScope_Click" />
+                            <RadioButton x:Name="SelectionGlassScope" Content="GLASS" GroupName="SelectionScope"
+                                         Style="{StaticResource SampleModeButton}" MinWidth="68" Click="SelectionScope_Click" />
+                            <RadioButton x:Name="SelectionHeadScope" Content="HEAD" GroupName="SelectionScope"
+                                         Style="{StaticResource SampleModeButton}" MinWidth="68" Click="SelectionScope_Click" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid x:Name="ResultEditDetailsPanel" Grid.Row="3" Grid.Column="0" Visibility="Collapsed" VerticalAlignment="Center">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBlock Text="검사 방식" Style="{StaticResource SampleLabel}" Margin="0,0,12,2" />
+                        <TextBlock x:Name="SampleResultInspectionText" Grid.Column="1" Style="{StaticResource SampleLabel}"
+                                   Foreground="{DynamicResource TextPrimaryBrush}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                        <TextBlock Grid.Row="1" Text="파일 이름" Style="{StaticResource SampleLabel}" Margin="0,0,12,0" />
+                        <TextBlock x:Name="SampleResultFileText" Grid.Row="1" Grid.Column="1" Style="{StaticResource SampleLabel}"
+                                   Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                    </Grid>
+
+                    <StackPanel x:Name="InspectionMethodPanel" Grid.Row="3" Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Style="{StaticResource SampleReviewInput}">
+                        <TextBlock Text="METHOD" Style="{StaticResource SampleAxisLabel}" Margin="0,0,8,0" />
+                        <RadioButton x:Name="PtoPMethod" Content="PtoP" GroupName="InspectionMethod" IsChecked="True"
+                                     Style="{StaticResource SampleModeButton}" Click="InspectionOption_Click" />
+                        <RadioButton x:Name="FlyingMethod" Content="FLYING" GroupName="InspectionMethod"
+                                     Style="{StaticResource SampleModeButton}" Click="InspectionOption_Click" />
+                        <TextBlock Text="BEAM" Style="{StaticResource SampleAxisLabel}" Margin="22,0,8,0" />
+                        <ComboBox x:Name="BeamSelector" Width="78" Style="{StaticResource SampleCompactComboBox}"
+                                  SelectionChanged="BeamSelector_SelectionChanged" />
+                    </StackPanel>
+
+                    <Border x:Name="ResultEditCopyReferencePanel" Grid.RowSpan="4" Grid.Column="1" Width="188" Visibility="Collapsed"
+                            BorderBrush="{DynamicResource PanelBorderBrush}" BorderThickness="1,0,0,0" Margin="8,5,0,5" Padding="12,0,8,0">
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="현재 복사 기준 SHOT :" Style="{StaticResource SampleLabel}" />
+                            <TextBlock x:Name="SampleCopyReferenceText" Text="-" Style="{StaticResource SampleMapHeading}"
+                                       TextTrimming="CharacterEllipsis" Margin="0,4,0,0"
+                                       ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                            <Grid Margin="0,6,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="22" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+                                <TextBlock Text="X" Style="{StaticResource SampleLabel}" />
+                                <TextBlock x:Name="SampleCopyReferenceXText" Grid.Column="1" Text="-" Style="{StaticResource SampleLabel}"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Grid.Row="1" Text="Y" Style="{StaticResource SampleLabel}" />
+                                <TextBlock x:Name="SampleCopyReferenceYText" Grid.Row="1" Grid.Column="1" Text="-" Style="{StaticResource SampleLabel}"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                    <Border x:Name="InspectionCommandDivider" Grid.RowSpan="4" Grid.Column="2"
+                            Background="{DynamicResource PanelBorderBrush}" Margin="0,5" />
+                    <UniformGrid x:Name="InspectionCommandPanel" Grid.RowSpan="4" Grid.Column="3"
+                                 Rows="3" Margin="10,0,0,0" VerticalAlignment="Center">
+                        <Button x:Name="ReviewStartButton" Content="REVIEW START"
+                                Background="{DynamicResource ButtonSuccessBrush}"
+                                BorderBrush="{DynamicResource ButtonSuccessBorderBrush}" Click="ReviewStartButton_Click">
+                            <Button.Style>
+                                <Style TargetType="Button" BasedOn="{StaticResource SampleReviewCommandButton}">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding SelectedItem, ElementName=InspectionModeSelector}" Value="RESULT EDIT">
+                                            <Setter Property="IsEnabled" Value="False" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding InspectionPreviewProvider.IsSampleReviewActive, RelativeSource={RelativeSource AncestorType=views:CManualInspectionSampleView}}" Value="True">
+                                            <Setter Property="IsEnabled" Value="False" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Button.Style>
+                        </Button>
+                        <Button x:Name="ReviewStopButton" Content="REVIEW STOP" Style="{StaticResource SampleReviewCommandButton}"
+                                Background="{DynamicResource ButtonDangerBrush}"
+                                BorderBrush="{DynamicResource ButtonDangerBorderBrush}"
+                                IsEnabled="{Binding InspectionPreviewProvider.CanStopSampleReview, RelativeSource={RelativeSource AncestorType=views:CManualInspectionSampleView}, FallbackValue=False}"
+                                Click="ReviewStopButton_Click" />
+                        <Button x:Name="ReviewViewerButton" Content="REVIEW VIEWER"
+                                Style="{StaticResource SampleReviewCommandButton}"
+                                Background="{DynamicResource ButtonWarningBrush}"
+                                BorderBrush="{DynamicResource ButtonWarningBorderBrush}"
+                                Click="ReviewViewerButton_Click" />
+                    </UniformGrid>
+                </Grid>
+            </Border>
+
+            <Border x:Name="OffsetActionPanel" Grid.Column="1" Style="{StaticResource PanelBorder}" Margin="5,0,0,0" Padding="12,6">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <TextBlock x:Name="OffsetActionTitle" Text="OFFSET ACTION" Style="{StaticResource SampleHeading}" />
+                    <Grid Grid.Row="1" VerticalAlignment="Top" Margin="0,4,0,0">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid Grid.ColumnSpan="2">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
+                                <TextBlock Text="계산 방식 :" Style="{StaticResource SampleAxisLabel}" Margin="0,0,6,0" />
+                                <ComboBox x:Name="OffsetCalculationMethodSelector" Width="100" Height="26" IsEnabled="False"
+                                          AutomationProperties.Name="OFFSET 계산 방식" Style="{StaticResource SampleCompactComboBox}"
+                                          DisplayMemberPath="Label" SelectionChanged="OffsetCalculationMethod_SelectionChanged" />
+                            </StackPanel>
+                            <Button x:Name="OffsetCalculateButton" Grid.Column="1" Content="OFFSET 계산" Margin="0,2,3,2"
+                                    Style="{StaticResource SampleOffsetActionButton}" IsEnabled="False" Click="OffsetCalculate_Click" />
+                            <Button x:Name="OffsetCalculateCancelButton" Grid.Column="2" Content="OFFSET 계산취소" Margin="3,2,0,2"
+                                    Style="{StaticResource SampleOffsetActionButton}" IsEnabled="False" Click="OffsetCalculateCancel_Click" />
+                        </Grid>
+                        <UniformGrid Grid.Row="1" Grid.ColumnSpan="2" Columns="3">
+                            <Button x:Name="OffsetReplacePreviewButton" Content="OFFSET 갱신 미리보기" Margin="0,2,4,2"
+                                    Style="{StaticResource SampleOffsetActionButton}" IsEnabled="False" Click="OffsetReplacePreview_Click" />
+                            <Button x:Name="OffsetAccumulatePreviewButton" Content="OFFSET 누적 미리보기" Margin="2,2,2,2"
+                                    Style="{StaticResource SampleOffsetActionButton}" IsEnabled="False" Click="OffsetAccumulatePreview_Click" />
+                            <Button x:Name="OffsetApplyButton" Content="OFFSET 적용" Margin="4,2,0,2"
+                                    Style="{StaticResource SampleOffsetActionButton}" Background="{DynamicResource ButtonSuccessBrush}" IsEnabled="False"
+                                    BorderBrush="{DynamicResource ButtonSuccessBorderBrush}" Foreground="{DynamicResource ButtonTextOnColorBrush}"
+                                    Click="OffsetApply_Click" />
+                        </UniformGrid>
+                        <Button x:Name="OffsetRollbackButton" Grid.Row="2" Content="OFFSET 롤백" Margin="0,2,3,2"
+                                Style="{StaticResource SampleOffsetActionButton}" Click="OffsetRollback_Click" />
+                        <Button x:Name="OffsetInitButton" Grid.Row="2" Grid.Column="1" Content="OFFSET INIT" Margin="3,2,0,2"
+                                Style="{StaticResource SampleOffsetActionButton}" Background="{DynamicResource ButtonWarningBrush}" Click="OffsetInit_Click"
+                                BorderBrush="{DynamicResource ButtonWarningBorderBrush}" Foreground="{DynamicResource ButtonTextOnColorBrush}" />
+                    </Grid>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <Grid x:Name="LowerAreaGrid" Grid.Row="1">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="40" />
+                <RowDefinition Height="40" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="ResultAreaColumn" Width="*" />
+                <ColumnDefinition x:Name="OffsetAreaColumn" Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <Border x:Name="ViewBasisPanel" Grid.Row="0" Grid.ColumnSpan="2" Style="{StaticResource PanelBorder}" Margin="0,0,0,2" Padding="8,3">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="보기 기준" Style="{StaticResource SampleMapHeading}" Margin="0,0,12,0" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <RadioButton x:Name="CellBasisMode" Content="CELL" GroupName="ViewBasis" IsChecked="True"
+                                     Style="{StaticResource SampleModeButton}" Click="CellBasisMode_Click" />
+                        <RadioButton x:Name="HeadBasisMode" Content="HEAD" GroupName="ViewBasis"
+                                     Style="{StaticResource SampleModeButton}" Click="HeadBasisMode_Click" />
+                        <ToggleButton x:Name="InspectionBasisMode" Content="INSPECTION"
+                                      Style="{StaticResource SampleFilterToggle}" Click="InspectionBasisMode_Click" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="2" Text="대상" Style="{StaticResource SampleAxisLabel}" Margin="16,0,8,0" />
+                    <ComboBox x:Name="CellSelector" Grid.Column="3" Width="120" Style="{StaticResource SampleCompactComboBox}"
+                              DisplayMemberPath="Label" SelectionChanged="CellSelector_SelectionChanged" />
+                    <StackPanel x:Name="ResultEditViewFilters" Grid.Column="4" Orientation="Horizontal"
+                                VerticalAlignment="Center" Margin="10,0,0,0" Visibility="Collapsed">
+                        <ToggleButton x:Name="OnlyNgBasisMode" Content="ONLY NG" MinWidth="70"
+                                      Style="{StaticResource SampleFilterToggle}" Click="ResultEditViewFilter_Click" />
+                        <ToggleButton x:Name="ResultLevelBasisMode" Content="LEVEL" MinWidth="60"
+                                      Style="{StaticResource SampleFilterToggle}" Click="ResultEditViewFilter_Click" />
+                        <ComboBox x:Name="ResultLevelSelector" Width="76" MinWidth="0" Margin="5,0,0,0" Visibility="Collapsed"
+                                  AutomationProperties.Name="검사 결과 레벨" Style="{StaticResource SampleCompactComboBox}"
+                                  SelectionChanged="ResultLevelSelector_SelectionChanged" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="5" x:Name="CellBasisText" Margin="16,0,0,0"
+                               Style="{StaticResource SampleLabel}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                </Grid>
+            </Border>
+
+            <Border x:Name="ResultHeaderPanel" Grid.Row="1" Grid.Column="0" Style="{StaticResource PanelBorder}" Margin="0,2,5,2" Padding="8,2">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="ResultMapTitle" Text="검사 결과" Style="{StaticResource SampleMapHeading}" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="10,0,10,0">
+                        <RadioButton x:Name="ResultMapMode" Content="MAP" GroupName="ResultViewMode" IsChecked="True"
+                                     Style="{StaticResource SampleModeButton}" Click="ResultMapMode_Click" />
+                        <RadioButton x:Name="ResultDispersionMode" Content="DISPERSION" GroupName="ResultViewMode"
+                                     Style="{StaticResource SampleModeButton}" Click="ResultDispersionMode_Click" />
+                    </StackPanel>
+                    <Viewbox x:Name="ResultMapHeaderInfo" Grid.Column="2" Margin="0,0,8,0"
+                             Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Left" VerticalAlignment="Center">
+                        <UniformGrid x:Name="ResultLevelLegend" Width="540" Columns="4" VerticalAlignment="Center" />
+                    </Viewbox>
+                    <TextBlock Grid.Column="3" x:Name="ResultSummaryText" Style="{StaticResource SampleLabel}" FontSize="10"
+                               HorizontalAlignment="Right" VerticalAlignment="Center" />
+                </Grid>
+            </Border>
+
+            <Border x:Name="GlassCellPreviewHeaderPanel" Grid.Row="1" Grid.Column="0"
+                    Style="{StaticResource PanelBorder}" Margin="0,2,5,2" Padding="8,2" Visibility="Collapsed">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="GLASS PREVIEW" Style="{StaticResource SampleMapHeading}" />
+                    <TextBlock x:Name="GlassCellPreviewSummary" Grid.Column="1" Margin="14,0,0,0"
+                               Style="{StaticResource SampleLabel}" VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis" />
+                </Grid>
+            </Border>
+
+            <Border x:Name="OffsetHeaderPanel" Grid.Row="1" Grid.Column="1" Style="{StaticResource PanelBorder}" Margin="5,2,0,2" Padding="8,2">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="180" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="OffsetMapTitle" Text="현재 REVIEW OFFSET" Style="{StaticResource SampleMapHeading}" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="10,0,10,0">
+                        <RadioButton x:Name="OffsetMapMode" Content="MAP" GroupName="OffsetViewMode" IsChecked="True"
+                                     Style="{StaticResource SampleModeButton}" Click="OffsetMapMode_Click" />
+                        <RadioButton x:Name="OffsetDispersionMode" Content="DISPERSION" GroupName="OffsetViewMode"
+                                     Style="{StaticResource SampleModeButton}" Click="OffsetDispersionMode_Click" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="2" x:Name="OffsetFileNameText" Style="{StaticResource SampleLabel}" FontSize="10"
+                               FontWeight="SemiBold" Margin="0,0,8,0" TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="3" x:Name="OffsetSummaryText" Style="{StaticResource SampleLabel}" FontSize="10"
+                               HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    <Button Grid.Column="4" x:Name="OffsetCollapseButton" Margin="8,0,0,0"
+                            Style="{StaticResource SampleCircleButton}" Click="OffsetCollapse_Click"
+                            AutomationProperties.Name="현재 Review Offset 접기">
+                        <Path Data="M0,0 L4,4 L0,8" Stroke="{DynamicResource TextSecondaryBrush}"
+                              StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              StrokeLineJoin="Round" Width="8" Height="14" Stretch="Uniform" />
+                    </Button>
+                </Grid>
+            </Border>
+
+            <Border x:Name="ResultMapPanel" Grid.Row="2" Grid.Column="0" Style="{StaticResource PanelBorder}" Margin="0,3,5,0" Padding="0">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <StackPanel x:Name="ResultScatterAxisPanel" Grid.Row="0" Orientation="Horizontal"
+                                HorizontalAlignment="Left" VerticalAlignment="Center" Margin="10,5,10,5" Visibility="Collapsed">
+                        <TextBlock Text="산포도 축 설정" Style="{StaticResource SampleAxisLabel}" Margin="0,0,12,0" />
+                        <TextBlock Text="최소값" Style="{StaticResource SampleAxisLabel}" Margin="0,0,4,0" />
+                        <TextBox x:Name="ResultScatterMinInput" Style="{StaticResource SampleAxisInput}" />
+                        <TextBlock Text="mm" Style="{StaticResource SampleAxisUnit}" />
+                        <TextBlock Text="최대값" Style="{StaticResource SampleAxisLabel}" Margin="12,0,4,0" />
+                        <TextBox x:Name="ResultScatterMaxInput" Style="{StaticResource SampleAxisInput}" />
+                        <TextBlock Text="mm" Style="{StaticResource SampleAxisUnit}" />
+                        <TextBlock Text="한 칸" Style="{StaticResource SampleAxisLabel}" Margin="12,0,4,0" />
+                        <TextBox x:Name="ResultScatterUnitInput" Style="{StaticResource SampleAxisInput}" />
+                        <TextBlock Text="mm" Style="{StaticResource SampleAxisUnit}" />
+                        <Button x:Name="ResultScatterAxisApplyButton" Content="적용" Width="72" Height="26" Margin="12,0,0,0" Padding="4,1" FontSize="10"
+                                Style="{StaticResource PrimaryButton}" Click="ResultScatterAxisApply_Click" />
+                    </StackPanel>
+                    <ScrollViewer x:Name="ResultMapScrollViewer" Grid.Row="0" Grid.RowSpan="2"
+                                  HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
+                                  CanContentScroll="False" PanningMode="VerticalOnly"
+                                  SizeChanged="MapViewport_SizeChanged"
+                                  ScrollChanged="ResultMapScrollViewer_ScrollChanged">
+                        <views:CManualInspectionMapControl x:Name="ResultMap" MinWidth="80" MinHeight="160"
+                            HorizontalAlignment="Left" VerticalAlignment="Top"
+                            ShowAllCellsButton="False" ShowMapDescription="False" ShowTileValues="True" DisplayValuesInMm="True"
+                            UseCompactShotToolTips="True"
+                            AutomationProperties.Name="선택 Cell 검사 결과 지도" />
+                    </ScrollViewer>
+                    <views:CManualInspectionScatterControl x:Name="ResultScatter" Grid.Row="1" MinHeight="160" Visibility="Collapsed"
+                        DisplayValuesInMm="True"
+                        AutomationProperties.Name="선택 Cell 검사 결과 산포도" />
+                </Grid>
+            </Border>
+
+            <Border x:Name="OffsetMapPanel" Grid.Row="2" Grid.Column="1" Style="{StaticResource PanelBorder}" Margin="5,3,0,0" Padding="0">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <StackPanel x:Name="OffsetScatterAxisPanel" Grid.Row="0" Orientation="Horizontal"
+                                HorizontalAlignment="Left" VerticalAlignment="Center" Margin="10,5,10,5" Visibility="Collapsed">
+                        <TextBlock Text="산포도 축 설정" Style="{StaticResource SampleAxisLabel}" Margin="0,0,12,0" />
+                        <TextBlock Text="최소값" Style="{StaticResource SampleAxisLabel}" Margin="0,0,4,0" />
+                        <TextBox x:Name="OffsetScatterMinInput" Style="{StaticResource SampleAxisInput}" />
+                        <TextBlock Text="mm" Style="{StaticResource SampleAxisUnit}" />
+                        <TextBlock Text="최대값" Style="{StaticResource SampleAxisLabel}" Margin="12,0,4,0" />
+                        <TextBox x:Name="OffsetScatterMaxInput" Style="{StaticResource SampleAxisInput}" />
+                        <TextBlock Text="mm" Style="{StaticResource SampleAxisUnit}" />
+                        <TextBlock Text="한 칸" Style="{StaticResource SampleAxisLabel}" Margin="12,0,4,0" />
+                        <TextBox x:Name="OffsetScatterUnitInput" Style="{StaticResource SampleAxisInput}" />
+                        <TextBlock Text="mm" Style="{StaticResource SampleAxisUnit}" />
+                        <Button x:Name="OffsetScatterAxisApplyButton" Content="적용" Width="72" Height="26" Margin="12,0,0,0" Padding="4,1" FontSize="10"
+                                Style="{StaticResource PrimaryButton}" Click="OffsetScatterAxisApply_Click" />
+                    </StackPanel>
+                    <ScrollViewer x:Name="OffsetMapScrollViewer" Grid.Row="0" Grid.RowSpan="2"
+                                  HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
+                                  CanContentScroll="False" PanningMode="VerticalOnly"
+                                  SizeChanged="MapViewport_SizeChanged"
+                                  ScrollChanged="OffsetMapScrollViewer_ScrollChanged">
+                        <views:CManualInspectionMapControl x:Name="OffsetMap" MinWidth="80" MinHeight="160"
+                            HorizontalAlignment="Left" VerticalAlignment="Top"
+                            IsReadOnly="True" ShowAllCellsButton="False" ShowMapDescription="False" ShowTileValues="True"
+                            UseCompactShotToolTips="True"
+                            DisplayValuesInMm="True" Focusable="False" Cursor="Arrow" AutomationProperties.Name="선택 Cell 현재 Review Offset 지도" />
+                    </ScrollViewer>
+                    <views:CManualInspectionScatterControl x:Name="OffsetScatter" Grid.Row="1" MinHeight="160" Visibility="Collapsed"
+                        DisplayValuesInMm="True" Focusable="False" AutomationProperties.Name="선택 Cell 현재 Review Offset 산포도" />
+                </Grid>
+            </Border>
+
+            <Border x:Name="OffsetCollapsedRail" Grid.Row="1" Grid.RowSpan="2" Grid.Column="1"
+                    Style="{StaticResource PanelBorder}" Margin="5,3,0,0" Padding="4" Visibility="Collapsed">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="32" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <Button x:Name="OffsetExpandButton" HorizontalAlignment="Center" VerticalAlignment="Top"
+                            Style="{StaticResource SampleCircleButton}" Click="OffsetExpand_Click"
+                            AutomationProperties.Name="현재 Review Offset 펼치기">
+                        <Path Data="M4,0 L0,4 L4,8" Stroke="{DynamicResource TextSecondaryBrush}"
+                              StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              StrokeLineJoin="Round" Width="8" Height="14" Stretch="Uniform" />
+                    </Button>
+                    <Border Grid.Row="1" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+                        <TextBlock x:Name="OffsetCollapsedTitle" Text="현재 REVIEW OFFSET" FontSize="11" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimaryBrush}" TextAlignment="Center"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="NoWrap">
+                            <TextBlock.LayoutTransform><RotateTransform Angle="-90" /></TextBlock.LayoutTransform>
+                        </TextBlock>
+                    </Border>
+                </Grid>
+            </Border>
+
+            <Border x:Name="GlassCellPreviewPanel" Grid.Row="2" Grid.Column="0"
+                    Style="{StaticResource PanelBorder}" Margin="0,3,5,0" Padding="10" Visibility="Collapsed">
+                <Grid x:Name="GlassCellPreviewViewport" ClipToBounds="True">
+                    <Image x:Name="GlassCellPreviewImage" Stretch="Uniform"
+                           HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
+                    <ItemsControl x:Name="GlassCellPreviewLabels" Background="Transparent" IsHitTestVisible="True">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate><Canvas /></ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemContainerStyle>
+                            <Style TargetType="ContentPresenter">
+                                <Setter Property="local:CPreviewCoordinateBehavior.PositionX" Value="{Binding CanvasCenterX}" />
+                                <Setter Property="local:CPreviewCoordinateBehavior.PositionY" Value="{Binding CanvasCenterY}" />
+                                <Setter Property="local:CPreviewCoordinateBehavior.ContainerWidth" Value="{Binding RelativeSource={RelativeSource AncestorType=ItemsControl}, Path=ActualWidth}" />
+                                <Setter Property="local:CPreviewCoordinateBehavior.ContainerHeight" Value="{Binding RelativeSource={RelativeSource AncestorType=ItemsControl}, Path=ActualHeight}" />
+                                <Setter Property="local:CPreviewCoordinateBehavior.DesignWidth" Value="{Binding DesignWidth}" />
+                                <Setter Property="local:CPreviewCoordinateBehavior.DesignHeight" Value="{Binding DesignHeight}" />
+                                <Setter Property="local:CPreviewCoordinateBehavior.ElementWidth" Value="20" />
+                                <Setter Property="local:CPreviewCoordinateBehavior.ElementHeight" Value="{Binding Height}" />
+                            </Style>
+                        </ItemsControl.ItemContainerStyle>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Button Content="{Binding CellNo}" Tag="{Binding CellNo}"
+                                        Width="20" Height="{Binding Height}"
+                                        ToolTip="{Binding CellNo, StringFormat=CELL {0}}"
+                                        Click="GlassCellPreviewLabel_Click"
+                                        Style="{StaticResource SamplePreviewCellButton}" />
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <Image x:Name="GlassCellPreviewOverlayImage" Stretch="Uniform"
+                           HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                           IsHitTestVisible="False" Panel.ZIndex="1" />
+                </Grid>
+            </Border>
+        </Grid>
+    </Grid>
+</UserControl>
