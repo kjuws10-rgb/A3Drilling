@@ -34,10 +34,15 @@ public sealed class CManualInspectionOperationEventArgs(
 /// </summary>
 public sealed class CManualInspectionMapControl : Control
 {
+    internal const double InspectionCardMinWidth = 108;
+    internal const double InspectionTileWidth = 22;
+    internal const double InspectionTileHeight = 20;
+    internal const double InspectionCardTitleHeight = 22;
     private sealed record Slot(CManualInspectionUiPoint Point, Rect Bounds);
     private IReadOnlyList<CManualInspectionUiPoint> _all = [];
     private IReadOnlyList<CManualInspectionUiPoint> _visible = [];
     private HashSet<string> _selected = new(StringComparer.Ordinal);
+    private HashSet<string> _inspectionTargets = new(StringComparer.Ordinal);
     private readonly List<Slot> _slots = [];
     private readonly List<(CManualInspectionUiPoint Point, Rect Bounds)> _hits = [];
     private readonly List<(Rect Bounds, Rect Grid, string Title, string Extents)> _frames = [];
@@ -49,11 +54,17 @@ public sealed class CManualInspectionMapControl : Control
     private readonly List<Point[]> _overviewFrames = [];
     private readonly List<Point[]?> _hitPolygons = [];
     private bool _showCellOverview;
+    private bool _preserveCellPlacement;
+    private bool _arrangeHeadGroupsHorizontally;
+    private bool _arrangeCellGroupsByRecipeLayout;
+    private bool _fitCellGroupsToViewport;
     private bool _hasRecipeLayout;
+    private bool _hasCompactCellLayout;
     private string _cellLayoutFingerprint = "";
     private IReadOnlyList<CManualInspectionUiCellLayout>? _fingerprintedLayouts;
     private double _fingerprintGlassWidth, _fingerprintGlassHeight;
-    private bool _fingerprintYDown, _fingerprintOverview;
+    private bool _fingerprintYDown, _fingerprintOverview, _fingerprintPlacement, _fingerprintHeadRow,
+        _fingerprintCellGroupLayout, _fingerprintFitCellGroups;
     private Rect _glassBounds;
     private Rect _allCellsButton;
     private readonly Dictionary<(int X, int Y), List<int>> _hitBuckets = [];
@@ -98,9 +109,81 @@ public sealed class CManualInspectionMapControl : Control
     public event EventHandler<int>? CellRequested;
     public event EventHandler? AllCellsRequested;
     public event Action<string>? MessageRequested;
+    internal Func<IReadOnlyList<string>, string?, ContextMenu?>? OperationMenuFactory { get; set; }
     public double Zoom => _zoom;
     public Vector Pan => _pan;
     public bool IsPanTool { get; set; }
+    public bool IsReadOnly { get; set; }
+    public bool UseCompactShotToolTips { get; set; }
+    public bool DisplayValuesInMm
+    {
+        get => _displayValuesInMm;
+        set { if (_displayValuesInMm == value) return; _displayValuesInMm = value; InvalidateVisual(); }
+    }
+    public bool ShowTileValues
+    {
+        get => _showTileValues;
+        set { if (_showTileValues == value) return; _showTileValues = value; InvalidateVisual(); }
+    }
+    private bool _showMeasuredTileValues;
+    public bool ShowMeasuredTileValues
+    {
+        get => _showMeasuredTileValues;
+        set { if (_showMeasuredTileValues == value) return; _showMeasuredTileValues = value; InvalidateVisual(); }
+    }
+    public bool ShowMapDescription
+    {
+        get => _showMapDescription;
+        set
+        {
+            if (_showMapDescription == value) return;
+            _showMapDescription = value;
+            _layoutDirty = true;
+            InvalidateVisual();
+        }
+    }
+    public bool ShowAllCellsButton
+    {
+        get => _showAllCellsButton;
+        set
+        {
+            if (_showAllCellsButton == value) return;
+            _showAllCellsButton = value;
+            _layoutDirty = true;
+            InvalidateVisual();
+        }
+    }
+    private bool _showTileValues;
+    private bool _displayValuesInMm;
+    private bool _showMapDescription = true;
+    private bool _showAllCellsButton = true;
+    private double _maximumTileHeight = double.PositiveInfinity;
+    private bool _limitShotTileSize;
+
+    internal bool LimitShotTileSize
+    {
+        get => _limitShotTileSize;
+        set
+        {
+            if (_limitShotTileSize == value) return;
+            _limitShotTileSize = value;
+            _layoutDirty = true;
+            InvalidateVisual();
+        }
+    }
+
+    public double MaximumTileHeight
+    {
+        get => _maximumTileHeight;
+        set
+        {
+            var next = double.IsFinite(value) && value > 0 ? value : double.PositiveInfinity;
+            if (_maximumTileHeight.Equals(next)) return;
+            _maximumTileHeight = next;
+            _layoutDirty = true;
+            InvalidateVisual();
+        }
+    }
 
     public CManualInspectionMapControl()
     {
@@ -141,14 +224,18 @@ public sealed class CManualInspectionMapControl : Control
     public void Configure(CManualInspectionUiSnapshot snapshot,
         IReadOnlyList<CManualInspectionUiPoint> allScopedPoints,
         IReadOnlyList<CManualInspectionUiPoint> visiblePoints, IEnumerable<string> selectedKeys,
-        string? focusKey, string? representativeKey, string colorMode, string scopeSignature, bool showCellOverview = false)
+        string? focusKey, string? representativeKey, string colorMode, string scopeSignature,
+        bool showCellOverview = false, bool preserveCellPlacement = false, bool arrangeHeadGroupsHorizontally = false,
+        bool arrangeCellGroupsByRecipeLayout = false, bool fitCellGroupsToViewport = false,
+        IEnumerable<string>? inspectionTargetKeys = null)
     {
         if (ContextMenu?.IsOpen == true) ContextMenu.IsOpen = false;
         if (_locatedPointKey is not null && (_snapshot.RecipeId!=snapshot.RecipeId || _snapshot.RunId!=snapshot.RunId
             || _snapshot.CoordinateSignature!=snapshot.CoordinateSignature)) ClearLocationBlink();
         var hadHover = _hoverKey is not null;
         var colorChanged = _colorMode != colorMode || _snapshot.LevelMetric != snapshot.LevelMetric
-            || !_snapshot.LevelBoundsUm.SequenceEqual(snapshot.LevelBoundsUm);
+            || !_snapshot.LevelBoundsUm.SequenceEqual(snapshot.LevelBoundsUm)
+            || !_snapshot.LevelColors.SequenceEqual(snapshot.LevelColors);
         if (_snapshot.RecipeId != snapshot.RecipeId || _snapshot.RunId != snapshot.RunId
             || _snapshot.CoordinateSignature != snapshot.CoordinateSignature)
         { _measurementBlinkTimer.Stop(); _measurementBlinkKeys.Clear(); }
@@ -160,18 +247,31 @@ public sealed class CManualInspectionMapControl : Control
         var nextVisibleKeys = ReferenceEquals(_visible, visiblePoints) ? _visibleKeys
             : visiblePoints.Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
         var nextSelected = new HashSet<string>(selectedKeys, StringComparer.Ordinal);
+        var nextInspectionTargets = inspectionTargetKeys is null
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : new HashSet<string>(inspectionTargetKeys, StringComparer.Ordinal);
         var visibleChanged = !ReferenceEquals(_visibleKeys, nextVisibleKeys) && !_visibleKeys.SetEquals(nextVisibleKeys);
         var selectionChanged = !_selected.SetEquals(nextSelected);
-        var presentationChanged = selectionChanged || _focusKey != focusKey || _representative != representativeKey || colorChanged;
+        var inspectionTargetsChanged = !_inspectionTargets.SetEquals(nextInspectionTargets);
+        var presentationChanged = selectionChanged || inspectionTargetsChanged
+            || _focusKey != focusKey || _representative != representativeKey || colorChanged;
         var layoutFingerprint = _cellLayoutFingerprint;
         if (!ReferenceEquals(_fingerprintedLayouts,snapshot.CellLayouts) || _fingerprintYDown!=snapshot.CellLayoutYDown
-            || _fingerprintGlassWidth!=snapshot.GlassWidthMm || _fingerprintGlassHeight!=snapshot.GlassHeightMm || _fingerprintOverview!=showCellOverview)
+            || _fingerprintGlassWidth!=snapshot.GlassWidthMm || _fingerprintGlassHeight!=snapshot.GlassHeightMm
+            || _fingerprintOverview!=showCellOverview || _fingerprintPlacement!=preserveCellPlacement
+            || _fingerprintHeadRow!=arrangeHeadGroupsHorizontally
+            || _fingerprintCellGroupLayout!=arrangeCellGroupsByRecipeLayout
+            || _fingerprintFitCellGroups!=fitCellGroupsToViewport)
         {
             _fingerprintedLayouts=snapshot.CellLayouts;_fingerprintYDown=snapshot.CellLayoutYDown;
-            _fingerprintGlassWidth=snapshot.GlassWidthMm;_fingerprintGlassHeight=snapshot.GlassHeightMm;_fingerprintOverview=showCellOverview;
+            _fingerprintGlassWidth=snapshot.GlassWidthMm;_fingerprintGlassHeight=snapshot.GlassHeightMm;
+            _fingerprintOverview=showCellOverview;_fingerprintPlacement=preserveCellPlacement;
+            _fingerprintHeadRow=arrangeHeadGroupsHorizontally;
+            _fingerprintCellGroupLayout=arrangeCellGroupsByRecipeLayout;
+            _fingerprintFitCellGroups=fitCellGroupsToViewport;
             layoutFingerprint = string.Join(";", snapshot.CellLayouts.Select(cell => cell.CellNo + ":" + cell.Enabled + ":"
                 + string.Join("/", cell.BoundaryMm.Select(vertex => FormattableString.Invariant($"{vertex.Xmm:R},{vertex.Ymm:R}")))))
-                + FormattableString.Invariant($"|{snapshot.CellLayoutYDown}|{snapshot.GlassWidthMm:R}|{snapshot.GlassHeightMm:R}|{showCellOverview}");
+                + FormattableString.Invariant($"|{snapshot.CellLayoutYDown}|{snapshot.GlassWidthMm:R}|{snapshot.GlassHeightMm:R}|{showCellOverview}|{preserveCellPlacement}|{arrangeHeadGroupsHorizontally}|{arrangeCellGroupsByRecipeLayout}|{fitCellGroupsToViewport}");
         }
         var scopeIdentity = snapshot.RunId + "|" + scopeSignature + "|" + allScopedPoints.Count + "|" + layoutFingerprint;
         var scopeChanged = _layoutSignature != scopeIdentity;
@@ -189,6 +289,10 @@ public sealed class CManualInspectionMapControl : Control
         if (!samePoints || _snapshot.Version != snapshot.Version) { _hoverKey = null; _tip.IsOpen = false; }
         _snapshot = snapshot;
         _showCellOverview = showCellOverview;
+        _preserveCellPlacement = preserveCellPlacement;
+        _arrangeHeadGroupsHorizontally = arrangeHeadGroupsHorizontally;
+        _arrangeCellGroupsByRecipeLayout = arrangeCellGroupsByRecipeLayout;
+        _fitCellGroupsToViewport = fitCellGroupsToViewport;
         _all = allScopedPoints;
         _visible = visiblePoints;
         if (!samePoints) _pointByKey = allScopedPoints.ToDictionary(p => p.Key, StringComparer.Ordinal);
@@ -196,6 +300,7 @@ public sealed class CManualInspectionMapControl : Control
         if (_locatedPointKey is {} located && (snapshot.CurrentPositionPointKey!=located || !_visibleKeys.Contains(located)))
             ClearLocationBlink();
         _selected = nextSelected;
+        _inspectionTargets = nextInspectionTargets;
         _focusKey = focusKey;
         var oldBlinkKeys = _measurementBlinkKeys;
         var oldBlinkVisible = _measurementBlinkVisible;
@@ -269,61 +374,217 @@ public sealed class CManualInspectionMapControl : Control
         _slots.Clear(); _frames.Clear(); _cellHeaders.Clear(); _overviewPolygons.Clear(); _overviewFrames.Clear(); _glassBounds = Rect.Empty;
         _cellLabels.Clear(); _cellLabelLayoutKey = "";
         _hasRecipeLayout = false;
+        _hasCompactCellLayout = false;
         var width = Math.Max(80, ActualWidth);
         var height = Math.Max(80, ActualHeight);
-        _allCellsButton = !_showCellOverview && (_snapshot.Points.Count > 0 || _snapshot.CellLayouts.Count > 0)
+        _allCellsButton = ShowAllCellsButton && !_showCellOverview && (_snapshot.Points.Count > 0 || _snapshot.CellLayouts.Count > 0)
             ? new Rect(Math.Max(8, width - 93), 1, 82, 18) : Rect.Empty;
         var groups = _all.GroupBy(p => (p.CellNo, p.HeadNo))
-            .OrderBy(g => g.Key.CellNo).ThenBy(g => g.Key.HeadNo).ToArray();
+            .OrderBy(g => g.Key.CellNo)
+            // Head 0 is an unassigned diagnostic group, not a scanner located before H01.
+            // Keep every real H01-H08 group in physical order and place unassigned/invalid
+            // groups after them so the H08-side matrix is not visually mirrored.
+            .ThenBy(g => g.Key.HeadNo is >= 1 and <= 8 ? g.Key.HeadNo : int.MaxValue)
+            .ThenBy(g => g.Key.HeadNo)
+            .ToArray();
         if (_showCellOverview && BuildRecipeOverview(width, height)) { _hasRecipeLayout = true; return; }
         if (groups.Length == 0) return;
-        // A logical Row/Column matrix, not a drawing in stage millimetres. Packing balances the
-        // readable slot size; each group's independent width/height then fills its allotted area.
+        // A logical Row/Column matrix, not a drawing in stage millimetres. HEAD view keeps the
+        // recipe's Cell row/column order while removing unrelated empty bands. CELL view keeps
+        // each Head as its own card and joins those cards horizontally.
         var shapes = groups.Select(g => (Columns: g.Select(p => p.Column).Distinct().Count(), Rows: g.Select(p => p.Row).Distinct().Count())).ToArray();
-        var columns = 1; var bestPitch = 0d;
-        var narrowestAspect = Math.Max(.05, shapes.Min(shape => (double)shape.Columns / Math.Max(1, shape.Rows)));
-        var maximumColumns = Math.Min(groups.Length, Math.Max(12,
-            (int)Math.Ceiling(Math.Sqrt(groups.Length * width / height / narrowestAspect) * 2) + 8));
-        for (var candidate = 1; candidate <= maximumColumns; candidate++)
+        var compactPlacement = new Dictionary<int, (int Column, int Row)>();
+        var compactColumns = 0;
+        var compactRows = 0;
+        var groupPlacement = new Dictionary<(int CellNo, int HeadNo), (int Column, int Row)>();
+        var groupColumns = 0;
+        var groupRows = 0;
+        var hasRecipeGroupPlacement = _arrangeCellGroupsByRecipeLayout
+            && TryGetPhysicalCellGroupGrid(_snapshot, groups.Select(group => group.Key),
+                out groupPlacement, out groupColumns, out groupRows);
+        var hasCompactPlacement = !hasRecipeGroupPlacement && _preserveCellPlacement
+            && TryGetCompactCellGrid(_snapshot, groups.Select(group => group.Key.CellNo), out compactPlacement, out compactColumns, out compactRows);
+        var horizontalHeadRow = _arrangeHeadGroupsHorizontally
+            && groups.Select(group => group.Key.CellNo).Distinct().Count() == 1;
+        var columns = hasRecipeGroupPlacement ? groupColumns : hasCompactPlacement ? compactColumns : horizontalHeadRow ? groups.Length : 1;
+        var rows = hasRecipeGroupPlacement ? groupRows : hasCompactPlacement ? compactRows : 1;
+        if (hasCompactPlacement || hasRecipeGroupPlacement) _hasCompactCellLayout = true;
+        if (!hasRecipeGroupPlacement && !hasCompactPlacement && !horizontalHeadRow)
         {
-            var lines = (int)Math.Ceiling((double)groups.Length / candidate);
-            var candidateGap = Math.Min(17, Math.Max(.1, height / lines / 8));
-            var candidateWidth = Math.Max(.01, (width - 40 - (candidate - 1) * candidateGap) / candidate);
-            var candidateHeight = Math.Max(.01, (height - 40 - (lines - 1) * candidateGap) / lines);
-            var candidateTitle = Math.Min(22, candidateHeight * .2);
-            var pitch = shapes.Min(shape => Math.Min(candidateWidth / Math.Max(1, shape.Columns),
-                (candidateHeight - candidateTitle) / Math.Max(1, shape.Rows)));
-            if (pitch > bestPitch) { bestPitch = pitch; columns = candidate; }
+            var bestPitch = 0d;
+            var narrowestAspect = Math.Max(.05, shapes.Min(shape => (double)shape.Columns / Math.Max(1, shape.Rows)));
+            var maximumColumns = Math.Min(groups.Length, Math.Max(12,
+                (int)Math.Ceiling(Math.Sqrt(groups.Length * width / height / narrowestAspect) * 2) + 8));
+            for (var candidate = 1; candidate <= maximumColumns; candidate++)
+            {
+                var lines = (int)Math.Ceiling((double)groups.Length / candidate);
+                var candidateGap = Math.Min(17, Math.Max(.1, height / lines / 8));
+                var candidateWidth = Math.Max(.01, (width - 40 - (candidate - 1) * candidateGap) / candidate);
+                var candidateHeight = Math.Max(.01, (height - 40 - (lines - 1) * candidateGap) / lines);
+                var candidateTitle = Math.Min(22, candidateHeight * .2);
+                var pitch = shapes.Min(shape => Math.Min(candidateWidth / Math.Max(1, shape.Columns),
+                    (candidateHeight - candidateTitle) / Math.Max(1, shape.Rows)));
+                if (pitch > bestPitch) { bestPitch = pitch; columns = candidate; }
+            }
+            rows = Math.Max(1, (int)Math.Ceiling((double)groups.Length / columns));
         }
-        var rows = Math.Max(1, (int)Math.Ceiling((double)groups.Length / columns));
-        const double margin = 20;
+        var margin = hasRecipeGroupPlacement ? 3d : ShowMapDescription ? 20d : 8d;
         // A full 6GH dataset may contain hundreds of Cell/Head groups. Scale the
         // gutters and heading bands too, so Fit does not silently crop lower cells.
-        var gap = Math.Min(17, Math.Max(0.1, height / Math.Max(1, rows) / 8));
-        var groupWidth = Math.Max(2, (width - margin * 2 - gap * (columns - 1)) / columns);
-        var groupHeight = Math.Max(0.1, (height - margin * 2 - gap * (rows - 1)) / rows);
-        var title = Math.Min(22, groupHeight * 0.2);
+        var gap = hasRecipeGroupPlacement
+            ? 4d
+            : Math.Min(17, Math.Max(0.1, height / Math.Max(1, rows) / 8));
+        var placements = groups.Select((group, index) => hasRecipeGroupPlacement
+            ? groupPlacement[group.Key]
+            : hasCompactPlacement ? compactPlacement[group.Key.CellNo]
+            : horizontalHeadRow ? (index, 0) : (index % columns, index / columns)).ToArray();
+        var frameX = new double[groups.Length];
+        var frameY = new double[groups.Length];
+        var frameWidth = new double[groups.Length];
+        var frameHeight = new double[groups.Length];
+        var frameTitle = new double[groups.Length];
+        var equalizeShotSize = hasRecipeGroupPlacement || hasCompactPlacement || horizontalHeadRow;
+        if (equalizeShotSize)
+        {
+            var rowNumbers = placements.Select(placement => placement.Item2).Distinct().Order().ToArray();
+            var title = Math.Min(22, Math.Max(8,
+                (height - margin * 2 - gap * Math.Max(0, rowNumbers.Length - 1)) / Math.Max(1, rowNumbers.Length) * .2));
+            var rowIndexes = rowNumbers.ToDictionary(row => row,
+                row => Enumerable.Range(0, groups.Length).Where(index => placements[index].Item2 == row)
+                    .OrderBy(index => placements[index].Item1).ToArray());
+            if (hasRecipeGroupPlacement && !_fitCellGroupsToViewport)
+            {
+                // 검사 결과 ALL은 대상 Shot만 담되 카드 순서는 Glass의 실제 Cell 행렬을 따른다.
+                // X/Y를 읽을 수 있는 최소 타일 크기를 보장하므로 필요한 경우 결과 영역만 스크롤한다.
+                var y = margin;
+                foreach (var row in rowNumbers)
+                {
+                    var indexes = rowIndexes[row];
+                    var rowHeight = indexes.Max(index => Math.Max(72,
+                        InspectionCardTitleHeight + Math.Max(1, shapes[index].Rows) * InspectionTileHeight));
+                    var x = margin;
+                    foreach (var index in indexes)
+                    {
+                        var cardWidth = Math.Max(InspectionCardMinWidth,
+                            Math.Max(1, shapes[index].Columns) * InspectionTileWidth);
+                        frameX[index] = x;
+                        frameY[index] = y;
+                        frameWidth[index] = cardWidth;
+                        frameHeight[index] = rowHeight;
+                        frameTitle[index] = Math.Min(InspectionCardTitleHeight, rowHeight * .35);
+                        x += cardWidth + gap;
+                    }
+                    y += rowHeight + gap;
+                }
+            }
+            else if (hasRecipeGroupPlacement)
+            {
+                // ALL Review Offset은 Glass의 실제 Cell 행과 좌우 순서만 보존한다.
+                // 내부 Shot 열 수로 카드 폭을 정하면 2열 Cell은 제목조차 보이지 않을 만큼
+                // 가늘어지므로, 각 물리 행의 CELL/HEAD 카드를 같은 폭으로 한 화면에 맞춘다.
+                var rowHeight = Math.Max(.1,
+                    (height - margin * 2 - gap * Math.Max(0, rowNumbers.Length - 1))
+                    / Math.Max(1, rowNumbers.Length));
+                var y = margin;
+                foreach (var row in rowNumbers)
+                {
+                    var indexes = rowIndexes[row];
+                    var groupWidth = Math.Max(2,
+                        (width - margin * 2 - gap * Math.Max(0, indexes.Length - 1))
+                        / Math.Max(1, indexes.Length));
+                    var x = margin;
+                    foreach (var index in indexes)
+                    {
+                        frameX[index] = x;
+                        frameY[index] = y;
+                        frameWidth[index] = groupWidth;
+                        frameHeight[index] = rowHeight;
+                        frameTitle[index] = Math.Min(title, rowHeight * .35);
+                        x += groupWidth + gap;
+                    }
+                    y += rowHeight + gap;
+                }
+            }
+            else
+            {
+                var tileWidth = rowIndexes.Values.Min(indexes =>
+                    Math.Max(.01, (width - margin * 2 - gap * Math.Max(0, indexes.Length - 1))
+                        / Math.Max(1, indexes.Sum(index => Math.Max(1, shapes[index].Columns)))));
+                var maximumRows = rowNumbers.ToDictionary(row => row,
+                    row => rowIndexes[row].Max(index => Math.Max(1, shapes[index].Rows)));
+                var availableGridHeight = height - margin * 2 - gap * Math.Max(0, rowNumbers.Length - 1)
+                    - title * rowNumbers.Length;
+                var tileHeight = Math.Min(_maximumTileHeight, Math.Max(.01, availableGridHeight
+                    / Math.Max(1, maximumRows.Values.Sum())));
+                var y = margin;
+                foreach (var row in rowNumbers)
+                {
+                    var indexes = rowIndexes[row];
+                    var rowWidth = indexes.Sum(index => Math.Max(1, shapes[index].Columns) * tileWidth)
+                        + gap * Math.Max(0, indexes.Length - 1);
+                    var x = margin + Math.Max(0, (width - margin * 2 - rowWidth) / 2);
+                    foreach (var index in indexes)
+                    {
+                        frameX[index] = x;
+                        frameY[index] = y;
+                        frameWidth[index] = Math.Max(2, Math.Max(1, shapes[index].Columns) * tileWidth);
+                        frameHeight[index] = Math.Max(.1, title + Math.Max(1, shapes[index].Rows) * tileHeight);
+                        frameTitle[index] = title;
+                        x += frameWidth[index] + gap;
+                    }
+                    y += title + maximumRows[row] * tileHeight + gap;
+                }
+            }
+        }
+        else
+        {
+            var groupWidth = Math.Max(2, (width - margin * 2 - gap * (columns - 1)) / columns);
+            var groupHeight = Math.Max(0.1, (height - margin * 2 - gap * (rows - 1)) / rows);
+            var title = Math.Min(22, groupHeight * 0.2);
+            for (var index = 0; index < groups.Length; index++)
+            {
+                frameX[index] = margin + placements[index].Item1 * (groupWidth + gap);
+                frameY[index] = margin + placements[index].Item2 * (groupHeight + gap);
+                frameWidth[index] = groupWidth;
+                frameHeight[index] = groupHeight;
+                frameTitle[index] = title;
+            }
+        }
         var allCellsPlaced = false;
         for (var i = 0; i < groups.Length; i++)
         {
             var group = groups[i];
-            var gx = margin + i % columns * (groupWidth + gap);
-            var gy = margin + i / columns * (groupHeight + gap);
+            var currentWidth = frameWidth[i];
+            var currentHeight = frameHeight[i];
+            var title = frameTitle[i];
+            var gx = frameX[i];
+            var gy = frameY[i];
+            var gridHeight = Math.Max(.01, currentHeight - title);
+            var gridX = gx;
+            var gridY = gy + title;
             var columnKeys = group.Select(p => p.Column).Distinct().OrderBy(x => x).ToArray();
             var rowKeys = group.Select(p => p.Row).Distinct().OrderBy(x => x).ToArray();
-            var columnMap = columnKeys.Select((key, index) => (key, index)).ToDictionary(x => x.key, x => x.index);
-            var rowMap = rowKeys.Select((key, index) => (key, index)).ToDictionary(x => x.key, x => x.index);
-            var gridWidth = groupWidth; var gridHeight = Math.Max(.01, groupHeight - title);
-            var tileWidth = gridWidth / Math.Max(1, columnKeys.Length); var tileHeight = gridHeight / Math.Max(1, rowKeys.Length);
-            var gridX = gx; var gridY = gy + title;
-            _frames.Add((new Rect(gx, gy, groupWidth, groupHeight), new Rect(gridX, gridY, gridWidth, gridHeight),
-                $"Cell {group.Key.CellNo}  ·  " + (group.Key.HeadNo > 0 ? $"H{group.Key.HeadNo:00}" : "미배정"), $"{rowKeys.Length}행 × {columnKeys.Length}열"));
+            var tileWidth = currentWidth / columnKeys.Length;
+            var tileHeight = gridHeight / rowKeys.Length;
+            if (_limitShotTileSize)
+            {
+                // Fit the remaining rows and columns without wrapping SHOTs onto different lines.
+                tileWidth = Math.Min(tileWidth, 104);
+                tileHeight = Math.Min(tileHeight, _maximumTileHeight);
+                currentWidth = columnKeys.Length * tileWidth;
+                gridHeight = rowKeys.Length * tileHeight;
+                currentHeight = title + gridHeight;
+            }
+            _frames.Add((new Rect(gx, gy, currentWidth, currentHeight), new Rect(gridX, gridY, currentWidth, gridHeight),
+                $"CELL {group.Key.CellNo}  ·  " + (group.Key.HeadNo > 0 ? $"H{group.Key.HeadNo:00}" : "미배정"), $"{rowKeys.Length}행 × {columnKeys.Length}열"));
             // One overview action per map: prefer the first readable row/column heading.
             // Small multi-head groups retain the single fixed fallback above the matrix.
-            var allCells = !_showCellOverview && !allCellsPlaced && groupWidth > 180 && title > 14
-                ? new Rect(gx + groupWidth - 77, gy + 2, 73, Math.Min(18, title - 2)) : Rect.Empty;
-            _cellHeaders.Add((group.Key.CellNo, new Rect(gx, gy, Math.Min(groupWidth, 160), title), allCells));
+            var allCells = ShowAllCellsButton && !_showCellOverview && !allCellsPlaced && currentWidth > 180 && title > 14
+                ? new Rect(gx + currentWidth - 77, gy + 2, 73, Math.Min(18, title - 2)) : Rect.Empty;
+            _cellHeaders.Add((group.Key.CellNo, new Rect(gx, gy, Math.Min(currentWidth, 160), title), allCells));
             if (!allCells.IsEmpty) { allCellsPlaced = true; _allCellsButton = Rect.Empty; }
+            var columnMap = columnKeys.Select((key, index) => (key, index)).ToDictionary(x => x.key, x => x.index);
+            var rowMap = rowKeys.Select((key, index) => (key, index)).ToDictionary(x => x.key, x => x.index);
             foreach (var bucket in group.GroupBy(p => (p.Row, p.Column)))
             {
                 var points = bucket.OrderBy(p => p.BeamNo).ThenBy(p => p.Key, StringComparer.Ordinal).ToArray();
@@ -339,6 +600,108 @@ public sealed class CManualInspectionMapControl : Control
             }
         }
     }
+
+    internal static bool TryGetCompactCellGrid(CManualInspectionUiSnapshot snapshot, IEnumerable<int> cellNumbers,
+        out Dictionary<int, (int Column, int Row)> placement, out int columns, out int rows)
+    {
+        placement = [];
+        columns = rows = 0;
+        var requested = cellNumbers.Where(cell => cell > 0).Distinct().ToArray();
+        if (requested.Length == 0 || snapshot.CellLayouts.Count == 0) return false;
+        var requestedSet = requested.ToHashSet();
+        var layouts = snapshot.CellLayouts.Where(layout => requestedSet.Contains(layout.CellNo)).ToArray();
+        if (layouts.Length != requested.Length || layouts.Select(layout => layout.CellNo).Distinct().Count() != requested.Length
+            || layouts.Any(layout => !ValidCompactLayout(layout))) return false;
+
+        static double CenterX(CManualInspectionUiCellLayout layout) => layout.BoundaryMm.Average(vertex => vertex.Xmm);
+        static double CenterY(CManualInspectionUiCellLayout layout) => layout.BoundaryMm.Average(vertex => vertex.Ymm);
+        static double SpanX(CManualInspectionUiCellLayout layout) =>
+            layout.BoundaryMm.Max(vertex => vertex.Xmm) - layout.BoundaryMm.Min(vertex => vertex.Xmm);
+        static double SpanY(CManualInspectionUiCellLayout layout) =>
+            layout.BoundaryMm.Max(vertex => vertex.Ymm) - layout.BoundaryMm.Min(vertex => vertex.Ymm);
+        var xTolerance = Math.Max(.000001, layouts.Select(SpanX).Where(value => value > 0).DefaultIfEmpty(.000004).Average() * .2);
+        var yTolerance = Math.Max(.000001, layouts.Select(SpanY).Where(value => value > 0).DefaultIfEmpty(.000004).Average() * .2);
+        var xBands = AxisBands(layouts.Select(CenterX), xTolerance, ascending: true);
+        var yBands = AxisBands(layouts.Select(CenterY), yTolerance, ascending: snapshot.CellLayoutYDown);
+        if (xBands.Count == 0 || yBands.Count == 0) return false;
+
+        foreach (var layout in layouts)
+        {
+            var slot = (ClosestBand(xBands, CenterX(layout)), ClosestBand(yBands, CenterY(layout)));
+            if (placement.Values.Contains(slot)) return false;
+            placement[layout.CellNo] = slot;
+        }
+        columns = xBands.Count;
+        rows = yBands.Count;
+        return true;
+    }
+
+    internal static bool TryGetPhysicalCellGroupGrid(CManualInspectionUiSnapshot snapshot,
+        IEnumerable<(int CellNo, int HeadNo)> groupKeys,
+        out Dictionary<(int CellNo, int HeadNo), (int Column, int Row)> placement,
+        out int columns,
+        out int rows)
+    {
+        placement = [];
+        columns = rows = 0;
+        var groups = groupKeys.Distinct().ToArray();
+        if (groups.Length == 0 || !TryGetCompactCellGrid(snapshot, groups.Select(group => group.CellNo),
+                out var cellPlacement, out _, out var cellRows))
+        {
+            return false;
+        }
+
+        foreach (var row in groups.GroupBy(group => cellPlacement[group.CellNo].Row).OrderBy(group => group.Key))
+        {
+            var ordered = row
+                .OrderBy(group => cellPlacement[group.CellNo].Column)
+                .ThenBy(group => group.CellNo)
+                .ThenBy(group => group.HeadNo is >= 1 and <= 8 ? group.HeadNo : int.MaxValue)
+                .ThenBy(group => group.HeadNo)
+                .ToArray();
+            for (var column = 0; column < ordered.Length; column++)
+            {
+                placement[ordered[column]] = (column, row.Key);
+            }
+            columns = Math.Max(columns, ordered.Length);
+        }
+        rows = cellRows;
+        return placement.Count == groups.Length && columns > 0 && rows > 0;
+    }
+
+    private static IReadOnlyList<double> AxisBands(IEnumerable<double> values, double tolerance, bool ascending)
+    {
+        var ordered = ascending ? values.Order().ToArray() : values.OrderDescending().ToArray();
+        var bands = new List<double>();
+        var counts = new List<int>();
+        foreach (var value in ordered)
+        {
+            if (bands.Count == 0 || Math.Abs(value - bands[^1]) > tolerance)
+            {
+                bands.Add(value);
+                counts.Add(1);
+                continue;
+            }
+            var count = counts[^1] + 1;
+            bands[^1] = (bands[^1] * counts[^1] + value) / count;
+            counts[^1] = count;
+        }
+        return bands;
+    }
+
+    private static int ClosestBand(IReadOnlyList<double> bands, double value)
+    {
+        var best = 0;
+        for (var index = 1; index < bands.Count; index++)
+            if (Math.Abs(bands[index] - value) < Math.Abs(bands[best] - value)) best = index;
+        return best;
+    }
+
+    private static bool ValidCompactLayout(CManualInspectionUiCellLayout layout) =>
+        layout.CellNo > 0 && layout.BoundaryMm.Count == 4
+        && layout.BoundaryMm.All(vertex => double.IsFinite(vertex.Xmm) && double.IsFinite(vertex.Ymm))
+        && layout.BoundaryMm.Max(vertex => vertex.Xmm) > layout.BoundaryMm.Min(vertex => vertex.Xmm)
+        && layout.BoundaryMm.Max(vertex => vertex.Ymm) > layout.BoundaryMm.Min(vertex => vertex.Ymm);
 
     private bool BuildRecipeOverview(double width, double height)
     {
@@ -382,7 +745,7 @@ public sealed class CManualInspectionMapControl : Control
             var wholeCell = completeByCell.GetValueOrDefault(layout.CellNo) ?? [];
             var rows = wholeCell.Select(point => point.Row).Distinct().OrderBy(row => row).ToArray();
             var columns = wholeCell.Select(point => point.Column).Distinct().OrderBy(column => column).ToArray();
-            _frames.Add((bounds, bounds, $"Cell {layout.CellNo}" + (layout.Enabled ? "" : " · 미사용"), $"{rows.Length}행 × {columns.Length}열"));
+            _frames.Add((bounds, bounds, $"CELL {layout.CellNo}" + (layout.Enabled ? "" : " · 미사용"), $"{rows.Length}행 × {columns.Length}열"));
             _overviewFrames.Add(corners);
             _cellHeaders.Add((layout.CellNo, new Rect(bounds.Left, bounds.Top, Math.Min(bounds.Width, 170), Math.Min(19, Math.Max(4, bounds.Height * .2))), Rect.Empty));
             if (rows.Length == 0 || columns.Length == 0) continue;
@@ -421,9 +784,11 @@ public sealed class CManualInspectionMapControl : Control
         var viewport = new Rect(0, 0, ActualWidth, ActualHeight);
         var line = BorderBrush ?? Brushes.Gray;
         var accent = CManualInspectionDrawing.Resource(this, "AccentBrush", Brushes.SteelBlue);
-        if (_frames.Count > 0) CManualInspectionDrawing.Text(context, this,
-            _hasRecipeLayout ? "전체 Cell · Recipe 실제 배치 / 타일은 논리 측정 격자 / 이동은 원래 계획 좌표 사용"
-                : _showCellOverview ? "실제 배치 정보 미확인 · Cell/Head 논리 분리 표시" : "단일 Cell · 행/열 논리 측정 격자", new Point(12, 2), 9, Foreground, false,
+        var compactInspectionPen = new Pen(accent, .8);
+        if (ShowMapDescription && _frames.Count > 0) CManualInspectionDrawing.Text(context, this,
+            _hasRecipeLayout ? "전체 CELL · 레시피 실제 배치 / 타일은 논리 측정 격자 / 이동은 원래 계획 좌표 사용"
+                : _hasCompactCellLayout ? "선택 HEAD · 실제 CELL 행열 순서 / 빈 Glass 열은 압축 표시"
+                : _showCellOverview ? "실제 배치 정보 미확인 · CELL/HEAD 논리 분리 표시" : "단일 CELL · 행/열 논리 측정 격자", new Point(12, 2), 9, Foreground, false,
             Math.Max(1, ActualWidth - (_allCellsButton.IsEmpty ? 24 : 112)), singleLine: true);
         if (!_glassBounds.IsEmpty) context.DrawRectangle(null, new Pen(line, 1), Screen(_glassBounds));
         for (var frameIndex = 0; frameIndex < _frames.Count; frameIndex++)
@@ -436,19 +801,32 @@ public sealed class CManualInspectionMapControl : Control
                 if (_hasRecipeLayout) DrawPolygon(context, _overviewFrames[frameIndex].Select(Screen).ToArray(), null, new Pen(line, 1));
                 else context.DrawRoundedRectangle(null, new Pen(line, .7), r, 5, 5);
             }
-            if (!_hasRecipeLayout && r.Height > 48 && r.Width > 95)
+            if (!_hasRecipeLayout && r.Height > 28 && r.Width > 32)
             {
                 var all = _cellHeaders[frameIndex].AllCells;
-                var extents = r.Width > (all.IsEmpty ? 195 : 245);
-                CManualInspectionDrawing.Text(context, this, frame.Title, new Point(r.Left + 6, r.Top + 2), 11, Foreground, true,
-                    Math.Max(1, r.Width - (all.IsEmpty ? 12 : extents ? 164 : 88)), singleLine: true);
-                if (extents) CManualInspectionDrawing.Text(context, this, frame.Extents,
-                    new Point(r.Right - (all.IsEmpty ? 94 : 154), r.Top + 3), 9, Foreground, false, all.IsEmpty ? 88 : 68, singleLine: true);
-                if (!all.IsEmpty)
+                var fullTitle = r.Width > 95 && r.Height > 48;
+                if (fullTitle)
                 {
-                    var button = Screen(all);
-                    context.DrawRoundedRectangle(CManualInspectionDrawing.Resource(this, "PanelBackgroundBrush", Background ?? Brushes.Transparent), new Pen(accent, .8), button, 3, 3);
-                    CManualInspectionDrawing.Text(context, this, "전체 Cell", new Point(button.Left + 6, button.Top + 1), 10, Foreground, true, button.Width - 8, singleLine: true);
+                    var extents = r.Width > (all.IsEmpty ? 195 : 245);
+                    CManualInspectionDrawing.Text(context, this, frame.Title, new Point(r.Left + 6, r.Top + 2), 11, Foreground, true,
+                        Math.Max(1, r.Width - (all.IsEmpty ? 12 : extents ? 164 : 88)), singleLine: true);
+                    if (extents) CManualInspectionDrawing.Text(context, this, frame.Extents,
+                        new Point(r.Right - (all.IsEmpty ? 94 : 154), r.Top + 3), 9, Foreground, false, all.IsEmpty ? 88 : 68, singleLine: true);
+                    if (!all.IsEmpty)
+                    {
+                        var button = Screen(all);
+                        context.DrawRoundedRectangle(CManualInspectionDrawing.Resource(this, "PanelBackgroundBrush", Background ?? Brushes.Transparent), new Pen(accent, .8), button, 3, 3);
+                        CManualInspectionDrawing.Text(context, this, "전체 Cell", new Point(button.Left + 6, button.Top + 1), 10, Foreground, true, button.Width - 8, singleLine: true);
+                    }
+                }
+                else
+                {
+                    var compactTitle = CompactFrameTitle(frame.Title);
+                    var textUnits = compactTitle.Sum(character => character > 127 ? 1d : .58d);
+                    var fontSize = Math.Clamp((r.Width - 6) / Math.Max(1, textUnits), 7.2, 11.5);
+                    CManualInspectionDrawing.Text(context, this, compactTitle,
+                        new Point(r.Left + 3, r.Top + 1), fontSize, Foreground, true,
+                        Math.Max(1, r.Width - 6), singleLine: true);
                 }
             }
         }
@@ -464,7 +842,8 @@ public sealed class CManualInspectionMapControl : Control
                 ? sourcePolygon.Select(Screen).ToArray() : null;
             var minimum = Math.Min(r.Width, r.Height);
             if (polygon is not null) minimum = Math.Min((polygon[1] - polygon[0]).Length, (polygon[3] - polygon[0]).Length);
-            var selected = _selected.Contains(p.Key); var hover = p.Key == _hoverKey; var focused = p.Key == _focusKey;
+            var selected = _selected.Contains(p.Key); var inspectionTarget = _inspectionTargets.Contains(p.Key);
+            var hover = p.Key == _hoverKey; var focused = p.Key == _focusKey;
             var brush = CManualInspectionDrawing.PointBrush(this, p, _colorMode, _snapshot);
             // Screen-space gutters stay small at any zoom. Subpixel overview slots reduce the
             // gutter proportionally, so a large dataset still has a visibly filled heat-map area.
@@ -484,15 +863,34 @@ public sealed class CManualInspectionMapControl : Control
                     context.DrawLine(pen, new(tile.Right - inset, tile.Top + inset), new(tile.Left + inset, tile.Bottom - inset));
                 }
             }
-            if ((selected || hover) && minimum > 4)
+            if (selected || inspectionTarget || hover)
             {
-                var outline = Inset(tile, 1.4);
-                if (filledPolygon is not null)
+                var strongOutline = selected || inspectionTarget;
+                // 전체 Shot을 한 화면에 맞추면 Offset 영역의 펼침 상태에 따라 타일 폭이
+                // 4px 아래로 내려갈 수 있다. 화면 폭 때문에 검사 대상 표시가 사라지지
+                // 않도록 작은 타일일수록 inset과 선 두께만 줄여서 항상 남긴다.
+                var (outlineInset, outerThickness, accentThickness) = SelectionOutlineMetrics(minimum, strongOutline);
+                var outline = Inset(tile, outlineInset);
+                // 전체 Shot 축소 화면에서는 검사 대상이 수만 개가 될 수 있다. 작은 타일은
+                // 단일 Accent 선만으로도 구분되므로 이중 외곽선 Draw를 생략한다.
+                if (minimum <= 5 && inspectionTarget && !selected && !hover)
                 {
-                    DrawPolygon(context, InsetPolygon(filledPolygon, 1.4), null, new Pen(textBrush, selected ? 3.8 : 2.2));
-                    DrawPolygon(context, InsetPolygon(filledPolygon, 1.4), null, new Pen(accent, selected ? 1.8 : 1));
+                    if (filledPolygon is not null)
+                        DrawPolygon(context, InsetPolygon(filledPolygon, outlineInset), null, compactInspectionPen);
+                    else
+                        context.DrawRectangle(null, compactInspectionPen, outline);
                 }
-                else { context.DrawRectangle(null, new Pen(textBrush, selected ? 3.8 : 2.2), outline); context.DrawRectangle(null, new Pen(accent, selected ? 1.8 : 1), outline); }
+                else if (filledPolygon is not null)
+                {
+                    var outlinePolygon = InsetPolygon(filledPolygon, outlineInset);
+                    DrawPolygon(context, outlinePolygon, null, new Pen(textBrush, outerThickness));
+                    DrawPolygon(context, outlinePolygon, null, new Pen(accent, accentThickness));
+                }
+                else
+                {
+                    context.DrawRectangle(null, new Pen(textBrush, outerThickness), outline);
+                    context.DrawRectangle(null, new Pen(accent, accentThickness), outline);
+                }
             }
             if (focused && minimum > 12)
             {
@@ -509,11 +907,18 @@ public sealed class CManualInspectionMapControl : Control
                 }
                 else { context.DrawRectangle(null, new Pen(textBrush, 3.8), Inset(tile, 3)); context.DrawRectangle(null, new Pen(CManualInspectionDrawing.Color("#D18B00"), 2), Inset(tile, 3)); }
             }
-            if (r.Width > 28 && r.Height > 18 && (polygon is null || minimum > 18))
+            var showValues = ShowTileValues || (ShowMeasuredTileValues && p.HasMeasurementHistory);
+            if (showValues && r.Width > 18 && r.Height > 15 && (polygon is null || minimum > 15))
+            {
+                DrawTileValues(context, p, tile, textBrush, selected || focused);
+            }
+            else if (ShowTileValues && r.Width > 28 && r.Height > 18 && (polygon is null || minimum > 18))
             {
                 // Point identity stays readable; provenance is plain Korean in the tooltip rather
                 // than unexplained square/diamond/circle glyphs repeated in every matrix slot.
-                var state = p.Key == _representative ? "대표" : p.IsMasked ? "제외" : p.WorkingJudge == "NG" ? "NG"
+                var state = _colorMode == "applied"
+                    ? p.IsMeasurementOffsetInitialized ? "초기화" : p.HasAppliedOffset ? "" : "값 없음"
+                    : p.Key == _representative ? "대표" : p.IsMasked ? "제외" : p.WorkingJudge == "NG" ? "NG"
                     : p.WorkingJudge == "ERROR" ? "오류" : p.IsMeasurementOffsetInitialized ? "초기화" : "";
                 var label = "S" + p.ShotNo + (r.Width > 115 ? $" / B{p.BeamNo}" : "")
                     + (r.Width > 75 && state.Length > 0 ? " · " + state : "");
@@ -522,7 +927,7 @@ public sealed class CManualInspectionMapControl : Control
                 CManualInspectionDrawing.Text(context, this, label, new Point(textX, tile.Top + Math.Max(2, tile.Height / 2 - 7)),
                     Math.Clamp(tile.Height / 3.3, 9, 12), textBrush, selected || focused, textWidth, singleLine: true);
             }
-            else if (minimum > 12 && r.Width > 18 && p.WorkingJudge == "NG")
+            else if (ShowTileValues && minimum > 12 && r.Width > 18 && p.WorkingJudge == "NG")
                 CManualInspectionDrawing.Text(context, this, "NG", new Point(tile.Left + 2, tile.Top + 1), 9, textBrush, true);
             if (filledPolygon is not null) context.Pop();
             AddHit(p, r, viewport, polygon);
@@ -551,7 +956,7 @@ public sealed class CManualInspectionMapControl : Control
             context.DrawRoundedRectangle(CManualInspectionDrawing.Resource(this, "PanelBackgroundBrush", Background ?? Brushes.Transparent), new Pen(accent, .8), _allCellsButton, 3, 3);
             CManualInspectionDrawing.Text(context, this, "전체 Cell", new Point(_allCellsButton.Left + 9, _allCellsButton.Top + 1), 10, Foreground, true, 67, singleLine: true);
         }
-        if (_slots.Count == 0)
+        if (_slots.Count == 0 && !_showCellOverview)
             CManualInspectionDrawing.Text(context, this, "표시할 위치가 없습니다. 현재 Recipe를 불러오거나 필터를 바꾸세요.", new Point(18, 30), 13, Foreground);
         DrawMeasurementBlink(context, viewport);
         if (_gesture && !_panning && _moved)
@@ -564,6 +969,81 @@ public sealed class CManualInspectionMapControl : Control
         if (IsKeyboardFocusWithin)
             context.DrawRectangle(null, new Pen(CManualInspectionDrawing.Resource(this, "AccentBrush", Brushes.SteelBlue), 2),
                 new Rect(1, 1, Math.Max(1, ActualWidth - 2), Math.Max(1, ActualHeight - 2)));
+    }
+
+    private string CompactFrameTitle(string title) => title
+        .Replace("CELL ", "C", StringComparison.Ordinal)
+        .Replace("  ·  ", "-", StringComparison.Ordinal);
+
+    private void DrawTileValues(DrawingContext context, CManualInspectionUiPoint point, Rect tile, Brush brush, bool emphasized)
+    {
+        var shot = point.ShotNo > 0 ? MatrixShotName(point) : "";
+        double? x;
+        double? y;
+        if (IsOffsetMode)
+        {
+            var hasValue = point.HasAppliedOffset || point.IsMeasurementOffsetInitialized;
+            x = hasValue ? point.BaseXUm : null;
+            y = hasValue ? point.BaseYUm : null;
+        }
+        else
+        {
+            x = point.MeasurementXUm;
+            y = point.MeasurementYUm;
+        }
+
+        var xText = "X " + DisplayNumber(x, true);
+        var yText = "Y " + DisplayNumber(y, true);
+        // Measure the three-line block against both dimensions without a second text layout per tile.
+        var textLength = Math.Max(shot.Length, Math.Max(xText.Length, yText.Length));
+        var font = TileValueFontSize(tile.Size, textLength);
+        var lineHeight = font * 1.10;
+        var top = tile.Top + Math.Max(1, (tile.Height - lineHeight * 3) / 2);
+        var left = tile.Left + Math.Max(1.5, font * .25);
+        var width = Math.Max(1, tile.Width - Math.Max(3, font * .5));
+        CManualInspectionDrawing.Text(context, this, shot, new Point(left, top), font, brush, true, width, singleLine: true);
+        CManualInspectionDrawing.Text(context, this, xText,
+            new Point(left, top + lineHeight), font, brush, emphasized, width, singleLine: true);
+        CManualInspectionDrawing.Text(context, this, yText,
+            new Point(left, top + lineHeight * 2), font, brush, emphasized, width, singleLine: true);
+    }
+
+    internal static double TileValueFontSize(Size tile, int textLength) =>
+        Math.Clamp(Math.Min((tile.Height - 2) / 3.6, (tile.Width - 3) / (Math.Max(9, textLength) * .55)), 5.5, 13);
+
+    private bool IsOffsetMode => _colorMode is "applied" or "offsetplain";
+
+    private string DisplayNumber(double? value, bool sign = false)
+    {
+        if (!CManualInspectionUiPoint.Finite(value)) return "—";
+        var displayed = _displayValuesInMm ? value!.Value / 1000.0 : value!.Value;
+        var format = _displayValuesInMm
+            ? sign ? "+0.0000;-0.0000;0.0000" : "0.0000"
+            : sign ? "+0.000;-0.000;0.000" : "0.000";
+        return displayed.ToString(format, CultureInfo.InvariantCulture);
+    }
+
+    private string DisplayPair(double? x, double? y) => $"{DisplayNumber(x, true)} / {DisplayNumber(y, true)}";
+    private string DisplayUnit => _displayValuesInMm ? "mm" : "µm";
+
+    internal static string MatrixShotName(CManualInspectionUiPoint point)
+    {
+        var column = Math.Max(0, point.Column) + 1;
+        var row = Math.Max(0, point.Row) + 1;
+        var letters = "";
+        while (column > 0)
+        {
+            column--;
+            letters = (char)('A' + column % 26) + letters;
+            column /= 26;
+        }
+        return letters + row.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private string PointDisplayIdentity(CManualInspectionUiPoint point)
+    {
+        var shot = point.ShotNo > 0 ? MatrixShotName(point) : "-";
+        return $"CELL {point.CellNo:00} / H{point.HeadNo:00} / {shot} / B{point.BeamNo}";
     }
 
     private void BuildCellLabels(Rect viewport)
@@ -579,7 +1059,7 @@ public sealed class CManualInspectionMapControl : Control
             if (displayed.Length == 0) continue;
             var frame = displayed.Aggregate(Rect.Union);
             var enabled = _snapshot.CellLayouts.FirstOrDefault(cell => cell.CellNo == group.Key)?.Enabled != false;
-            var text = $"Cell {group.Key}" + (enabled ? "" : " · 미사용");
+            var text = $"CELL {group.Key}" + (enabled ? "" : " · 미사용");
             var index = _cellHeaders.FindIndex(header => header.CellNo == group.Key);
             var polygon = _hasRecipeLayout ? _overviewFrames[index].Select(Screen).ToArray() : null;
             var edgeWidth = polygon is null ? frame.Width : (polygon[1] - polygon[0]).Length;
@@ -721,6 +1201,19 @@ public sealed class CManualInspectionMapControl : Control
         var inset = Math.Min(value, Math.Max(0, Math.Min(rect.Width, rect.Height) / 2 - .1));
         return new Rect(rect.Left + inset, rect.Top + inset, Math.Max(.1, rect.Width - inset * 2), Math.Max(.1, rect.Height - inset * 2));
     }
+
+    private (double Inset, double OuterThickness, double AccentThickness) SelectionOutlineMetrics(
+        double minimum, bool strongOutline)
+    {
+        var inset = Math.Min(1.4, Math.Max(.05, minimum * .18));
+        var outer = strongOutline
+            ? Math.Min(3.8, Math.Max(.7, minimum * .62))
+            : Math.Min(2.2, Math.Max(.6, minimum * .42));
+        var accent = strongOutline
+            ? Math.Min(1.8, Math.Max(.55, minimum * .3))
+            : Math.Min(1, Math.Max(.45, minimum * .22));
+        return (inset, outer, accent);
+    }
     private static Point[] InsetPolygon(Point[] polygon, double inset)
     {
         var a = polygon[0]; var u = polygon[1] - a; var v = polygon[3] - a;
@@ -815,8 +1308,9 @@ public sealed class CManualInspectionMapControl : Control
         }
         return null;
     }
-    private bool HitAllCells(Point at) => !_allCellsButton.IsEmpty && _allCellsButton.Contains(at)
-        || _cellHeaders.Any(header => !header.AllCells.IsEmpty && Screen(header.AllCells).Contains(at));
+    private bool HitAllCells(Point at) => ShowAllCellsButton
+        && ((!_allCellsButton.IsEmpty && _allCellsButton.Contains(at))
+            || _cellHeaders.Any(header => !header.AllCells.IsEmpty && Screen(header.AllCells).Contains(at)));
     private bool ActivateCellHeader(Point at, bool control)
     {
         if (HitAllCells(at))
@@ -830,7 +1324,7 @@ public sealed class CManualInspectionMapControl : Control
             var points = _snapshot.Points.Where(point => point.CellNo == cell.Value && !point.IsMasked && enabled).ToArray();
             if (points.Length > 0) SelectionRequested?.Invoke(this, new(points.Select(point => point.Key).ToArray(), points[0].Key,
                 additive: true, toggle: points.All(point => _selected.Contains(point.Key))));
-            else MessageRequested?.Invoke($"Cell {cell.Value}에는 선택할 측정 대상이 없습니다.");
+            else MessageRequested?.Invoke($"셀 {cell.Value}에는 선택할 측정 대상이 없습니다.");
         }
         return true;
     }
@@ -838,6 +1332,7 @@ public sealed class CManualInspectionMapControl : Control
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
+        if (IsReadOnly) { e.Handled = true; return; }
         Focus(); _tip.IsOpen = false;
         BeginPointerGesture(e.GetPosition(this),Keyboard.Modifiers,e.ClickCount);
         if(_gesture) CaptureMouse();
@@ -912,22 +1407,49 @@ public sealed class CManualInspectionMapControl : Control
         var overviewCell=HitOverviewCell(at);
         if (overviewCell.HasValue || HitCell(at).HasValue || HitAllCells(at))
         {
-            _hoverKey = null; Cursor = IsPanTool || Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)?Cursors.ScrollAll:Cursors.Hand;
+            _hoverKey = null; Cursor = IsReadOnly ? Cursors.Arrow : IsPanTool || Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)?Cursors.ScrollAll:Cursors.Hand;
             var cell = overviewCell ?? HitCell(at);
             var disabled = _snapshot.CellLayouts.FirstOrDefault(layout => layout.CellNo == cell)?.Enabled == false;
-            _tip.Content = HitAllCells(at) ? "전체 Cell의 Recipe 배치 보기" : $"Cell {cell}" + (disabled ? " · 미사용 Cell · 활성 측정점 없음" : _showCellOverview?" 열기 · 드래그: 측정점 선택 · Ctrl+드래그: 추가 선택":" 열기 · Ctrl+클릭: Cell 전체 측정점 선택 추가/해제");
+            _tip.Content = IsReadOnly
+                ? $"셀 {cell}" + (disabled ? " · 미사용 셀" : UseCompactShotToolTips ? "" : " · 현재 Review Offset")
+                : HitAllCells(at) ? "전체 셀의 레시피 배치 보기" : $"셀 {cell}" + (disabled ? " · 미사용 셀 · 활성 측정점 없음" : _showCellOverview?" 열기 · 드래그: 측정점 선택 · Ctrl+드래그: 추가 선택":" 열기 · Ctrl+클릭: 셀 전체 측정점 선택 추가/해제");
             _tip.IsOpen = true; InvalidateVisual(); return;
         }
-        Cursor = IsPanTool ? Cursors.ScrollAll : Cursors.Cross;
+        Cursor = IsReadOnly ? Cursors.Arrow : IsPanTool ? Cursors.ScrollAll : Cursors.Cross;
         var point = Hit(at);
         if (_hoverKey == point?.Key) return;
         _hoverKey = point?.Key;
         InvalidateVisual();
         _tip.SetResourceReference(Control.BackgroundProperty, "PreviewHoverTipBackgroundBrush");
         _tip.SetResourceReference(Control.ForegroundProperty, "PreviewHoverTipTextBrush");
-        _tip.Content = point is null ? null : $"{point.Identity}\n{point.MeasurementStatusText} · 편차 {point.MeasurementErrorText} µm\n출처: {CManualInspectionDrawing.MeasurementOrigin(point)}"
-            + (point.IsMasked ? "\nMasking · 측정 제외" : point.Key == _representative ? "\n대표값으로 선택됨" : "");
+        _tip.Content = point is null ? null : BuildShotToolTip(point);
         _tip.IsOpen = point is not null;
+    }
+
+    private string BuildShotToolTip(CManualInspectionUiPoint point)
+    {
+        var identity = PointDisplayIdentity(point);
+        if (!UseCompactShotToolTips)
+            return IsOffsetMode
+                ? $"{identity}\n현재 Review Offset X/Y {DisplayPair(point.BaseXUm, point.BaseYUm)} {DisplayUnit}\n"
+                    + (point.IsMeasurementOffsetInitialized ? "초기화 · 값 없음" : point.HasAppliedOffset ? "저장된 현재값" : "저장된 Offset 없음")
+                : $"{identity}\n{point.MeasurementStatusText} · 편차 {DisplayPair(point.MeasurementXUm, point.MeasurementYUm)} {DisplayUnit}\n출처: {CManualInspectionDrawing.MeasurementOrigin(point)}"
+                    + (point.IsMasked ? "\nMasking · 측정 제외" : point.Key == _representative ? "\n대표값으로 선택됨" : "");
+
+        string Axis(double? value) => CManualInspectionUiPoint.Finite(value)
+            ? $"{DisplayNumber(value, true)} {DisplayUnit}" : DisplayNumber(null);
+        if (_colorMode == "offsetpreview")
+            return $"{identity}\nX: {Axis(point.MeasurementXUm)}\nY: {Axis(point.MeasurementYUm)}";
+        if (IsOffsetMode)
+        {
+            var hasValue = point.HasAppliedOffset || point.IsMeasurementOffsetInitialized;
+            return $"{identity}\nX: {Axis(hasValue ? point.BaseXUm : null)}\nY: {Axis(hasValue ? point.BaseYUm : null)}";
+        }
+
+        var result = point.IsMasked ? "MASKING"
+            : !point.IsMeasurementOffsetInitialized && point.WorkingJudge is ("OK" or "NG" or "ERROR")
+                ? point.WorkingJudge : "미측정";
+        return $"{identity}\nX: {Axis(point.MeasurementXUm)}\nY: {Axis(point.MeasurementYUm)}\nRESULT: {result}";
     }
 
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
@@ -1000,6 +1522,7 @@ public sealed class CManualInspectionMapControl : Control
 
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
+        if (IsReadOnly) { base.OnMouseWheel(e); return; }
         if (!Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) { base.OnMouseWheel(e); return; }
         ZoomAt(Math.Exp(Math.Sign(e.Delta) * 0.14), e.GetPosition(this));
         e.Handled = true;
@@ -1008,6 +1531,7 @@ public sealed class CManualInspectionMapControl : Control
     protected override void OnMouseRightButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseRightButtonDown(e);
+        if (IsReadOnly) { e.Handled = true; return; }
         CancelGesture(false);
         var point = Hit(e.GetPosition(this));
         if (point is null) return;
@@ -1028,12 +1552,21 @@ public sealed class CManualInspectionMapControl : Control
 
     public void ShowOperationMenu()
     {
-        if (ContextMenu?.IsOpen == true) return;
+        if (IsReadOnly || ContextMenu?.IsOpen == true) return;
         CancelGesture(false); _tip.IsOpen = false;
         if (_selected.Count == 0 && _focusKey is not null)
             SelectionRequested?.Invoke(this, new([_focusKey], _focusKey));
         var keys = _snapshot.Points.Where(p => _selected.Contains(p.Key) && !p.IsMasked).Select(p => p.Key).ToArray();
         if (keys.Length == 0) { MessageRequested?.Invoke("먼저 작업할 위치를 선택하세요."); return; }
+        if (OperationMenuFactory is { } createMenu)
+        {
+            if (createMenu(keys, _focusKey) is { } custom)
+            {
+                ContextMenu = custom;
+                custom.IsOpen = true;
+            }
+            return;
+        }
         var version = _snapshot.Version;
         var menu = CManualInspectionDrawing.CreateContextMenu(this);
         var hidden = keys.Count(key => !_visibleKeys.Contains(key));
@@ -1048,7 +1581,7 @@ public sealed class CManualInspectionMapControl : Control
         })
         {
             var item = new MenuItem { Header = title, IsEnabled = !_snapshot.IsBusy && !_snapshot.IsOffsetEditPending,
-                ToolTip = _snapshot.IsOffsetEditPending ? "통합 Offset을 모델에 저장하거나 편집을 취소한 뒤 이동·측정하세요." : title };
+                ToolTip = _snapshot.IsOffsetEditPending ? "통합 보정값을 모델에 저장하거나 편집을 취소한 뒤 이동·측정하세요." : title };
             ToolTipService.SetShowOnDisabled(item, true);
             item.SetResourceReference(ForegroundProperty, "TextPrimaryBrush");
             item.Click += (_, _) => OperationRequested?.Invoke(this, new(action, keys, version));
@@ -1080,7 +1613,7 @@ public sealed class CManualInspectionMapControl : Control
             var item = new MenuItem { Header = title + " · " + focus.Key,
                 IsEnabled = !_snapshot.IsBusy && (action == EN_MANUAL_INSPECTION_UI_ACTION.ShowPoint || !_snapshot.IsOffsetEditPending),
                 ToolTip = action == EN_MANUAL_INSPECTION_UI_ACTION.Measure && _snapshot.IsOffsetEditPending
-                    ? "통합 Offset을 모델에 저장하거나 편집을 취소한 뒤 측정하세요." : title };
+                    ? "통합 보정값을 모델에 저장하거나 편집을 취소한 뒤 측정하세요." : title };
             ToolTipService.SetShowOnDisabled(item, true);
             item.SetResourceReference(ForegroundProperty, "TextPrimaryBrush");
             item.Click += (_, _) => OperationRequested?.Invoke(this, new(action, [focus.Key], version));
@@ -1091,6 +1624,7 @@ public sealed class CManualInspectionMapControl : Control
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
+        if (IsReadOnly) { base.OnPreviewKeyDown(e); return; }
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         if (HandleMapKey(key, Keyboard.Modifiers, e.IsRepeat))
         { e.Handled = true; return; }
@@ -1299,14 +1833,22 @@ internal static class CManualInspectionDrawing
         : CManualInspectionLevels.Evaluate(point.BaseXUm, point.BaseYUm, snapshot.LevelMetric, snapshot.LevelBoundsUm) ?? -1;
     internal static Brush PointBrush(FrameworkElement owner, CManualInspectionUiPoint point, string mode, CManualInspectionUiSnapshot snapshot)
     {
+        if (mode == "offsetplain") return Color("#DBE4EA");
         if (point.IsMasked) return Resource(owner, "ReviewMaskBackgroundBrush", Color("#EFF2F5"));
+        if (mode == "applied") return LevelBrush(AppliedLevel(point, snapshot), snapshot);
         // A failed measurement must never look successful merely because its numeric error is small.
         if (point.WorkingJudge == "NG") return Color("#D16776");
         if (point.WorkingJudge == "ERROR") return Color("#D39A45");
         if (point.IsMeasurementOffsetInitialized) return Color("#DBE4EA");
-        if (mode == "applied") return LevelBrush(AppliedLevel(point, snapshot));
+        if (mode == "offsetdiff")
+        {
+            var dx=Math.Abs(point.CandidateDeltaXUm ?? 0);var dy=Math.Abs(point.CandidateDeltaYUm ?? 0);
+            var change=Math.Max(dx,dy);var total=Math.Max(Math.Abs(point.CandidateXUm ?? point.BaseXUm),Math.Abs(point.CandidateYUm ?? point.BaseYUm));
+            if(change>snapshot.DeltaLimitUm+1e-9||total>snapshot.TotalLimitUm+1e-9)return Color("#D16776");
+            return change>5e-4?Color("#4A8FD8"):Color("#AAB7C4");
+        }
         if (mode == "head") return Color(HeadColors[Math.Max(0, point.HeadNo - 1) % HeadColors.Length]);
-        if (mode == "level") return LevelBrush(Level(point, snapshot));
+        if (mode is "level" or "offsetpreview") return LevelBrush(Level(point, snapshot), snapshot);
         if (mode == "source") return point.Source switch { "MEASURED" => Color("#3B9870"), "IMPORTED" => Color("#7899A8"), "INTERPOLATED" => Color("#77A6CD"), "MANUAL" => Color("#A482BE"), _ => Color("#DBE4EA") };
         return point.UsesAppliedMeasurement ? Color("#638CA8")
             : point.WorkingJudge switch { "OK" => Color("#3B9870"), "NG" => Color("#D16776"), "ERROR" => Color("#D39A45"), _ => Color("#DBE4EA") };
@@ -1318,7 +1860,10 @@ internal static class CManualInspectionDrawing
         : point.Source == "IMPORTED" ? "불러온 측정 결과"
         : point.Source == "MEASURED" ? "실측"
         : "측정 전";
-    private static Brush LevelBrush(int level) => Color(level switch { 0 => "#2E9076", 1 => "#B88B2A", 2 => "#CA754A", 3 => "#BE4F68", _ => "#DBE4EA" });
+    private static Brush LevelBrush(int level, CManualInspectionUiSnapshot snapshot)
+        => level >= 0 && level < snapshot.LevelColors.Count
+            ? Color(snapshot.LevelColors[level])
+            : Color("#DBE4EA");
     internal static void Marker(DrawingContext dc, Point at, double radius, Brush color, string shape, bool hollow)
     {
         var pen = hollow ? new Pen(color, 1.5) : null;

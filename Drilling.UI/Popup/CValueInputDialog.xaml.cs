@@ -10,6 +10,11 @@ public partial class CValueInputDialog : Window
     private readonly EN_RECIPE_DATA_TYPE _dataType;
     private readonly double _min;
     private readonly double _max;
+    private readonly bool _pairedCoordinates;
+    private TextBox? _keypadInput;
+
+    private TextBox KeypadInput => _keypadInput ?? ValueTextBox;
+
     public CValueInputDialog(string parameter, string value, EN_RECIPE_DATA_TYPE dataType, double min, double max)
     {
         InitializeComponent();
@@ -27,6 +32,26 @@ public partial class CValueInputDialog : Window
             ValueTextBox.CaretIndex = ValueTextBox.Text.Length;
         };
     }
+
+    internal CValueInputDialog(string prompt, string x, string y)
+        : this(prompt, x, EN_RECIPE_DATA_TYPE.Double, 0, 0)
+    {
+        _pairedCoordinates = true;
+        Title = "결과값 수기 입력";
+        XLabel.Visibility = Visibility.Visible;
+        ValueTextBox.Margin = new Thickness(0, 4, 0, 8);
+        FirstInputPanel.Margin = new Thickness(0, 0, 6, 0);
+        SecondInputColumn.Width = new GridLength(1, GridUnitType.Star);
+        SecondInputPanel.Visibility = Visibility.Visible;
+        YValueTextBox.Text = y;
+        RangeText.Visibility = Visibility.Collapsed;
+        DataObject.AddPastingHandler(YValueTextBox, ValueTextBoxPasting);
+        ValueTextBox.GotKeyboardFocus += (_, _) => _keypadInput = ValueTextBox;
+        YValueTextBox.GotKeyboardFocus += (_, _) => _keypadInput = YValueTextBox;
+    }
+
+    internal double XResultMm => double.Parse(ValueTextBox.Text, CultureInfo.InvariantCulture);
+    internal double YResultMm => double.Parse(YValueTextBox.Text, CultureInfo.InvariantCulture);
 
     public string ResultValue
     {
@@ -61,19 +86,20 @@ public partial class CValueInputDialog : Window
     {
         if (sender is not Button { Tag: string key })
             return;
+        var input = KeypadInput;
         if (key == "-")
         {
-            ValueTextBox.Text = ValueTextBox.Text.StartsWith('-') ? ValueTextBox.Text[1..] : $"-{ValueTextBox.Text}";
-            ValueTextBox.CaretIndex = ValueTextBox.Text.Length;
+            input.Text = input.Text.StartsWith('-') ? input.Text[1..] : $"-{input.Text}";
+            input.CaretIndex = input.Text.Length;
             return;
         }
 
-        if (key == "." && ValueTextBox.Text.Contains('.'))
+        if (key == "." && input.Text.Contains('.'))
             return;
-        var insertionStart = ValueTextBox.SelectionStart;
-        ValueTextBox.SelectedText = key;
-        ValueTextBox.CaretIndex = insertionStart + key.Length;
-        ValueTextBox.SelectionLength = 0;
+        var insertionStart = input.SelectionStart;
+        input.SelectedText = key;
+        input.CaretIndex = insertionStart + key.Length;
+        input.SelectionLength = 0;
     }
 
     private void SpaceClick(object sender, RoutedEventArgs e)
@@ -88,45 +114,47 @@ public partial class CValueInputDialog : Window
 
     private void BackClick(object sender, RoutedEventArgs e)
     {
-        if (ValueTextBox.SelectionLength > 0)
+        var input = KeypadInput;
+        if (input.SelectionLength > 0)
         {
-            ValueTextBox.SelectedText = "";
+            input.SelectedText = "";
         }
-        else if (ValueTextBox.CaretIndex > 0)
+        else if (input.CaretIndex > 0)
         {
-            var caretIndex = ValueTextBox.CaretIndex;
-            ValueTextBox.Text = ValueTextBox.Text.Remove(caretIndex - 1, 1);
-            ValueTextBox.CaretIndex = caretIndex - 1;
+            var caretIndex = input.CaretIndex;
+            input.Text = input.Text.Remove(caretIndex - 1, 1);
+            input.CaretIndex = caretIndex - 1;
         }
     }
 
     private void ClearClick(object sender, RoutedEventArgs e)
     {
-        ValueTextBox.Clear();
+        KeypadInput.Clear();
     }
 
     private void ValueTextBoxPreviewTextInput(object sender, TextCompositionEventArgs e)
     {
         if (_dataType == EN_RECIPE_DATA_TYPE.String)
             return;
-        e.Handled = !IsValidNumericInput(CreateProspectiveValue(e.Text));
+        e.Handled = !IsValidNumericInput(CreateProspectiveValue((TextBox)sender, e.Text));
     }
 
     private void ValueTextBoxPasting(object sender, DataObjectPastingEventArgs e)
     {
         if (_dataType == EN_RECIPE_DATA_TYPE.String)
             return;
-        if (!e.DataObject.GetDataPresent(DataFormats.UnicodeText) || e.DataObject.GetData(DataFormats.UnicodeText)is not string pastedText || !IsValidNumericInput(CreateProspectiveValue(pastedText)))
+        if (!e.DataObject.GetDataPresent(DataFormats.UnicodeText) || e.DataObject.GetData(DataFormats.UnicodeText)is not string pastedText
+            || !IsValidNumericInput(CreateProspectiveValue((TextBox)sender, pastedText)))
         {
             e.CancelCommand();
         }
     }
 
-    private string CreateProspectiveValue(string input)
+    private static string CreateProspectiveValue(TextBox field, string input)
     {
-        var text = ValueTextBox.Text ?? "";
-        var start = Math.Clamp(ValueTextBox.SelectionStart, 0, text.Length);
-        var length = Math.Clamp(ValueTextBox.SelectionLength, 0, text.Length - start);
+        var text = field.Text ?? "";
+        var start = Math.Clamp(field.SelectionStart, 0, text.Length);
+        var length = Math.Clamp(field.SelectionLength, 0, text.Length - start);
         return text.Remove(start, length).Insert(start, input);
     }
 
@@ -174,15 +202,24 @@ public partial class CValueInputDialog : Window
 
     private void OkClick(object sender, RoutedEventArgs e)
     {
-        var value = ValueTextBox.Text.Trim();
+        if (!ValidateField(ValueTextBox, _pairedCoordinates ? "X" : null)
+            || (_pairedCoordinates && !ValidateField(YValueTextBox, "Y"))) return;
+        DialogResult = true;
+    }
+
+    private bool ValidateField(TextBox field, string? axis)
+    {
+        var value = field.Text.Trim();
         if (!Validate(value, out var error))
         {
-            MessageBox.Show(this, error, "입력값 오류", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
+            MessageBox.Show(this, axis is null ? error : $"{axis} (mm)에 유효한 숫자를 입력해 주세요.",
+                "입력값 오류", MessageBoxButton.OK, MessageBoxImage.Warning);
+            if (axis is not null) field.Focus();
+            return false;
         }
 
-        ValueTextBox.Text = value;
-        DialogResult = true;
+        field.Text = value;
+        return true;
     }
 
     private bool Validate(string value, out string error)

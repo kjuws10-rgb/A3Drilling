@@ -830,6 +830,12 @@
 
         private bool CheckStageMotionOwnership(Action<string, string> warn, string operation)
         {
+            if (_menus.TryGetValue(EN_MENU.Correction, out var sampleReviewMenu)
+                && sampleReviewMenu is CMenuCorrection { Review.IsSampleReviewActive: true })
+            {
+                warn("검사 진행 중", "SAMPLE 검사 또는 정지 처리가 끝난 뒤 다시 시도해 주세요.");
+                return false;
+            }
             if (_menus.TryGetValue(EN_MENU.Correction, out var correctionMenu)
                 && correctionMenu is CMenuCorrection { ManualInspection.IsBusy: true })
             {
@@ -2681,6 +2687,12 @@
             }
 
             correctionMenu.ConfigureReview(reviewMenu);
+            reviewMenu.SampleReviewBlockReason = () => _operationMode != EN_SYSTEM_MODE.Manual
+                ? "MANUAL 모드에서만 검사할 수 있습니다."
+                : _pmLockStatus.IsLocked ? "PM 잠금을 해제한 후 검사하세요."
+                : correctionMenu.ManualInspection.IsBusy ? "Manual Inspection 작업이 진행 중입니다."
+                : correctionMenu.DefaultOffset.IsBusy ? "Default Offset 작업이 진행 중입니다."
+                : TryGetManualOperationBlocker(out var blocker) ? blocker : null;
             correctionMenu.ManualInspectionBlockReason = () => _operationMode != EN_SYSTEM_MODE.Manual
                 ? "MANUAL 모드에서만 Manual Inspection을 실행할 수 있습니다."
                 : _pmLockStatus.IsLocked ? "PM 잠금을 해제한 후 실행하세요."

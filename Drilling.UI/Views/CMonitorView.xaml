@@ -286,24 +286,14 @@
 
     <Grid Visibility="{Binding CurrentScreen.IsMonitorLayout, Converter={StaticResource BooleanToVisibilityConverter}}">
         <Grid.RowDefinitions>
-            <RowDefinition Height="62" />
+            <RowDefinition Height="0" />
             <RowDefinition Height="54" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <StackPanel Grid.Row="0">
-            <TextBlock Text="{Binding CurrentScreen.Monitor.Title}"
-                       Foreground="{DynamicResource TextPrimaryBrush}"
-                       FontSize="31"
-                       FontWeight="SemiBold" />
-            <TextBlock Text="{Binding CurrentScreen.Monitor.Subtitle}"
-                       Foreground="{DynamicResource TextSecondaryBrush}"
-                       FontSize="15" />
-        </StackPanel>
-
         <ItemsControl Grid.Row="1"
                       ItemsSource="{Binding CurrentScreen.Monitor.Tabs}"
-                      Margin="0,6,0,6">
+                      Margin="0,0,0,6">
             <ItemsControl.ItemsPanel>
                 <ItemsPanelTemplate>
                     <UniformGrid Rows="1" />

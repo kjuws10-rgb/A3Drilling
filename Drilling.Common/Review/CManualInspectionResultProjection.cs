@@ -8,7 +8,7 @@ namespace Drilling.Common.Review;
 /// and row geometry that matches the current recipe. The result remains IMPORTED, never a live anchor.
 /// </summary>
 public sealed record ST_MANUAL_RESULT_FRAME(string RecipeId, string GlassId, DateTimeOffset? EarliestSavedAt,
-    double ShiftXmm, double ShiftYmm, bool IsSimulation)
+    double ShiftXmm, double ShiftYmm, bool IsStageSimulation, bool IsVisionSimulation)
 {
     public bool IsLinked => !string.IsNullOrWhiteSpace(RecipeId) && IsKnownGlass(GlassId)
         && EarliestSavedAt is not null && double.IsFinite(ShiftXmm) && double.IsFinite(ShiftYmm);
@@ -35,7 +35,7 @@ public static class CManualInspectionResultProjection
         && file.RecipeId.Equals(frame.RecipeId, StringComparison.OrdinalIgnoreCase)
         && file.GlassId.Equals(frame.GlassId, StringComparison.OrdinalIgnoreCase)
         && file.SavedAt >= frame.EarliestSavedAt
-        && file.IsStageSimulation == frame.IsSimulation && file.IsVisionSimulation == frame.IsSimulation
+        && file.IsStageSimulation == frame.IsStageSimulation && file.IsVisionSimulation == frame.IsVisionSimulation
         && double.IsFinite(file.ShiftOffsetX) && double.IsFinite(file.ShiftOffsetY)
         && Math.Abs(file.ShiftOffsetX - frame.ShiftXmm) <= .000000001
         && Math.Abs(file.ShiftOffsetY - frame.ShiftYmm) <= .000000001;

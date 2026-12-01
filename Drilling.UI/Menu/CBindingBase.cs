@@ -14,6 +14,7 @@ public abstract class CBindingBase
     public event EventHandler? CanEditActiveInspectionBeamsChanged;
     public event EventHandler? CanLoadRunReviewResultChanged;
     public event EventHandler? CanStopOneShotChanged;
+    public event EventHandler? CanStopSampleReviewChanged;
     public event EventHandler? InspectionListCommitTextChanged;
     public event EventHandler? IsReviewHeadCardsVisibleChanged;
     public event EventHandler? IsInspectionRunWorkspaceChanged;
@@ -328,6 +329,7 @@ public abstract class CBindingBase
     public event EventHandler? IsRoughLastChanged;
     public event EventHandler? IsRoughSampleRuleUiChanged;
     public event EventHandler? IsSampleCellDetailVisibleChanged;
+    public event EventHandler? IsSampleReviewActiveChanged;
     public event EventHandler? IsSampleGlassPreviewVisibleChanged;
     public event EventHandler? IsSampleScopeHeadChanged;
     public event EventHandler? IsSampleScopeHeadCellChanged;
@@ -823,6 +825,9 @@ public abstract class CBindingBase
                 break;
             case "CanStopOneShot":
                 CanStopOneShotChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CanStopSampleReview":
+                CanStopSampleReviewChanged?.Invoke(this, EventArgs.Empty);
                 break;
             case "InspectionListCommitText":
                 InspectionListCommitTextChanged?.Invoke(this, EventArgs.Empty);
@@ -1765,6 +1770,9 @@ public abstract class CBindingBase
                 break;
             case "IsSampleCellDetailVisible":
                 IsSampleCellDetailVisibleChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "IsSampleReviewActive":
+                IsSampleReviewActiveChanged?.Invoke(this, EventArgs.Empty);
                 break;
             case "IsSampleGlassPreviewVisible":
                 IsSampleGlassPreviewVisibleChanged?.Invoke(this, EventArgs.Empty);

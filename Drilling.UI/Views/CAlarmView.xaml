@@ -115,8 +115,7 @@
         </Style>
     </UserControl.Resources>
     <Grid Visibility="{Binding CurrentScreen.IsAlarmLayout, Converter={StaticResource BooleanToVisibilityConverter}}">
-        <Grid.RowDefinitions><RowDefinition Height="50" /><RowDefinition Height="*" /></Grid.RowDefinitions>
-        <TextBlock Text="ALARM" FontSize="28" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
+        <Grid.RowDefinitions><RowDefinition Height="0" /><RowDefinition Height="*" /></Grid.RowDefinitions>
         <TabControl x:Name="AlarmTabs" Grid.Row="1" SelectedIndex="{Binding CurrentScreen.Alarm.SelectedTabIndex, Mode=TwoWay}"
                     ItemContainerStyle="{StaticResource AlarmTab}" Background="Transparent" BorderThickness="0"
                     HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">

@@ -59,7 +59,7 @@
         </DataTemplate>
 
         <Style x:Key="CorrectionTabButton" TargetType="Button">
-            <Setter Property="Height" Value="44" />
+            <Setter Property="Height" Value="34" />
             <Setter Property="Margin" Value="0,0,6,0" />
             <Setter Property="Padding" Value="12,0" />
             <Setter Property="Background" Value="{DynamicResource ButtonSecondaryBrush}" />
@@ -131,25 +131,21 @@
 
     <Grid Visibility="{Binding CurrentScreen.IsCorrectionLayout, Converter={StaticResource BooleanToVisibilityConverter}}">
         <Grid.RowDefinitions>
-            <RowDefinition Height="64" />
-            <RowDefinition Height="50" />
+            <RowDefinition Height="0" />
+            <RowDefinition Height="40" />
             <RowDefinition Height="78" />
             <RowDefinition Height="*" />
             <RowDefinition Height="0" />
         </Grid.RowDefinitions>
 
-        <Grid Grid.Row="0">
-            <StackPanel VerticalAlignment="Top">
-                <TextBlock Text="{Binding CurrentScreen.Correction.Title}"
-                           Foreground="{DynamicResource TextPrimaryBrush}"
-                           FontSize="31"
-                           FontWeight="SemiBold" />
-                <TextBlock Text="{Binding CurrentScreen.Correction.Subtitle}"
-                           Foreground="{DynamicResource TextSecondaryBrush}"
-                           FontSize="15" />
-            </StackPanel>
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
 
-            <StackPanel Orientation="Horizontal"
+            <StackPanel Grid.Column="1"
+                        Orientation="Horizontal"
                         HorizontalAlignment="Right"
                         Visibility="{Binding CurrentScreen.Correction.IsCorrectionCommandsVisible, Converter={StaticResource BooleanToVisibilityConverter}}"
                         VerticalAlignment="Center">
@@ -183,9 +179,7 @@
                         Foreground="{DynamicResource ButtonTextOnColorBrush}"
                         Margin="0" />
             </StackPanel>
-        </Grid>
-
-        <ItemsControl Grid.Row="1"
+            <ItemsControl Grid.Column="0"
                       ItemsSource="{Binding CurrentScreen.Correction.Tabs}"
                       Margin="0,2,0,4">
             <ItemsControl.ItemsPanel>
@@ -212,7 +206,8 @@
                     </Button>
                 </DataTemplate>
             </ItemsControl.ItemTemplate>
-        </ItemsControl>
+            </ItemsControl>
+        </Grid>
 
         <Grid x:Name="DefaultWorkspace" Grid.Row="2" Grid.RowSpan="3" Margin="0,8,0,0"
               Visibility="{Binding CurrentScreen.Correction.IsDefaultTab, Converter={StaticResource BooleanToVisibilityConverter}}">
@@ -225,7 +220,7 @@
                                         DataContext="{Binding CurrentScreen.Correction.AlignDistortion}" />
         </Grid>
 
-        <TabControl x:Name="CorrectionReviewTabControl" Grid.Row="2" Grid.RowSpan="3" Margin="0,8,0,0"
+        <TabControl x:Name="CorrectionReviewTabControl" Grid.Row="2" Grid.RowSpan="3" Margin="0,4,0,0"
                     SelectionChanged="CorrectionReviewTabControl_SelectionChanged"
                     SelectedIndex="{Binding CurrentScreen.Correction.SelectedReviewTabIndex, Mode=TwoWay}"
                     Background="Transparent" BorderThickness="0" Padding="0"
@@ -235,7 +230,7 @@
                     <Setter Property="FontSize" Value="14" />
                     <Setter Property="FontWeight" Value="SemiBold" />
                     <Setter Property="MinWidth" Value="120" />
-                    <Setter Property="Padding" Value="20,8" />
+                    <Setter Property="Padding" Value="20,4" />
                     <Setter Property="Background" Value="{DynamicResource PanelAltBackgroundBrush}" />
                     <Setter Property="BorderBrush" Value="{DynamicResource PanelBorderBrush}" />
                     <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
@@ -257,13 +252,15 @@
                 </Style>
             </TabControl.Resources>
             <TabItem Header="SIMPLE" IsSelected="True">
-                <views:CSimpleCorrectionView Margin="0,8,0,0" DataContext="{Binding CurrentScreen.Correction.Simple}" />
+                <views:CSimpleCorrectionView Margin="0,4,0,0" DataContext="{Binding CurrentScreen.Correction.Simple}" />
+            </TabItem>
+            <TabItem Header="BEAM INSPECTION">
+                <views:CReviewView Margin="0,4,0,0" />
             </TabItem>
             <TabItem Header="INSPECTION">
-                <views:CReviewView Margin="0,8,0,0" />
-            </TabItem>
-            <TabItem Header="MANUAL INSPECTION">
-                <views:CManualInspectionView Margin="0,8,0,0" DataContext="{Binding CurrentScreen.Correction.ManualInspection}" />
+                <views:CManualInspectionSampleView Margin="0,4,0,0"
+                    DataContext="{Binding CurrentScreen.Correction.ManualInspection}"
+                    InspectionPreviewProvider="{Binding DataContext.CurrentScreen.Review, RelativeSource={RelativeSource AncestorType={x:Type views:CCorrectionView}}}" />
             </TabItem>
         </TabControl>
 

@@ -7,7 +7,8 @@ namespace Drilling.File.ReviewResult
 
     public sealed partial class CReviewResultFile
     {
-        private static readonly string[] ManualResultTypes = ["ALL_SHOT", "ONE_SHOT", "ONE_LINE", "BEAM_INSPECTION", "ROUGH", "FINE"];
+        private static readonly string[] ManualResultDirectories =
+            [..CReviewResultCategory.ManualTypes, "ONE_SHOT", "ONE_LINE"];
 
         public override Task<IReadOnlyList<ST_REVIEW_RESULT_CATALOG_ITEM>> ListCorrectionResults(CancellationToken cancellationToken = default)
         {
@@ -37,7 +38,7 @@ namespace Drilling.File.ReviewResult
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var recipeId = Path.GetFileName(recipeDirectory);
-                foreach (var resultType in ManualResultTypes)
+                foreach (var resultType in ManualResultDirectories)
                 {
                     var typeDirectory = Path.Combine(recipeDirectory, resultType);
                     if (Directory.Exists(typeDirectory))
@@ -109,6 +110,10 @@ namespace Drilling.File.ReviewResult
             var fullPath = Path.GetFullPath(filePath);
             var fileName = Path.GetFileName(fullPath);
             var fallbackSavedAt = new DateTimeOffset(System.IO.File.GetLastWriteTime(fullPath));
+            var manual = source == "MANUAL";
+            var category = manual ? CReviewResultCategory.Manual(resultType) ?? resultType : resultType;
+            var legacySelect = manual && resultType is ("ONE_SHOT" or "ONE_LINE");
+            var defaultRunType = legacySelect ? resultType : source;
             try
             {
                 using var parser = new TextFieldParser(fullPath, Encoding.UTF8, true)
@@ -132,16 +137,22 @@ namespace Drilling.File.ReviewResult
                 int? totalCount = int.TryParse(Value(firstRow, "TOTAL_COUNT"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var count)
                     ? count
                     : null;
+                var runType = ValueOrFallback(firstRow, defaultRunType, "RUN_TYPE");
+                if (legacySelect && CReviewResultCategory.Manual(runType) is null)
+                    runType = resultType;
+                // Earlier SAMPLE builds saved SELECT, ROUGH and FINE under ALL_SHOT.
+                if (manual && resultType == "ALL_SHOT")
+                    category = CReviewResultCategory.Manual(runType) ?? category;
                 return new ST_REVIEW_RESULT_CATALOG_ITEM(
                     fullPath,
                     fileName,
                     source,
-                    resultType,
+                    category,
                     ValueOrFallback(firstRow, fallbackRecipeId, "RECIPE_ID", "Recipe"),
                     savedAt,
                     NormalizeCatalogStatus(Value(firstRow, "RESULT_STATUS", "ResultStatus", "STATE", "State")),
                     ValueOrFallback(firstRow, string.IsNullOrWhiteSpace(fallbackGlassId) ? "UNLINKED" : fallbackGlassId, "GLASS_ID", "GLASS_NAME", "Glass"),
-                    ValueOrFallback(firstRow, source, "RUN_TYPE"),
+                    runType,
                     ValueOrFallback(firstRow, "-", "METHOD", "INSPECTION_METHOD"),
                     totalCount,
                     Value(firstRow, "RESULT_MESSAGE", "DETAIL", "Detail"));
@@ -152,12 +163,12 @@ namespace Drilling.File.ReviewResult
                     fullPath,
                     fileName,
                     source,
-                    resultType,
+                    category,
                     fallbackRecipeId,
                     fallbackSavedAt,
                     "INVALID",
                     string.IsNullOrWhiteSpace(fallbackGlassId) ? "UNLINKED" : fallbackGlassId,
-                    source,
+                    defaultRunType,
                     "-",
                     null,
                     exception.Message);

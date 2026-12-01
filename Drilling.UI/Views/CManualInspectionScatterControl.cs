@@ -82,6 +82,7 @@ public sealed class CManualInspectionScatterControl : Control
     private readonly List<(string Key, Point Point)> _hits = [];
     private readonly Dictionary<(int X, int Y), List<int>> _hitBuckets = [];
     private readonly Dictionary<string, CManualInspectionUiPoint> _pointByKey = new(StringComparer.Ordinal);
+    private Dictionary<int, int> _columnCountByCell = [];
     private readonly ToolTip _tip = new() { Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint };
     private string? _hoverKey;
     private string _hoverSignature = "";
@@ -96,7 +97,9 @@ public sealed class CManualInspectionScatterControl : Control
     private bool _autoScale = true;
     private double _halfRange = 5;
     private double _referenceHalfRange = 5;
+    private double? _gridUnitUm;
     private double _centerX, _centerY;
+    private bool _displayValuesInMm;
     private Rect _plotBounds;
     private string? _focusKey;
     private string _contextIdentity = "", _scopeIdentity = "";
@@ -113,7 +116,20 @@ public sealed class CManualInspectionScatterControl : Control
     public double MaxXUm => _centerX + _halfRange;
     public double MinYUm => _centerY - _halfRange;
     public double MaxYUm => _centerY + _halfRange;
-    public string RangeText => $"X {AxisNumber(MinXUm)} ~ {AxisNumber(MaxXUm)} / Y {AxisNumber(MinYUm)} ~ {AxisNumber(MaxYUm)} µm";
+    public double? GridUnitUm => _gridUnitUm;
+    public bool DisplayValuesInMm
+    {
+        get => _displayValuesInMm;
+        set
+        {
+            if (_displayValuesInMm == value) return;
+            _displayValuesInMm = value;
+            UpdateAutomationHelpText();
+            InvalidateVisual();
+        }
+    }
+    public string RangeText => $"X {DisplayAxisNumber(MinXUm)} ~ {DisplayAxisNumber(MaxXUm)} / Y {DisplayAxisNumber(MinYUm)} ~ {DisplayAxisNumber(MaxYUm)} {DisplayUnit}"
+        + (_gridUnitUm is double unit ? $" / UNIT {DisplayAxisNumber(unit)} {DisplayUnit}" : "");
 
     public CManualInspectionScatterControl()
     {
@@ -125,7 +141,7 @@ public sealed class CManualInspectionScatterControl : Control
         ToolTipService.SetInitialShowDelay(this, 180);
         ToolTipService.SetShowDuration(this, 15000);
         AutomationProperties.SetName(this, "리뷰 측정 편차 산포도");
-        AutomationProperties.SetHelpText(this, "가로 ΔX, 세로 ΔY는 µm이며 두 축 축척은 같습니다. 휠은 커서 중심 확대 축소, 더블클릭은 현재 모집단 자동 맞춤입니다. 점선은 실제 공차 경계, 십자는 평균입니다. 겹친 점은 클릭 순환, Ctrl 클릭은 같은 위치의 점을 함께 선택합니다.");
+        UpdateAutomationHelpText();
         Unloaded += (_, _) => { _tip.IsOpen = false; _hoverKey = null; };
     }
 
@@ -142,13 +158,14 @@ public sealed class CManualInspectionScatterControl : Control
         UpdateInteractionContext(focusKey, contextIdentity, scopeIdentity);
         _points = points; _selected = new HashSet<string>(selectedKeys, StringComparer.Ordinal);
         _byHead = byHead; _toleranceX = toleranceXUm; _toleranceY = toleranceYUm; _emptyText = emptyText; _dataKind = dataKind;
-        AutomationProperties.SetName(this, IsOffsetData ? "통합 Offset 산포도" : "리뷰 측정 편차 산포도");
-        AutomationProperties.SetHelpText(this, (IsOffsetData ? "가로/세로는 누적 통합 Offset X/Y µm입니다. 측정 잔류 오차나 공차 판정과 구분합니다. " : "가로 ΔX, 세로 ΔY는 µm이며 점선은 실제 측정 공차입니다. ")
-            + "두 축 축척은 같으며 휠은 커서 중심 확대 축소, 더블클릭은 현재 모집단 자동 맞춤입니다. 겹친 점은 클릭 순환, Ctrl 클릭은 같은 위치의 점을 함께 선택합니다.");
+        AutomationProperties.SetName(this, IsOffsetData ? "통합 보정값 산포도" : "리뷰 측정 편차 산포도");
+        UpdateAutomationHelpText();
         if (!samePoints)
         {
             Metrics = CManualInspectionScatterMetrics.Calculate(points);
             _pointByKey.Clear(); foreach (var point in points) _pointByKey[point.Key] = point;
+            _columnCountByCell = points.GroupBy(point => point.CellNo)
+                .ToDictionary(group => group.Key, group => Math.Max(1, group.Select(point => point.Column).Distinct().Count()));
             if (_autoScale) FitPopulation();
         }
         if (!samePoints || changedScale)
@@ -184,6 +201,14 @@ public sealed class CManualInspectionScatterControl : Control
     }
 
     public void ResetView() { _selectionBeforeClick = null; FitPopulation(); }
+
+    public void SetGridUnit(double gridUnitUm)
+    {
+        if (!double.IsFinite(gridUnitUm) || gridUnitUm <= 0)
+            throw new ArgumentOutOfRangeException(nameof(gridUnitUm), "격자 단위는 0보다 큰 유한한 µm 값이어야 합니다.");
+        _gridUnitUm = gridUnitUm;
+        ClearHover(); ViewChanged?.Invoke(this, EventArgs.Empty); InvalidateVisual();
+    }
 
     private void FitPopulation()
     {
@@ -238,6 +263,30 @@ public sealed class CManualInspectionScatterControl : Control
     private static string AxisNumber(double value) => value != 0 && (Math.Abs(value) < .01 || Math.Abs(value) >= 10000)
         ? value.ToString("0.##E+0", CultureInfo.InvariantCulture) : value.ToString("0.###", CultureInfo.InvariantCulture);
 
+    private string DisplayAxisNumber(double value) => _displayValuesInMm
+        ? (value / 1000.0).ToString("0.######", CultureInfo.InvariantCulture)
+        : AxisNumber(value);
+    private string DisplayUnit => _displayValuesInMm ? "mm" : "µm";
+    private string DisplayPair(double? x, double? y)
+    {
+        string Number(double? value)
+        {
+            if (!CManualInspectionUiPoint.Finite(value)) return "—";
+            var displayed = _displayValuesInMm ? value!.Value / 1000.0 : value!.Value;
+            return displayed.ToString(_displayValuesInMm ? "+0.0000;-0.0000;0.0000" : "+0.000;-0.000;0.000", CultureInfo.InvariantCulture);
+        }
+        return $"{Number(x)} / {Number(y)}";
+    }
+
+    private void UpdateAutomationHelpText()
+    {
+        AutomationProperties.SetHelpText(this,
+            (IsOffsetData
+                ? $"가로/세로는 누적 통합 보정값 X/Y {DisplayUnit}입니다. 측정 잔류 오차나 공차 판정과 구분합니다. "
+                : $"가로 ΔX, 세로 ΔY는 {DisplayUnit}이며 점선은 실제 측정 공차입니다. ")
+            + "두 축 축척은 같으며 더블클릭은 현재 모집단 자동 맞춤입니다. 겹친 점은 클릭 순환, Ctrl 클릭은 같은 위치의 점을 함께 선택합니다.");
+    }
+
     protected override void OnRender(DrawingContext dc)
     {
         base.OnRender(dc); _hits.Clear(); _hitBuckets.Clear();
@@ -250,15 +299,8 @@ public sealed class CManualInspectionScatterControl : Control
         var tolY = double.IsFinite(_toleranceY) ? Math.Abs(_toleranceY) : 0;
         var line = BorderBrush ?? Brushes.LightGray;
         dc.DrawRectangle(null, new Pen(line, .8), plot);
-        for (var k = -2; k <= 2; k++)
-        {
-            var v = _halfRange * (k / 2.0); var x = cx + (k / 4.0) * size; var y = cy - (k / 4.0) * size;
-            var pen = new Pen(line, .5);
-            dc.DrawLine(pen, new Point(x, cy - size / 2), new Point(x, cy + size / 2));
-            dc.DrawLine(pen, new Point(cx - size / 2, y), new Point(cx + size / 2, y));
-            CManualInspectionDrawing.Text(dc, this, AxisNumber(_centerX + v), new Point(x - 13, cy + size / 2 + 6), 9, Foreground, false, 47);
-            CManualInspectionDrawing.Text(dc, this, AxisNumber(_centerY + v), new Point(Math.Max(1, cx - size / 2 - 49), y - 6), 9, Foreground, false, 47);
-        }
+        var gridUnit = _gridUnitUm is > 0 ? _gridUnitUm.Value : _halfRange / 2;
+        DrawGrid(dc, plot, line, gridUnit);
         var zx = Normalized(0, _centerX, _halfRange); var zy = Normalized(0, _centerY, _halfRange);
         var zeroPen = new Pen(Foreground ?? line, .95);
         if (Math.Abs(zx) <= 1) dc.DrawLine(zeroPen, new(cx + zx * size / 2, plot.Top), new(cx + zx * size / 2, plot.Bottom));
@@ -278,12 +320,12 @@ public sealed class CManualInspectionScatterControl : Control
             if (Math.Abs(ty0) <= 1) dc.DrawLine(tolerancePen, new(left, bottom), new(right, bottom));
             if (Math.Abs(ty1) <= 1) dc.DrawLine(tolerancePen, new(left, top), new(right, top));
         }
-        CManualInspectionDrawing.Text(dc, this, IsOffsetData ? "Offset X (µm)" : "ΔX (µm)", new Point(Math.Max(0, cx + size / 2 - (IsOffsetData ? 76 : 44)), cy + size / 2 + 22), 10, Foreground);
-        CManualInspectionDrawing.Text(dc, this, IsOffsetData ? "Offset Y (µm)" : "ΔY (µm)", new Point(8, 3), 10, Foreground);
+        CManualInspectionDrawing.Text(dc, this, IsOffsetData ? $"보정 X ({DisplayUnit})" : $"ΔX ({DisplayUnit})", new Point(Math.Max(0, cx + size / 2 - (IsOffsetData ? 70 : 44)), cy + size / 2 + 22), 10, Foreground);
+        CManualInspectionDrawing.Text(dc, this, IsOffsetData ? $"보정 Y ({DisplayUnit})" : $"ΔY ({DisplayUnit})", new Point(8, 3), 10, Foreground);
         var toleranceOutside = new[] { tx0, tx1, ty0, ty1 }.All(value => Math.Abs(value) > 1);
         var zeroOutside = Math.Abs(zx) > 1 || Math.Abs(zy) > 1;
-        CManualInspectionDrawing.Text(dc, this, (IsOffsetData ? "통합 측정 Offset · 누적 보정량 · 동일 축척" + (_dataKind == "OFFSETS_DRAFT" ? " · 미저장" : "")
-                : $"공차 X ±{CManualInspectionUiPoint.Number(tolX)} / Y ±{CManualInspectionUiPoint.Number(tolY)} µm · 동일 축척" + (toleranceOutside ? " · 공차 경계 축 밖" : ""))
+        CManualInspectionDrawing.Text(dc, this, (IsOffsetData ? "통합 보정값 · 누적 보정량 · 동일 축척" + (_dataKind == "OFFSETS_DRAFT" ? " · 미저장" : "")
+                : $"공차 X ±{DisplayAxisNumber(tolX)} / Y ±{DisplayAxisNumber(tolY)} {DisplayUnit} · 동일 축척" + (toleranceOutside ? " · 공차 경계 축 밖" : ""))
             + (zeroOutside ? " · 원점 축 밖" : ""),
             new Point(8, 19), 10, Foreground, false, Math.Max(1, ActualWidth - 16), singleLine: true);
         var groups = Metrics.ValidPoints.Select(p => _byHead ? p.HeadNo : p.CellNo).Distinct().OrderBy(x => x).ToArray();
@@ -330,8 +372,8 @@ public sealed class CManualInspectionScatterControl : Control
         }
         dc.Pop();
         var legend = ActualWidth < 350
-            ? $"{(IsOffsetData ? "Offset" : "NG 빨강")} · + 평균 · {_hits.Count:N0}/{Metrics.Count:N0}점"
-            : IsOffsetData ? $"통합 Offset · + 평균 · {_hits.Count:N0}/{Metrics.Count:N0}점"
+            ? $"{(IsOffsetData ? "보정값" : "NG 빨강")} · + 평균 · {_hits.Count:N0}/{Metrics.Count:N0}점"
+            : IsOffsetData ? $"통합 보정값 · + 평균 · {_hits.Count:N0}/{Metrics.Count:N0}점"
             : $"NG 빨강 · 출처는 점 위에서 확인 · + 평균 · {_hits.Count:N0}/{Metrics.Count:N0}점";
         CManualInspectionDrawing.Text(dc, this, legend, new Point(8, ActualHeight - 16), 9, Foreground, false, Math.Max(1, ActualWidth - 16));
         if (ActualWidth > 470)
@@ -348,6 +390,36 @@ public sealed class CManualInspectionScatterControl : Control
         }
         if (Metrics.Count == 0) CManualInspectionDrawing.Text(dc, this, _emptyText,
             new Point(Math.Max(8, ActualWidth / 2 - 125), ActualHeight / 2 - 10), 12, Foreground, false, Math.Max(1, ActualWidth - 16));
+    }
+
+    private void DrawGrid(DrawingContext context, Rect plot, Brush line, double unit)
+    {
+        if (!double.IsFinite(unit) || unit <= 0) return;
+        var pen = new Pen(line, .5);
+        foreach (var value in GridValues(MinXUm, MaxXUm, unit))
+        {
+            var x = plot.Left + (value - MinXUm) / (MaxXUm - MinXUm) * plot.Width;
+            context.DrawLine(pen, new Point(x, plot.Top), new Point(x, plot.Bottom));
+            CManualInspectionDrawing.Text(context, this, DisplayAxisNumber(value), new Point(x - 13, plot.Bottom + 6), 9, Foreground, false, 47);
+        }
+        foreach (var value in GridValues(MinYUm, MaxYUm, unit))
+        {
+            var y = plot.Bottom - (value - MinYUm) / (MaxYUm - MinYUm) * plot.Height;
+            context.DrawLine(pen, new Point(plot.Left, y), new Point(plot.Right, y));
+            CManualInspectionDrawing.Text(context, this, DisplayAxisNumber(value), new Point(Math.Max(1, plot.Left - 49), y - 6), 9, Foreground, false, 47);
+        }
+    }
+
+    private static IEnumerable<double> GridValues(double minimum, double maximum, double unit)
+    {
+        var first = (long)Math.Ceiling(minimum / unit - 1e-10);
+        var last = (long)Math.Floor(maximum / unit + 1e-10);
+        if (last < first || last - first > 80) yield break;
+        for (var index = first; index <= last; index++)
+        {
+            var value = index * unit;
+            if (double.IsFinite(value)) yield return Math.Abs(value) < unit * 1e-10 ? 0 : value;
+        }
     }
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
@@ -421,11 +493,12 @@ public sealed class CManualInspectionScatterControl : Control
         _tip.SetResourceReference(ForegroundProperty, "PreviewHoverTipTextBrush");
         if (group.Count == 0) { _tip.IsOpen = false; InvalidateVisual(); return; }
         var point = _pointByKey[_hoverKey!];
-        _tip.Content = $"{point.Key}\n" + (IsOffsetData
-                ? $"통합 Offset {point.BaseOffsetText} µm\n{(_dataKind == "OFFSETS_DRAFT" ? "미저장 작업 누적 보정량 · 실제 활성값은 아직 유지" : "모델에 저장된 누적 보정량 · 원측정 잔류 오차와 구분") }"
-                : $"{point.MeasurementStatusText} · Δ {point.MeasurementErrorText} µm\n출처: {CManualInspectionDrawing.MeasurementOrigin(point)}")
+        _tip.Content = $"{PointDisplayIdentity(point)}\n" + (IsOffsetData
+                ? $"통합 보정값 {DisplayPair(point.BaseXUm, point.BaseYUm)} {DisplayUnit}\n{(_dataKind == "OFFSETS_DRAFT" ? "미저장 작업 누적 보정량 · 실제 적용값은 아직 유지" : "모델에 저장된 누적 보정량 · 원측정 잔류 오차와 구분") }"
+                : $"{point.MeasurementStatusText} · Δ {DisplayPair(point.MeasurementXUm, point.MeasurementYUm)} {DisplayUnit}\n출처: {CManualInspectionDrawing.MeasurementOrigin(point)}")
             + (group.Count > 1 ? $"\n같은 화면 위치에 {group.Count:N0}점 겹침 · 클릭: 한 점씩 순환 / Ctrl 클릭: 전체 선택·해제\n"
-                + string.Join("\n", group.Take(4).Select(hit => hit.Key)) + (group.Count > 4 ? "\n…" : "") : "\n클릭: 선택 / Ctrl 클릭: 선택 추가·해제");
+                + string.Join("\n", group.Take(4).Select(hit => _pointByKey.TryGetValue(hit.Key, out var overlap) ? PointDisplayIdentity(overlap) : ""))
+                + (group.Count > 4 ? "\n…" : "") : "\n클릭: 선택 / Ctrl 클릭: 선택 추가·해제");
         _tip.IsOpen = true; InvalidateVisual();
     }
 
@@ -434,8 +507,26 @@ public sealed class CManualInspectionScatterControl : Control
         base.OnMouseLeave(e); _tip.IsOpen = false; _hoverKey = null; _hoverSignature = ""; InvalidateVisual();
     }
 
-    protected override void OnMouseWheel(MouseWheelEventArgs e)
+    private string PointDisplayIdentity(CManualInspectionUiPoint point)
     {
-        ZoomAt(Math.Exp(Math.Sign(e.Delta) * .14), e.GetPosition(this)); e.Handled = true;
+        var columns = _columnCountByCell.GetValueOrDefault(point.CellNo, 1);
+        var shot = point.ShotNo > 0 ? MatrixShotName(point.ShotNo, columns) : "-";
+        return $"CELL {point.CellNo:00} / H{point.HeadNo:00} / {shot} / B{point.BeamNo}";
+    }
+
+    private static string MatrixShotName(int shotNo, int columnCount)
+    {
+        var zeroBased = Math.Max(0, shotNo - 1);
+        var columns = Math.Max(1, columnCount);
+        var column = zeroBased % columns + 1;
+        var row = zeroBased / columns + 1;
+        var letters = "";
+        while (column > 0)
+        {
+            column--;
+            letters = (char)('A' + column % 26) + letters;
+            column /= 26;
+        }
+        return letters + row.ToString(CultureInfo.InvariantCulture);
     }
 }

@@ -96,7 +96,7 @@ namespace Drilling.UI.Menu.Menus
             = CRecipeConfirmDialog.ShowDuplicateOffsetConfirmation;
 
         private CancellationTokenSource? _roughCancellation;
-        internal bool BlocksMenuNavigation => ManualInspection.IsBusy || Review?.BlocksMenuNavigation == true
+        internal bool BlocksMenuNavigation => ManualInspection.BlocksNavigation || Review?.BlocksMenuNavigation == true
             || _isReviewOperationRunning
             || _fineCancellation is { IsCancellationRequested: false }
             || _roughCancellation is { IsCancellationRequested: false }
@@ -143,7 +143,8 @@ namespace Drilling.UI.Menu.Menus
             _defaultScriptFile = defaultScriptFile;
             ManualInspection = new CManualInspectionController(new CManualInspectionBackend(
                 reviewManager, recipeManager, settingManager, reviewResultFile, reviewOffsetFile,
-                selectedRecipeIdProvider, defaultManager, GuardManualInspection), statusReporter);
+                selectedRecipeIdProvider, defaultManager, GuardManualInspection), statusReporter,
+                reviewLevelSettingsProvider: () => CReviewResultLevelSettings.Read(settingManager.LoadSection(EN_SETTING_TAB.Option)));
             ManualInspection.EnableAutomaticUpdates();
             if (System.Windows.Application.Current is { } application)
                 application.Exit += (_, _) => ManualInspection.DisableAutomaticUpdates();
@@ -276,7 +277,7 @@ namespace Drilling.UI.Menu.Menus
             set
             {
                 var normalized = Math.Clamp(value, 0, 2);
-                if (_selectedReviewTabIndex == 2 && normalized != 2 && ManualInspection.IsBusy)
+                if (_selectedReviewTabIndex != normalized && BlocksMenuNavigation)
                 {
                     OnPropertyChanged(nameof(SelectedReviewTabIndex));
                     return;
@@ -427,6 +428,11 @@ namespace Drilling.UI.Menu.Menus
         public void ConfigureReview(CMenuReview review)
         {
             Review = review ?? throw new ArgumentNullException(nameof(review));
+            Review.SampleResultFile = _reviewResultFile;
+            Review.SampleOffsetFile = _reviewOffsetFile;
+            Review.SaveSampleOffsetFromResultAsync = SaveReviewOffsetFromResult;
+            Review.ChangeSampleOffsetHistoryAsync = initialize => initialize
+                ? ExecuteSampleOffsetInit() : ExecuteReviewOffsetRollback();
             Review.OpenSavedReviewResultAsync = OpenSavedReviewResult;
             Review.RefreshInspectionResultsAsync = async () =>
             {
@@ -609,24 +615,24 @@ namespace Drilling.UI.Menu.Menus
             if (IsReviewCorrectionTab)
             {
                 var showSimple = _selectedReviewTabIndex == 0;
-                var showInspection = _selectedReviewTabIndex == 1;
-                var showManualInspection = _selectedReviewTabIndex == 2;
-                var showRough = showInspection && Review?.IsRoughInspectionMode == true;
-                var showFine = showInspection && Review?.IsFineInspectionMode == true;
+                var showBeam = _selectedReviewTabIndex == 1;
+                var showInspection = _selectedReviewTabIndex == 2;
                 try
                 {
-                    if (showManualInspection)
-                        await ManualInspection.EnsureLoaded(cancellationToken);
                     if (showInspection)
                     {
+                        await ManualInspection.EnsureLoaded(cancellationToken);
                         if (Review is not null)
-                            await Review.Build(cancellationToken);
+                            await Review.PrepareSampleInspectionPreviewAsync(cancellationToken);
+                    }
+                    else if (showBeam && Review is not null)
+                    {
+                        Review.EnsureBeamInspectionMode();
+                        await Review.Build(cancellationToken);
                     }
 
-                    if (showSimple || showRough || showFine)
-                    {
-                        await UpdateReviewCorrectionPanel(showSimple, showRough, showFine, cancellationToken);
-                    }
+                    if (showSimple)
+                        await UpdateReviewCorrectionPanel(true, false, false, cancellationToken);
                 }
                 catch (OperationCanceledException)when (cancellationToken.IsCancellationRequested)
                 {
@@ -634,14 +640,11 @@ namespace Drilling.UI.Menu.Menus
                 }
                 catch (Exception exception)
                 {
-                    if (showSimple || showRough)
-                        ReportInvalidReviewOffset(exception);
                     if (showSimple)
+                    {
+                        ReportInvalidReviewOffset(exception);
                         Simple.Clear($"Glass preview unavailable: {exception.Message}");
-                    else if (showRough)
-                        Rough.Clear($"Glass preview unavailable: {exception.Message}");
-                    else if (showFine)
-                        Fine.Clear($"Glass preview unavailable: {exception.Message}");
+                    }
                 }
             }
 
@@ -664,6 +667,8 @@ namespace Drilling.UI.Menu.Menus
 
         private void SelectTab(object? parameter)
         {
+            if (Review?.IsSampleReviewActive == true)
+                return;
             var tabName = parameter?.ToString()?.Trim();
             if (string.IsNullOrWhiteSpace(tabName))
             {
@@ -3173,7 +3178,7 @@ namespace Drilling.UI.Menu.Menus
                 token.ThrowIfCancellationRequested();
                 if (initial)
                     Fine.SetShiftOffset(shiftOffsetX, shiftOffsetY);
-                var request = Fine.CreateRequest(start, resume);
+                var request = Fine.CreateRequest(start, resume, ResolveManualFineGlassId());
                 if (version != Fine.SourceVersion)
                     throw new InvalidOperationException("검사 대상이 변경되었습니다. 다시 확인해 주세요.");
                 token.ThrowIfCancellationRequested();
@@ -3215,6 +3220,16 @@ namespace Drilling.UI.Menu.Menus
                 Fine.SetOperationRunning(false);
                 ExecuteCommand.NotifyCanExecuteChanged();
             }
+        }
+
+        private string ResolveManualFineGlassId()
+        {
+            var product = _defaultManager?.Product().Current;
+            return product is not null
+                && product.RecipeId.Equals(Fine.RecipeId, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(product.GlassId)
+                    ? product.GlassId.Trim()
+                    : "UNLINKED";
         }
 
 #endregion
@@ -4260,13 +4275,13 @@ namespace Drilling.UI.Menu.Menus
 
 #endregion
 #region SimpleOffset
-        private async Task ExecuteReviewOffsetRollback(
+        private async Task<bool> ExecuteReviewOffsetRollback(
             Func<string, string, bool>? confirm = null,
             Action<string, string>? completed = null,
             Action<string, string>? warn = null)
         {
             if (_isReviewOperationRunning)
-                return;
+                return false;
 
             const string title = "Offset Rollback";
             confirm ??= (caption, message) => CRecipeConfirmDialog.ShowConfirmation(
@@ -4299,7 +4314,7 @@ namespace Drilling.UI.Menu.Menus
                     + "이전 파일이 없으면 Review Offset이 없는 상태(0.000)로 돌아갑니다.\n"
                     + "롤백 후 기존 가공 준비 데이터는 무효화되므로 DoReady를 다시 실행해야 합니다.";
                 if (!confirm(title, message))
-                    return;
+                    return false;
 
                 recipe = await LoadSelectedOutputViewerRecipe(CancellationToken.None, fallbackToFirst: false)
                     ?? throw new InvalidOperationException("현재 선택된 레시피가 없습니다.");
@@ -4330,11 +4345,13 @@ namespace Drilling.UI.Menu.Menus
                 var resultMessage = $"{rollback.RemovedFileName}을 롤백했습니다.\n{activeText}\n가공 전 DoReady를 다시 실행해 주세요.";
                 _statusReporter(resultMessage.Replace(Environment.NewLine, " "));
                 completed("Offset Rollback 완료", resultMessage);
+                return true;
             }
             catch (Exception exception)
             {
                 _statusReporter($"{title}: {exception.Message}");
                 warn($"{title} 확인", exception.Message);
+                return false;
             }
             finally
             {
@@ -6253,6 +6270,7 @@ namespace Drilling.UI.Menu.Menus
         public double PreviewHeight { get; private set; } = 660;
         public IReadOnlyList<ST_FINE_CELL_VISUAL> Cells { get; private set; } = [];
         public IReadOnlyList<CFineInspectionLine> Lines { get; private set; } = [];
+        public IReadOnlyList<ST_REVIEW_PLAN_POINT> PlannedInspectionPoints { get; private set; } = [];
         public IReadOnlyList<ST_FINE_LINE_VISUAL> LineVisuals { get; private set; } = [];
         public IReadOnlyList<PointCollection> Connections { get; private set; } = [];
 
@@ -6422,6 +6440,7 @@ namespace Drilling.UI.Menu.Menus
             _parameters = new Dictionary<string, string>();
             PreviewImage = null;
             Lines = [];
+            PlannedInspectionPoints = [];
             Cells = [];
             LineVisuals = [];
             Connections = [];
@@ -6438,6 +6457,7 @@ namespace Drilling.UI.Menu.Menus
         {
             if (_source is null)
             {
+                PlannedInspectionPoints = [];
                 Notify();
                 return;
             }
@@ -6452,6 +6472,9 @@ namespace Drilling.UI.Menu.Menus
             _shiftOffsetY = 0.0;
             _measurementObservedAt.Clear();
             var selection = CReviewRulePlanBuilder.Build(_source, new(EN_REVIEW_CORRECTION_RULE.Fine, EN_REVIEW_CORRECTION_SCOPE.HeadCell, SelectedBeam, "", EN_REVIEW_REFERENCE_LINE.First, LineCount)).ShotKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            PlannedInspectionPoints = _source.Points
+                .Where(point => selection.Contains(point.ShotKey))
+                .ToArray();
             var cellModels = _source.Points.Select(point => point.CellNo).Distinct().ToDictionary(cell => cell, cell => CRecipeModelPixelCountReader.ReadCellModelType(_parameters, cell));
             var counts = cellModels.Values.GroupBy(model => model).ToDictionary(group => group.Key, group => group.Count());
             var result = new List<CFineInspectionLine>();
@@ -6546,7 +6569,7 @@ namespace Drilling.UI.Menu.Menus
             Notify();
         }
 
-        public ST_FINE_REVIEW_REQUEST CreateRequest(int startLineNo = 1, bool resume = false)
+        public ST_FINE_REVIEW_REQUEST CreateRequest(int startLineNo = 1, bool resume = false, string? glassId = null)
         {
             if (_recipe is null)
                 throw new InvalidOperationException("현재 레시피가 없습니다.");
@@ -6571,9 +6594,10 @@ namespace Drilling.UI.Menu.Menus
                 ShiftOffsetX = _shiftOffsetX,
                 ShiftOffsetY = _shiftOffsetY
             };
+            var resolvedGlassId = string.IsNullOrWhiteSpace(glassId) ? "UNLINKED" : glassId.Trim();
             return new(plan, Array.AsReadOnly(lines), IsFlying ? EN_FINE_INSPECTION_METHOD.Flying : EN_FINE_INSPECTION_METHOD.PtoP, startLineNo, resume)
             {
-                Context = new(RecipeName, "-", "MANUAL FINE", LineCount, new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(new Dictionary<string, string>(_parameters)))
+                Context = new(RecipeName, resolvedGlassId, "MANUAL FINE", LineCount, new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(new Dictionary<string, string>(_parameters)))
             };
         }
 
@@ -7975,6 +7999,11 @@ namespace Drilling.UI.Menu.Menus
         public bool IsHeadCellScope => _selectedScope == "HEAD_CELL";
         public IReadOnlyList<ST_SIMPLE_CORRECTION_FIRST_SHOT> FirstShotRows { get; private set; } = [];
         public IReadOnlyList<ST_SIMPLE_CORRECTION_CALLOUT> FirstShotCallouts { get; private set; } = [];
+        public IReadOnlyList<ST_SIMPLE_CORRECTION_SHOT> SelectableShots => _cells.Values
+            .SelectMany(shots => shots)
+            .Where(shot => shot.CanProcess && _selectedHeads.Contains(shot.HeadNo))
+            .OrderBy(shot => shot.SequenceNo)
+            .ToArray();
         public IReadOnlyList<CSimpleCorrectionInput> CorrectionRows { get; private set; } = [];
         public Visibility CorrectionEmptyVisibility => CorrectionRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         public string CorrectionEmptyText => _selectedHead == 0 ? "Head를 선택해 주세요." : _referenceShotKeys.Count == 0 ? "실제로 가공하는 기준 Shot이 없습니다." : "프리뷰의 Shot 박스를 선택해 주세요.";

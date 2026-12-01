@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Threading;
+using Drilling.Common.Review;
 using Drilling.Common.Review.ManualInspection;
 using Drilling.UI.Views;
 using Microsoft.Win32;
@@ -21,6 +22,7 @@ public sealed class CManualInspectionController : IManualInspectionController
 {
     private readonly IManualInspectionBackend _production;
     private IManualInspectionBackend _backend;
+    private readonly Func<ST_REVIEW_RESULT_LEVEL_SETTINGS> _reviewLevelSettingsProvider;
     private CManualInspectionWorkspace _engine = new();
     private WorkspaceBookmark? _previousWorkspace;
     private bool _loadFailureRecovered;
@@ -85,13 +87,22 @@ public sealed class CManualInspectionController : IManualInspectionController
     public CManualInspectionUiSnapshot Snapshot { get; private set; } = new();
     public event EventHandler? Changed;
     public bool IsBusy => _busy || _engine.IsBusy;
+    /// <summary>결과 로드·동기화가 아니라 장비 제어 또는 Offset 저장 정리가 진행 중일 때만 화면 이동을 막습니다.</summary>
+    public bool BlocksNavigation => _waitForControlStop && IsBusy;
     public Func<bool, string?, string?> ChooseFile { get; set; } = DefaultChooseFile;
     public Action<string, string> ShowDetails { get; set; } = (title, text) =>
         Popup.CRecipeConfirmDialog.ShowWarning(title, text);
 
     public CManualInspectionController(IManualInspectionBackend backend, Action<string>? report = null,
-        TimeProvider? presentationTime = null)
-    { _production = _backend = backend; _report = report ?? (_ => { }); _presentationTime = presentationTime ?? TimeProvider.System; Publish(); }
+        TimeProvider? presentationTime = null,
+        Func<ST_REVIEW_RESULT_LEVEL_SETTINGS>? reviewLevelSettingsProvider = null)
+    {
+        _production = _backend = backend;
+        _report = report ?? (_ => { });
+        _presentationTime = presentationTime ?? TimeProvider.System;
+        _reviewLevelSettingsProvider = reviewLevelSettingsProvider ?? (() => CReviewResultLevelSettings.Default);
+        Publish();
+    }
 
     public async Task EnsureLoaded(CancellationToken token = default)
     {
@@ -381,6 +392,7 @@ public sealed class CManualInspectionController : IManualInspectionController
             or EN_MANUAL_INSPECTION_UI_ACTION.Measure or EN_MANUAL_INSPECTION_UI_ACTION.RetryRemaining
             or EN_MANUAL_INSPECTION_UI_ACTION.Apply or EN_MANUAL_INSPECTION_UI_ACTION.Rollback
             or EN_MANUAL_INSPECTION_UI_ACTION.BulkApply or EN_MANUAL_INSPECTION_UI_ACTION.ApplySelectedOffsets
+            or EN_MANUAL_INSPECTION_UI_ACTION.RecalculateOffsetsReplace or EN_MANUAL_INSPECTION_UI_ACTION.RecalculateOffsetsAccumulate
             or EN_MANUAL_INSPECTION_UI_ACTION.CopyReference or EN_MANUAL_INSPECTION_UI_ACTION.InitializeOffsets
             or EN_MANUAL_INSPECTION_UI_ACTION.UndoOffsets or EN_MANUAL_INSPECTION_UI_ACTION.RedoOffsets;
         _waitForControlStop |= action==EN_MANUAL_INSPECTION_UI_ACTION.LocateCurrentPosition;
@@ -522,6 +534,10 @@ public sealed class CManualInspectionController : IManualInspectionController
                 case EN_MANUAL_INSPECTION_UI_ACTION.ApplySelectedOffsets:
                     await BulkApply(request,token); break;
                 case EN_MANUAL_INSPECTION_UI_ACTION.BulkApply: await BulkApply(request,token); break;
+                case EN_MANUAL_INSPECTION_UI_ACTION.RecalculateOffsetsReplace:
+                    await RecalculateResultOffsets(request,token,EN_MANUAL_RESULT_OFFSET_MODE.Replace);break;
+                case EN_MANUAL_INSPECTION_UI_ACTION.RecalculateOffsetsAccumulate:
+                    await RecalculateResultOffsets(request,token,EN_MANUAL_RESULT_OFFSET_MODE.Accumulate);break;
                 case EN_MANUAL_INSPECTION_UI_ACTION.Rollback:
                 case EN_MANUAL_INSPECTION_UI_ACTION.UndoOffsets: await Restore(token,false); break;
                 case EN_MANUAL_INSPECTION_UI_ACTION.RedoOffsets: await Restore(token,true); break;
@@ -529,6 +545,8 @@ public sealed class CManualInspectionController : IManualInspectionController
                     await CopyReference(request,token);break;
                 case EN_MANUAL_INSPECTION_UI_ACTION.ForceMeasurement:
                     await ForceMeasurement(request,token);break;
+                case EN_MANUAL_INSPECTION_UI_ACTION.StageOffsetValue:
+                    await StageOffsetValue(request,token);break;
                 case EN_MANUAL_INSPECTION_UI_ACTION.UndoCopy:
                     await Current(token); _engine.UndoReferenceCopy(); _status = "직전 대표 복사만 취소했습니다."; break;
                 case EN_MANUAL_INSPECTION_UI_ACTION.UpdateLimits:
@@ -1153,6 +1171,32 @@ public sealed class CManualInspectionController : IManualInspectionController
         }
     }
 
+    private async Task StageOffsetValue(CManualInspectionUiRequest request,CancellationToken token)
+    {
+        await Current(token);
+        var cell=RequireCurrentCell(request.CurrentCellNo);
+        var keys=request.Keys.Distinct(StringComparer.Ordinal).ToArray();
+        if(keys.Length!=1)throw new InvalidOperationException("Offset을 수정할 Shot 한 점을 선택하세요.");
+        var point=_engine.GetPoint(keys[0]);
+        if(point.CellNo!=cell||point.Masked)throw new InvalidOperationException("현재 Cell의 유효한 Shot을 선택하세요.");
+        if(request.OffsetXUm is not double x||request.OffsetYUm is not double y||!double.IsFinite(x)||!double.IsFinite(y))
+            throw new InvalidOperationException("최종 Offset X/Y를 유효한 숫자로 입력하세요.");
+
+        var final=new ST_MANUAL_OFFSET(x,y);
+        var values=_engine.Points.ToDictionary(
+            p=>p.Key,
+            p=>p.OffsetKey==point.OffsetKey?final:_engine.ActiveOffsets[p.Key],
+            StringComparer.Ordinal);
+        var initialized=_engine.ActiveInitializedOffsetKeys.Where(key=>key!=point.OffsetKey).ToHashSet(StringComparer.Ordinal);
+        var reason=string.IsNullOrWhiteSpace(request.Reason)?"사용자 선택 Shot 절대 Offset 편집":request.Reason.Trim();
+        _engine.BuildScopedOffsetReplacementCandidate(cell,values,initialized,reason,false,"OFFSET_EDIT",
+            new HashSet<string>([point.OffsetKey],StringComparer.Ordinal));
+        var check=_engine.ValidateCandidate(false);
+        _status=check.Ok
+            ? $"{point.Key}의 최종 Offset을 Cell #{cell} Draft로 열었습니다. SAVE OFFSET으로 저장하세요."
+            : "Offset Draft 검증 확인 필요: "+string.Join("\n",check.Errors);
+    }
+
     private async Task ForceMeasurement(CManualInspectionUiRequest request,CancellationToken token)
     {
         await Current(token);
@@ -1194,14 +1238,69 @@ public sealed class CManualInspectionController : IManualInspectionController
         var scopeCells=cells.ToHashSet();
         var cellKeys=_engine.Points.Where(p=>scopeCells.Contains(p.CellNo)).Select(p=>p.Key).ToArray();
         var preview=_engine.PreviewMeasurementReplacement(cellKeys);
-        if(preview.Keys.Count==0) throw new InvalidOperationException($"Cell {scope}에 일괄 보정할 결과가 없습니다. NG {preview.ExcludedNg:N0} / 미측정 {preview.ExcludedUnmeasured:N0} / 수치한계 {preview.ExcludedNumeric:N0} / 이미 적용 {preview.ExcludedConsumed+preview.ExcludedUnchanged:N0}점 제외");
+        if(preview.Keys.Count==0) throw new InvalidOperationException($"Cell {scope}에 일괄 보정할 결과가 없습니다. NG {preview.ExcludedNg:N0} / 미측정 {preview.ExcludedUnmeasured:N0} / 장치 모드·출처 불일치 {preview.ExcludedInvalid:N0} / 수치한계 {preview.ExcludedNumeric:N0} / 이미 누적됨 {preview.ExcludedConsumed:N0} / 동일값 {preview.ExcludedUnchanged:N0}점 제외");
         _engine.BuildMeasurementReplacementCandidate(preview.Keys); _allowManual=preview.ManualCount>0;
         var validation=_engine.ValidateCandidate(_allowManual);
         if(!validation.Ok) throw new InvalidOperationException("일괄 보정을 저장하지 않았습니다.\n"+string.Join("\n",validation.Errors));
         // One combined candidate -> one authoritative CSV transaction and one Undo revision.
         await Apply(token, sourceVerified: true);
-        _status=$"Cell {scope} 일괄 보정 {preview.Keys.Count:N0}점 저장 · NG {preview.ExcludedNg:N0} / 미측정 {preview.ExcludedUnmeasured:N0} / 수치한계 {preview.ExcludedNumeric:N0} / 적용됨 {preview.ExcludedConsumed+preview.ExcludedUnchanged:N0}점 제외"+SaveConfirmationSuffix;
+        _status=$"Cell {scope} 일괄 보정 {preview.Keys.Count:N0}점 저장 · NG {preview.ExcludedNg:N0} / 미측정 {preview.ExcludedUnmeasured:N0} / 장치 모드·출처 불일치 {preview.ExcludedInvalid:N0} / 수치한계 {preview.ExcludedNumeric:N0} / 이미 누적됨 {preview.ExcludedConsumed:N0} / 동일값 {preview.ExcludedUnchanged:N0}점 제외"+SaveConfirmationSuffix;
     }
+
+    private async Task RecalculateResultOffsets(CManualInspectionUiRequest request,CancellationToken token,
+        EN_MANUAL_RESULT_OFFSET_MODE mode)
+    {
+        if(!_explicitResultView||string.IsNullOrWhiteSpace(_source?.SourcePath))
+            throw new InvalidOperationException("먼저 검사 결과 파일을 여세요. 현재 Offset만 연 상태에서는 결과 재계산을 실행하지 않습니다.");
+        var cell=RequireCurrentCell(request.CurrentCellNo);
+        await Current(token);
+        var cellKeys=_engine.Points.Where(point=>point.CellNo==cell).Select(point=>point.Key).ToArray();
+        var originalResultKeys=_source.ImportedResults.Keys
+            .Where(key=>_engine.Points.Any(point=>point.Key==key&&point.CellNo==cell)).ToHashSet(StringComparer.Ordinal);
+        var fineResult=_source.ResultType is "FINE" or "AUTO";
+        var extraMeasuredKeys=fineResult?_engine.Points.Where(point=>point.CellNo==cell&&!point.Masked
+                &&!originalResultKeys.Contains(point.Key)&&HasNewOutsideObservation(point)).Select(point=>point.Key).ToArray():[];
+        string calculationText;int appliedCount;
+        if(fineResult&&extraMeasuredKeys.Length==0)
+        {
+            var candidate=_engine.BuildFineResultRecalculationCandidate(cell,originalResultKeys,mode);
+            appliedCount=candidate.Rows.Count(row=>row.Source is "RESULT_FINE_REPLACE" or "RESULT_FINE_ACCUMULATE");
+            calculationText=$"원래 Fine {_source.ResultLineCount:N0}줄 결과를 같은 X열 전체에 Y방향 보간 · {appliedCount:N0} Shot";
+        }
+        else
+        {
+            // Fine Line 밖에서 새로 측정한 Shot이 있으면 전체 보간을 금지한다. 원래 Line을
+            // 다시 측정/수정한 값도 이 동작에서는 함께 1:1 반영하여 숨은 전파를 만들지 않는다.
+            var population=fineResult
+                ?_engine.Points.Where(point=>point.CellNo==cell&&HasNewWorkingResult(point)).Select(point=>point.Key).ToArray()
+                :cellKeys;
+            var preview=_engine.PreviewResultRecalculation(population,mode);
+            if(preview.Keys.Count==0)
+            {
+                var action=mode==EN_MANUAL_RESULT_OFFSET_MODE.Accumulate?"누적":"갱신";
+                throw new InvalidOperationException($"Cell #{cell}에 보정값을 {action}할 OK 검사 결과가 없습니다.\n"
+                    +$"NG {preview.ExcludedNg:N0} / 미측정 {preview.ExcludedUnmeasured:N0} / 장치 모드·출처 불일치 {preview.ExcludedInvalid:N0} / 이미 누적됨 {preview.ExcludedConsumed:N0} / 동일값 {preview.ExcludedUnchanged:N0} / 수치 제한 {preview.ExcludedNumeric:N0}점 제외");
+            }
+            _engine.BuildResultRecalculationCandidate(cell,preview.Keys,mode);
+            appliedCount=preview.Keys.Count;
+            calculationText=fineResult
+                ?$"Fine 원래 Line 밖 추가 검사 감지 · 전체 보간 없이 새로 검사·수정한 {appliedCount:N0} Shot만 1:1 반영"
+                :$"OK 검사 결과 {appliedCount:N0} Shot을 1:1 반영";
+        }
+        _allowManual=false;
+        var validation=_engine.ValidateCandidate(false);
+        if(!validation.Ok)throw new InvalidOperationException("검사 결과 보정값 미리보기를 만들지 못했습니다.\n"+string.Join("\n",validation.Errors));
+        var modeText=mode==EN_MANUAL_RESULT_OFFSET_MODE.Accumulate?"누적":"갱신";
+        _status=$"Cell #{cell} 보정값 재계산 및 {modeText} 미리보기 완료 · {calculationText} · 아직 저장되지 않음";
+    }
+
+    private static bool HasNewWorkingResult(ST_MANUAL_POINT point)
+        =>point.Judge=="OK"&&point.HasFiniteError
+            &&(point.Source=="MEASURED"||point.ProxySource is not null||point.OperatorResult is not null);
+
+    private static bool HasNewOutsideObservation(ST_MANUAL_POINT point)
+        =>point.Source!="IMPORTED"&&(point.MeasurementVersion>0||point.ProxySource is not null
+            ||point.OperatorResult is not null||point.StateCopySource is not null);
 
     private async Task Apply(CancellationToken token, bool sourceVerified = false)
     {
@@ -1590,9 +1689,15 @@ public sealed class CManualInspectionController : IManualInspectionController
     private void Publish(bool reusePoints = false)
     {
         var c = _engine.Context; var candidate = _engine.Candidate; var bases = _engine.ActiveOffsets;
+        var commonReviewLevels = ReadCommonReviewLevels();
         var offsetEdit=_engine.HasPendingOffsetEdit;
+        var directOffsetEdit=offsetEdit&&candidate!.Rows.Any(row=>row.Source=="OFFSET_EDIT");
+        var resultOffsetEdit=offsetEdit&&candidate!.Rows.Any(row=>row.Source is "RESULT_REPLACE" or "RESULT_ACCUMULATE"
+            or "RESULT_FINE_REPLACE" or "RESULT_FINE_ACCUMULATE");
+        var preserveWorkingResult=directOffsetEdit||resultOffsetEdit;
         ST_MANUAL_BULK_PREVIEW? bulk=null;
         var cellBulkCounts=new Dictionary<int,int>();
+        var cellBulkKeys=new Dictionary<int,IReadOnlyList<string>>();
         var cellBulkTexts=new Dictionary<int,string>();
         if(_source is not null && !offsetEdit && !IsBusy)
             try
@@ -1601,7 +1706,8 @@ public sealed class CManualInspectionController : IManualInspectionController
                 foreach(var (cellNo,cell) in cells)
                 {
                     cellBulkCounts[cellNo]=cell.Keys.Count;
-                    cellBulkTexts[cellNo]=$"Cell #{cellNo} {cell.Keys.Count:N0}점 · NG {cell.ExcludedNg:N0} / 미측정 {cell.ExcludedUnmeasured:N0} / 수치한계 {cell.ExcludedNumeric:N0} / 적용됨 {cell.ExcludedConsumed+cell.ExcludedUnchanged:N0} 제외";
+                    cellBulkKeys[cellNo]=cell.Keys;
+                    cellBulkTexts[cellNo]=$"Cell #{cellNo} {cell.Keys.Count:N0}점 · NG {cell.ExcludedNg:N0} / 미측정 {cell.ExcludedUnmeasured:N0} / 장치 모드·출처 불일치 {cell.ExcludedInvalid:N0} / 수치한계 {cell.ExcludedNumeric:N0} / 이미 누적됨 {cell.ExcludedConsumed:N0} / 동일값 {cell.ExcludedUnchanged:N0} 제외";
                 }
                 // Preserve legacy model-summary fields from the same per-cell pass, not
                 // by recomputing every value/proof or rebuilding a full Init set per cell.
@@ -1614,7 +1720,7 @@ public sealed class CManualInspectionController : IManualInspectionController
         if(offsetEdit&&candidate!.ReplacementCellNo is int pendingCell&&!IsBusy)
         {
             cellBulkCounts[pendingCell]=candidate.Rows.Count(row=>row.CellNo==pendingCell&&row.Source!="OFFSET_KEEP");
-            cellBulkTexts[pendingCell]=$"Cell #{pendingCell} {(candidate.IsMeasurementOffsetInitialization?"초기화":"가져온 Offset")} · 현재 Cell 일괄 보정으로 저장";
+            cellBulkTexts[pendingCell]=$"Cell #{pendingCell} {(candidate.IsMeasurementOffsetInitialization?"초기화":directOffsetEdit?"선택 Offset 편집":resultOffsetEdit?"검사 결과 재계산":"가져온 Offset")} · 현재 Cell 일괄 보정으로 저장";
         }
         var candidates = reusePoints?[]:candidate?.Rows.ToDictionary(r => r.Key, StringComparer.Ordinal) ?? [];
         var initializedKeys=reusePoints?[]:candidate?.InitializedOffsetKeys.ToHashSet(StringComparer.Ordinal) ?? [];
@@ -1623,7 +1729,7 @@ public sealed class CManualInspectionController : IManualInspectionController
         {
             _candidateUiSource=candidate?.Rows;
             _candidateUiRows=candidate is null?[]:Array.AsReadOnly(candidate.Rows.Select(r=>new CManualInspectionUiCandidateRow
-                {Key=r.Key,Source=r.Source,BaseXUm=r.Base.XUm,BaseYUm=r.Base.YUm,DeltaXUm=r.Delta.XUm,DeltaYUm=r.Delta.YUm,FinalXUm=r.Final.XUm,FinalYUm=r.Final.YUm}).ToArray());
+                {Key=r.Key,Source=r.Source,BaseXUm=r.Base.XUm,BaseYUm=r.Base.YUm,DeltaXUm=r.Delta.XUm,DeltaYUm=r.Delta.YUm,FinalXUm=r.Final.XUm,FinalYUm=r.Final.YUm,Reason=r.Reason}).ToArray());
         }
         if(!reusePoints&&(!ReferenceEquals(_projectionSource,_source)||!ReferenceEquals(_projectionContext,c)
             ||!ReferenceEquals(_projectionBases,bases)||!ReferenceEquals(_projectionRows,candidate?.Rows)
@@ -1638,11 +1744,11 @@ public sealed class CManualInspectionController : IManualInspectionController
         {
             var applied=_source?.AppliedOffsetKeys.Contains(p.Key)==true;
             if(_pointProjectionCache.TryGetValue(p.Key,out var cached)&&ReferenceEquals(cached.Source,p)&&cached.Applied==applied)return cached.View;
-            var b = bases.GetValueOrDefault(p.Key); var f = candidates.GetValueOrDefault(p.Key)?.Final;
+            var b = bases.GetValueOrDefault(p.Key); var candidateRow = candidates.GetValueOrDefault(p.Key); var f = candidateRow?.Final;
             var editing=offsetEdit && (candidate!.ReplacementCellNo is not int scope||p.CellNo==scope)
                 && (!candidate.IsMeasurementOffsetInitialization || candidate.InitializeAllReviewRows || resetKeys.Contains(p.OffsetKey));
-            var initialized=editing ? initializedKeys.Contains(p.OffsetKey) : p.IsMeasurementOffsetInitialized;
-            if (offsetEdit && f is { } workingOffset) b=workingOffset;
+            var initialized=editing&&!preserveWorkingResult ? initializedKeys.Contains(p.OffsetKey) : p.IsMeasurementOffsetInitialized;
+            if (offsetEdit&&!preserveWorkingResult && f is { } workingOffset) b=workingOffset;
             var correctionBased = !initialized && !p.IsMeasurementStateCleared && !p.Masked && _source?.AppliedOffsetKeys.Contains(p.Key)==true
                 && !(p.Judge is "OK" or "NG" && p.HasFiniteError);
             ST_MANUAL_REFERENCE_VALUE? reference = null;
@@ -1662,7 +1768,8 @@ public sealed class CManualInspectionController : IManualInspectionController
                 IsOperatorResult=p.OperatorResult is not null,OperatorReason=p.OperatorResult?.Reason ?? "",
                 DesignXmm=p.XMm,DesignYmm=p.YMm,WorkingJudge=p.Judge,OriginalJudge=p.OriginalMeasurement?.Judge ?? (p.Source == "IMPORTED" ? "UNKNOWN" : "UNMEASURED"),
                 WorkingXUm=p.ErrorXUm,WorkingYUm=p.ErrorYUm,OriginalXUm=p.OriginalMeasurement?.ErrorXUm,OriginalYUm=p.OriginalMeasurement?.ErrorYUm,
-                BaseXUm=b.XUm,BaseYUm=b.YUm,CandidateXUm=f?.XUm,CandidateYUm=f?.YUm,Source=p.Source,IsProxy=p.ProxySource is not null,
+                BaseXUm=b.XUm,BaseYUm=b.YUm,CandidateXUm=f?.XUm,CandidateYUm=f?.YUm,
+                CandidateDeltaXUm=candidateRow?.Delta.XUm,CandidateDeltaYUm=candidateRow?.Delta.YUm,Source=p.Source,IsProxy=p.ProxySource is not null,
                 HasAppliedOffset=_source?.AppliedOffsetKeys.Contains(p.Key)==true,
                 CanUseImportedForCorrection=p.AdoptedFileMeasurement is not null && p.IsDirectMeasurement,
                 AppliedLevel=!initialized && !p.IsMeasurementStateCleared && !p.Masked && _source?.AppliedOffsetKeys.Contains(p.Key)==true ? CManualInspectionLevels.Evaluate(b.XUm,b.YUm,_levelMetric,_levelBounds) : null,
@@ -1675,7 +1782,7 @@ public sealed class CManualInspectionController : IManualInspectionController
                 ReferenceKey=p.ProxySource?.ReferenceKey ?? p.StateCopySource?.ReferenceKey ?? "",MeasurementToken=p.CorrectionMeasurement?.RawToken ?? "",
                 Details=$"DESIGN µm · {p.Judge}\n원측정: {p.OriginalMeasurement?.RawData}\n파일 입력: {p.AdoptedFileMeasurement?.RawData}\n{p.ProxySource?.Reason}\n수동 완료: {p.OperatorResult?.Reason}\n이전 기준 수동값(정보만): {p.ArchivedOperatorResult?.FinalOffset} {p.ArchivedOperatorResult?.Reason}"
             };
-            var displayed=editing ? projected with
+            var displayed=editing&&!preserveWorkingResult ? projected with
             {
                 WorkingJudge=initialized?"UNMEASURED":"OK",WorkingXUm=initialized?null:b.XUm,WorkingYUm=initialized?null:b.YUm,IsProxy=false,ReferenceKey="",
                 IsMeasurementStateCleared=false,CanCopyReferenceState=false,
@@ -1738,14 +1845,16 @@ public sealed class CManualInspectionController : IManualInspectionController
             CanBulkApply=!IsBusy && !_engine.HasIncompleteMeasurements && c?.LineageValid==true && _source?.ReadOnly!=true
                 && (offsetEdit?candidate!.ReplacementCellNo.HasValue:bulk?.Keys.Count>0),
             BulkEligibleCount=bulk?.Keys.Count ?? 0,
-            CellBulkEligibleCounts=cellBulkCounts,CellBulkSummaryTexts=cellBulkTexts,
-            BulkSummaryText=bulk is null?"측정된 보정 대상 없음":$"모델 전체 {bulk.Keys.Count:N0}점 · NG {bulk.ExcludedNg:N0} / 미측정 {bulk.ExcludedUnmeasured:N0} / 수치한계 {bulk.ExcludedNumeric:N0} / 적용됨 {bulk.ExcludedConsumed+bulk.ExcludedUnchanged:N0} 제외",
+            CellBulkEligibleCounts=cellBulkCounts,CellBulkEligiblePointKeys=cellBulkKeys,CellBulkSummaryTexts=cellBulkTexts,
+            BulkSummaryText=bulk is null?"측정된 보정 대상 없음":$"모델 전체 {bulk.Keys.Count:N0}점 · NG {bulk.ExcludedNg:N0} / 미측정 {bulk.ExcludedUnmeasured:N0} / 장치 모드·출처 불일치 {bulk.ExcludedInvalid:N0} / 수치한계 {bulk.ExcludedNumeric:N0} / 이미 누적됨 {bulk.ExcludedConsumed:N0} / 동일값 {bulk.ExcludedUnchanged:N0} 제외",
             OffsetHistoryText=$"되돌리기 {_engine.UndoCount}/10 · 다시 적용 {_engine.RedoCount}회",
             CanUndoCopy=_engine.CanUndoReferenceCopy,AllowManual=_allowManual,
             ValidationErrors=validation?.Errors ?? [],ValidationWarnings=validation?.Warnings ?? [],MaxCandidateDeltaUm=validation?.MaxDeltaUm ?? 0,
             MaxCandidateTotalUm=validation?.MaxTotalUm ?? 0,ToleranceXUm=_source?.ToleranceXUm ?? 5,ToleranceYUm=_source?.ToleranceYUm ?? 5,
             DeltaLimitUm=_engine.Limits?.MaxDeltaUm ?? 30,TotalLimitUm=_engine.Limits?.MaxTotalUm ?? 200,ScannerFieldMm=_engine.Limits?.FieldWidthMm ?? 5,
-            LevelMetric=_levelMetric,LevelBoundsUm=_levelBounds.ToArray(),LevelNames=_levelNames.ToArray()
+            LevelMetric=_levelMetric,LevelBoundsUm=_levelBounds.ToArray(),LevelNames=_levelNames.ToArray(),
+            CommonReviewLevelBoundsUm=[commonReviewLevels.Level1Maximum*1000.0,commonReviewLevels.Level2Maximum*1000.0,commonReviewLevels.Level3Maximum*1000.0],
+            CommonReviewLevelColors=[commonReviewLevels.Level1Color,commonReviewLevels.Level2Color,commonReviewLevels.Level3Color,commonReviewLevels.Level4Color]
         };
         // UI/log observers do not own the equipment command gate. Isolate each observer so a
         // rendering exception cannot strand STOP cleanup or conceal a successfully saved offset.
@@ -1758,6 +1867,12 @@ public sealed class CManualInspectionController : IManualInspectionController
     {
         try { System.Diagnostics.Trace.TraceError($"Manual Inspection {observer}: {error}"); }
         catch { /* A broken diagnostic listener must not acquire control of a device transaction. */ }
+    }
+    private ST_REVIEW_RESULT_LEVEL_SETTINGS ReadCommonReviewLevels()
+    {
+        try { return _reviewLevelSettingsProvider(); }
+        catch (InvalidDataException) { return CReviewResultLevelSettings.Default; }
+        catch (FormatException) { return CReviewResultLevelSettings.Default; }
     }
     private static void OnUi(Action action)
     {

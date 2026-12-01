@@ -103,6 +103,9 @@ public sealed record CManualInspectionSource(
     public double ShiftOffsetXmm { get; init; }
     public double ShiftOffsetYmm { get; init; }
     public CManualInspectionSavedOffsetSnapshot? SavedOffsets { get; init; }
+    /// <summary>명시적으로 연 결과의 Catalog 종류입니다. FINE/AUTO는 보간 정책 선택에 사용합니다.</summary>
+    public string ResultType { get; init; } = "";
+    public int ResultLineCount { get; init; }
 }
 
 /// <summary>
@@ -131,7 +134,8 @@ public sealed record CManualInspectionPosition(string? PointKey,double ReviewXmm
 public sealed class CManualInspectionBackend(
     CReviewManager review, CRecipeManager recipes, CSettingManager settings,
     CReviewResultFileBase results, CReviewOffsetFileBase offsets,
-    Func<string> selectedRecipe, CManager? manager, Action guard) : IManualInspectionBackend
+    Func<string> selectedRecipe, CManager? manager, Action guard,
+    Func<(bool Stage, bool Vision)>? simulationModes = null) : IManualInspectionBackend
 {
     private ST_RECIPE_DEFINITION? _recipe;
     private ST_REVIEW_OFFSET_FILE_DATA? _latest;
@@ -143,17 +147,50 @@ public sealed class CManualInspectionBackend(
     private readonly Dictionary<string, CachedResult> _resultCache = new(StringComparer.OrdinalIgnoreCase);
     private string _sourceRun = "";
     private bool _sourceSimulation;
+    private bool _sourceStageSimulation;
+    private bool _sourceVisionSimulation;
     private double _shiftX, _shiftY;
     private string _legacyInitializationRevision = "";
     private bool _legacyInitializationConfirmed;
     public IReadOnlyDictionary<string, ST_MANUAL_OFFSET> LastSavedValues { get; private set; } = new Dictionary<string, ST_MANUAL_OFFSET>();
     public IReadOnlyList<KeyValuePair<string, string>> ConsumedMeasurements { get; private set; } = [];
-    public bool IsSimulation => manager?.Interface().IsSimulation == true && manager.Motion().IsSimulation;
+    public bool IsSimulation
+    {
+        get
+        {
+            var modes = CurrentSimulationModes();
+            return modes.Stage && modes.Vision;
+        }
+    }
     public string StateDirectory => Path.Combine(Directory.GetParent(results.RootPath)?.FullName ?? results.RootPath, "ManualInspection");
     public IReadOnlyList<string> WatchRoots => results.SearchRootPaths.Append(offsets.RootPath)
         .Where(path=>!string.IsNullOrWhiteSpace(path)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     public IReadOnlySet<string> ImportedInitializedOffsetKeys { get; private set; } = new HashSet<string>(StringComparer.Ordinal);
     public string ImportedOffsetDescription { get; private set; } = "";
+
+    private (bool Stage, bool Vision) CurrentSimulationModes()
+    {
+        if (simulationModes is not null) return simulationModes();
+        if (manager is null) return (false, false);
+        var interfaces = manager.Interface();
+        var stageNo = interfaces.Melsec.Map
+            .FirstOrDefault(row => row.Id.Equals("MOTOR_STAGE_Y_CUR_POS", StringComparison.OrdinalIgnoreCase))?.DeviceNo
+            ?? interfaces.GetInterfaceList(EN_EQP_MODULE.Melsec).FirstOrDefault()?.Number
+            ?? 0;
+        bool DeviceMode(EN_EQP_MODULE module, int number)
+        {
+            var device = interfaces.GetInterfaceCommunicationList(module).FirstOrDefault(row => row.Number == number);
+            return device?.IsSimulation ?? (interfaces.Devices.Count == 0 && interfaces.IsSimulation);
+        }
+        return (DeviceMode(EN_EQP_MODULE.Melsec, stageNo), DeviceMode(EN_EQP_MODULE.Vision, 0));
+    }
+
+    private static string Mode(bool? simulation) => simulation switch
+    {
+        true => "SIM",
+        false => "REAL",
+        null => "UNKNOWN"
+    };
 
     public void GuardOperation()
     {
@@ -177,11 +214,16 @@ public sealed class CManualInspectionBackend(
         // completion during loading must not relabel old Shift/observations as the new run.
         var capturedRun = RunIdentity();
         var legacyRun = LegacyRunIdentity();
-        _sourceSimulation = IsSimulation;
+        var currentModes = CurrentSimulationModes();
+        _sourceStageSimulation = currentModes.Stage;
+        _sourceVisionSimulation = currentModes.Vision;
+        _sourceSimulation = currentModes.Stage && currentModes.Vision;
         var file = string.IsNullOrWhiteSpace(resultPath) ? null : await ReadResult(resultPath, token);
         if (file is not null && !file.RecipeId.Equals(_recipe.Id, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("측정 결과와 현재 Recipe가 다릅니다. 다른 Recipe의 위치로 이동하지 않습니다.");
-        var fileMeasurementModeMatches = file is null || file.IsStageSimulation==_sourceSimulation && file.IsVisionSimulation==_sourceSimulation;
+        var fileMeasurementModeMatches = file is null
+            || file.IsStageSimulation == _sourceStageSimulation
+               && file.IsVisionSimulation == _sourceVisionSimulation;
         _parameters = Parameters(_recipe);
         _latest = await ReadLatestOffsetOffUiAsync(_recipe.Id, token);
         _latest = await RestoreLegacyInitializationMetadata(_latest, token);
@@ -202,10 +244,13 @@ public sealed class CManualInspectionBackend(
         var minimumTime = product?.CreatedAt;
         if (completion is not null && (minimumTime is null || completion.CompletedAt > minimumTime)) minimumTime = completion.CompletedAt;
         var currentFrame = new ST_MANUAL_RESULT_FRAME(_recipe.Id, currentGlass, minimumTime,
-            completion?.ShiftOffsetX ?? 0, completion?.ShiftOffsetY ?? 0, _sourceSimulation);
+            completion?.ShiftOffsetX ?? 0, completion?.ShiftOffsetY ?? 0,
+            _sourceStageSimulation, _sourceVisionSimulation);
         var catalog = (await results.ListCorrectionResults(token))
             .Where(item => item.RecipeId.Equals(_recipe.Id, StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(item => item.SavedAt).ThenBy(item => item.FilePath, StringComparer.OrdinalIgnoreCase).ToArray();
+        var selectedCatalog = file is null ? null : catalog.FirstOrDefault(item => SamePath(item.FilePath, file.FilePath));
+        var selectedResultType = file is null ? "" : selectedCatalog?.ResultType?.Trim().ToUpperInvariant() ?? InferResultType(file);
         var external = new List<ST_MANUAL_EXTERNAL_RESULT>();
         var rejectedFiles = 0;
         var rejectedRows = 0;
@@ -339,9 +384,10 @@ public sealed class CManualInspectionBackend(
                     OriginalMeasurement = new("ERROR", null, null, "", context.RecipeId, context.RunId, context.CoordinateSignature)
                     { RawData = "IMPORTED ERROR · 원본 수신 실패, 숫자 편차 없음", MeasuredAt = row.SavedAt } };
                 if (row is not null && p.Source == "IMPORTED") p = p with { ExternalObservedAt = row.SavedAt };
-                // A retained raw from before Init is provenance, not a fresh working measurement.
-                // Each row keeps its own reset time across unrelated partial saves.
-                if (offset?.IsMeasurementOffsetInitialized == true
+                // 자동 연결 결과는 Init 이전 측정값을 현재 작업값으로 되살리지 않는다.
+                // 다만 작업자가 직접 연 결과 파일은 의도적으로 선택한 측정 원본이므로,
+                // 현재 저장 Offset의 Init 상태와 별개로 화면·편집·보정 계산에 유지한다.
+                if (file is null && offset?.IsMeasurementOffsetInitialized == true
                     && (row is null || row.SavedAt <= (offset.MeasurementInitializedAt ?? _latest.SavedAt)))
                     p = p with { IsMeasurementOffsetInitialized = true, Judge = "UNMEASURED", Source = "OFFSET_INIT",
                         ErrorXUm = null, ErrorYUm = null, AdoptedFileMeasurement = null };
@@ -375,7 +421,7 @@ public sealed class CManualInspectionBackend(
             file?.FilePath ?? "", $"Beam {defaultBeam} · Shift {_shiftX:0.###}/{_shiftY:0.###} mm · DESIGN µm · {points.Count:N0}점"
                 + (imported.Count == 0 ? "" : $" · 다른 경로 결과 {imported.Count:N0}점 연결 · IMPORTED")
                 + (file is null ? "" : " · 불러온 값을 현재 Recipe 작업에 사용 · 이동/측정/검증 후 보정 가능")
-                + (fileMeasurementModeMatches ? "" : " · 파일의 SIM/실측 모드가 현재와 다름: 이동·새 측정은 가능하며 새 실측값으로 보정하세요.")
+                + (fileMeasurementModeMatches ? "" : $" · 장치 모드 불일치: 파일 Stage {Mode(file?.IsStageSimulation)}/Vision {Mode(file?.IsVisionSimulation)}, 현재 Stage {Mode(_sourceStageSimulation)}/Vision {Mode(_sourceVisionSimulation)} · 표시와 이동은 가능하지만 이 파일값으로 보정할 수 없습니다.")
                 + (file is null && !currentFrame.IsLinked ? " · 현재 기판/회차 미확인: 결과는 목록에서 선택 조회" : "")
                 + (rejectedFiles == 0 && rejectedRows == 0 ? "" : $" · 불일치/읽기 실패 {rejectedFiles:N0}파일/{rejectedRows:N0}행 자동 제외")
                 + (legacyReason.Length > 0 ? " · 이전 작업 이력은 보존합니다. 현재 Recipe 기준으로 새 측정·보정을 진행할 수 있습니다." : "")
@@ -383,7 +429,8 @@ public sealed class CManualInspectionBackend(
         { ReadOnly = false, AppliedOffsetKeys = appliedKeys, ImportedResults = imported,StoredInitializedOffsetKeys=emptyOffsetKeys,
           CellLayouts = BuildCellLayouts(_parameters), GlassWidthMm = Number(_parameters,"GLASS_SIZE_X",0), GlassHeightMm = Number(_parameters,"GLASS_SIZE_Y",0),
           RecentResults = catalog, ObservationFingerprint = ObservationFingerprint(external, file, _latest, context.CoordinateSignature),
-          ShiftOffsetXmm=_shiftX,ShiftOffsetYmm=_shiftY };
+          ShiftOffsetXmm=_shiftX,ShiftOffsetYmm=_shiftY,ResultType=selectedResultType,
+          ResultLineCount=file is null?0:Math.Max(file.LineCount,file.FineLineCount) };
         source=source with { SavedOffsets=SavedSnapshot(source,_latest) };
         // Loading is read-only, but the published coordinate context must be internally current.
         // This also detects same-path offset replacement through the store's content identity.
@@ -421,7 +468,7 @@ public sealed class CManualInspectionBackend(
                 margins.X+definition.FirstTargetX+p.Item1*cos-p.Item2*sin,
                 margins.Y+definition.FirstTargetY+p.Item1*sin+p.Item2*cos)).ToArray();
             if (boundary.Any(p=> !double.IsFinite(p.Xmm) || !double.IsFinite(p.Ymm))) throw new InvalidDataException("Cell 배치 좌표가 유한하지 않습니다.");
-            cells.Add(new() { CellNo=cell,BoundaryMm=Array.AsReadOnly(boundary) });
+            cells.Add(new() { CellNo=cell,ModelType=model,BoundaryMm=Array.AsReadOnly(boundary) });
         }
         return cells.AsReadOnly();
     }
@@ -577,7 +624,8 @@ public sealed class CManualInspectionBackend(
             throw new InvalidOperationException("Recipe 또는 좌표 Setting이 바뀌었습니다. 다시 불러오세요.");
         if (RunIdentity() != source.Context.RunId)
             throw new InvalidOperationException("기판/가공 완료 회차가 바뀌었습니다. 새 작업공간을 불러오세요.");
-        if (IsSimulation != _sourceSimulation)
+        var currentModes = CurrentSimulationModes();
+        if (currentModes.Stage != _sourceStageSimulation || currentModes.Vision != _sourceVisionSimulation)
             throw new InvalidOperationException("설비/시뮬레이션 모드가 바뀌었습니다. 현재 모드에서 다시 불러오세요.");
         if (_latest is null || Revision(current) != Revision(_latest) || Revision(current) != source.Context.RevisionId)
             throw new InvalidOperationException("다른 작업에서 활성 보정이 바뀌었습니다. 현재 보정을 다시 불러오세요.");
@@ -710,13 +758,16 @@ public sealed class CManualInspectionBackend(
     {
         // None of the fields belonging to the live motion/candidate adapter are modified here.
         // This permits a read while a different tab saves, or this workspace keeps a pending draft.
-        var reader=new CManualInspectionBackend(review,recipes,settings,results,offsets,selectedRecipe,manager,guard);
+        var reader=new CManualInspectionBackend(review,recipes,settings,results,offsets,selectedRecipe,manager,guard,simulationModes);
         var selected=selectedRecipe();
         if(!selected.Equals(source.Context.RecipeId,StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("선택 모델이 달라 최종 저장 보정을 연결하지 않았습니다.");
         reader._recipe=(await reader.ReadRecipesOffUiAsync(token)).SingleOrDefault(recipe=>recipe.Id.Equals(selected,StringComparison.OrdinalIgnoreCase))
             ?? throw new InvalidOperationException("현재 모델이 없습니다.");
-        reader._sourceSimulation=IsSimulation;
+        var currentModes=CurrentSimulationModes();
+        reader._sourceStageSimulation=currentModes.Stage;
+        reader._sourceVisionSimulation=currentModes.Vision;
+        reader._sourceSimulation=currentModes.Stage&&currentModes.Vision;
         reader._sourceRun=reader.RunIdentity();
         reader._shiftX=source.ShiftOffsetXmm;reader._shiftY=source.ShiftOffsetYmm;
         reader._parameters=reader.Parameters(reader._recipe);
@@ -1376,6 +1427,23 @@ public sealed class CManualInspectionBackend(
     private static string Revision(ST_REVIEW_OFFSET_FILE_DATA value) => string.IsNullOrEmpty(value.FilePath) ? "INITIAL_ZERO"
         : Path.GetFullPath(value.FilePath) + (value.ContentSha256.Length > 0 ? "|SHA256:" + value.ContentSha256 : "");
     private static string Normalize(string value) => new(value.Where(char.IsLetterOrDigit).Select(char.ToUpperInvariant).ToArray());
+    private static bool SamePath(string left,string right)
+    {
+        if(string.IsNullOrWhiteSpace(left)||string.IsNullOrWhiteSpace(right))return false;
+        try{return Path.GetFullPath(left).Equals(Path.GetFullPath(right),StringComparison.OrdinalIgnoreCase);}
+        catch(Exception error)when(error is ArgumentException or NotSupportedException or PathTooLongException){return false;}
+    }
+    private static string InferResultType(ST_REVIEW_RESULT_FILE_DATA file)
+    {
+        var evidence=string.Join(" ",file.Rule,file.Origin,file.RunType,file.FilePath).ToUpperInvariant();
+        if(evidence.Contains("AUTO",StringComparison.Ordinal))return "AUTO";
+        if(evidence.Contains("FINE",StringComparison.Ordinal))return "FINE";
+        if(evidence.Contains("ROUGH",StringComparison.Ordinal))return "ROUGH";
+        if(evidence.Contains("ONE_LINE",StringComparison.Ordinal)||evidence.Contains("ONE LINE",StringComparison.Ordinal))return "ONE_LINE";
+        if(evidence.Contains("ONE_SHOT",StringComparison.Ordinal)||evidence.Contains("ONE SHOT",StringComparison.Ordinal))return "ONE_SHOT";
+        if(evidence.Contains("ALL_SHOT",StringComparison.Ordinal)||evidence.Contains("ALL SHOT",StringComparison.Ordinal))return "ALL_SHOT";
+        return "";
+    }
     private static string OffsetKey(int cell, int shot) => $"C{cell}/S{shot}";
     private static int Int(IReadOnlyDictionary<string, string> p, string key) => int.Parse(p[key], CultureInfo.InvariantCulture);
     private static double Number(IReadOnlyDictionary<string, string> p, string key, double fallback)

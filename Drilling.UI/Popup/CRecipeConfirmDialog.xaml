@@ -43,6 +43,7 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
             <TextBlock x:Name="TitleText"
@@ -61,7 +62,15 @@
                        Foreground="{DynamicResource TextSecondaryBrush}" />
             </ScrollViewer>
 
-            <Grid Grid.Row="2" Margin="0,24,0,0">
+            <StackPanel x:Name="ReinspectionBeamPanel" Grid.Row="2" Visibility="Collapsed"
+                        Orientation="Horizontal" Margin="0,14,0,0">
+                <TextBlock Text="BEAM" VerticalAlignment="Center" Margin="0,0,12,0" FontWeight="SemiBold" />
+                <ComboBox x:Name="ReinspectionBeamComboBox" Width="196" Height="30" FontSize="13"
+                          VerticalContentAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}"
+                          Background="{DynamicResource GridBackgroundBrush}" BorderBrush="{DynamicResource PanelBorderBrush}" />
+            </StackPanel>
+
+            <Grid Grid.Row="3" Margin="0,24,0,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="12" />

@@ -18,6 +18,26 @@ public partial class CRecipeConfirmDialog : Window
         return dialog.ShowDialog() == true;
     }
 
+    internal static int? ShowReinspectionBeamChoice(string message, int maximumBeam)
+    {
+        var dialog = CreateReinspectionBeamChoice(message, maximumBeam);
+        return dialog.ShowDialog() == true ? dialog.ReinspectionBeamComboBox.SelectedIndex : null;
+    }
+
+    internal static CRecipeConfirmDialog CreateReinspectionBeamChoice(string message, int maximumBeam)
+    {
+        var dialog = new CRecipeConfirmDialog("이동 후 검사", message, "시작", useDangerStyle: false)
+        {
+            Owner = Application.Current?.MainWindow
+        };
+        dialog.ReinspectionBeamPanel.Visibility = Visibility.Visible;
+        dialog.ReinspectionBeamComboBox.Items.Add("기존 Beam 유지");
+        for (var beam = 1; beam <= maximumBeam; beam++)
+            dialog.ReinspectionBeamComboBox.Items.Add($"Beam {beam:00}");
+        dialog.ReinspectionBeamComboBox.SelectedIndex = 0;
+        return dialog;
+    }
+
     public static bool ShowDuplicateOffsetConfirmation(string title, string message)
     {
         var dialog = new CRecipeConfirmDialog(title, message, "중복 적용", useDangerStyle: true)

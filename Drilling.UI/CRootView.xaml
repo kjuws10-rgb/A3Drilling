@@ -16,8 +16,8 @@
         <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
 
         <Style x:Key="HeaderStatusNavButton" TargetType="Button">
-            <Setter Property="Width" Value="22" />
-            <Setter Property="Height" Value="16" />
+            <Setter Property="Width" Value="18" />
+            <Setter Property="Height" Value="20" />
             <Setter Property="Padding" Value="0" />
             <Setter Property="Background" Value="{DynamicResource ButtonSecondaryBrush}" />
             <Setter Property="BorderBrush" Value="{DynamicResource ButtonSecondaryBorderBrush}" />
@@ -49,14 +49,14 @@
         </Style>
 
         <Style x:Key="ThemeToggleButton" TargetType="Button">
-            <Setter Property="MinWidth" Value="124" />
-            <Setter Property="Height" Value="24" />
-            <Setter Property="Padding" Value="10,0" />
+            <Setter Property="MinWidth" Value="104" />
+            <Setter Property="Height" Value="22" />
+            <Setter Property="Padding" Value="8,0" />
             <Setter Property="Background" Value="{DynamicResource ButtonSecondaryBrush}" />
             <Setter Property="BorderBrush" Value="{DynamicResource ButtonSecondaryBorderBrush}" />
             <Setter Property="BorderThickness" Value="1" />
             <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
-            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FontSize" Value="10" />
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="Template">
@@ -85,94 +85,120 @@
             </Setter>
         </Style>
 
-        <DataTemplate x:Key="HeaderStatusItemTemplate">
-            <Border x:Name="HeaderStatusCard"
-                    Width="102"
-                    Margin="4,2"
-                    Padding="8,5,8,0"
+        <DataTemplate x:Key="HeaderContextStatusItemTemplate">
+            <Border x:Name="HeaderContextCard"
+                    Width="120"
+                    Height="34"
+                    Margin="3,0"
+                    Padding="9,0"
                     Background="{Binding CardBrush}"
                     BorderBrush="{DynamicResource HeaderCardBorderBrush}"
                     BorderThickness="1"
+                    CornerRadius="3"
                     menu:CButtonCommandBehavior.Command="{Binding Open}">
                 <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="4" />
-                    </Grid.RowDefinitions>
-                    <TextBlock x:Name="HeaderStatusName"
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="HeaderContextName"
                                Text="{Binding Name}"
-                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
                                Foreground="{Binding CardTextBrush}"
-                               FontSize="11"
+                               FontSize="10"
+                               FontWeight="SemiBold" />
+                    <TextBlock Grid.Column="1"
+                               Text=" : "
+                               VerticalAlignment="Center"
+                               Foreground="{Binding CardTextBrush}"
+                               FontSize="10" />
+                    <TextBlock Grid.Column="2"
+                               Text="{Binding DisplayValue}"
+                               VerticalAlignment="Center"
+                               Foreground="{Binding CardTextBrush}"
+                               FontSize="12"
                                FontWeight="SemiBold"
-                               TextWrapping="NoWrap" />
-                    <Border x:Name="HeaderStatusValueBadge"
-                            Grid.Row="1"
-                            Margin="0,2,0,0"
-                            HorizontalAlignment="Center"
-                            VerticalAlignment="Center">
-                        <TextBlock x:Name="HeaderStatusValue"
-                                   Text="{Binding DisplayValue}"
-                                   HorizontalAlignment="Center"
-                                   TextAlignment="Center"
-                                   Foreground="{Binding CardTextBrush}"
-                                   FontSize="14"
-                                   FontWeight="SemiBold"
-                                   TextWrapping="NoWrap"
-                                   TextTrimming="CharacterEllipsis" />
-                    </Border>
-                    <Grid Grid.Row="2"
-                          Margin="0,2,0,0"
-                          Visibility="{Binding CanNavigate, Converter={StaticResource BooleanToVisibilityConverter}}">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="22" />
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="22" />
-                        </Grid.ColumnDefinitions>
-
-                        <Button Style="{StaticResource HeaderStatusNavButton}"
-                                menu:CButtonCommandBehavior.Command="{Binding Previous}"
-                                Content="&lt;" />
-                        <TextBlock Grid.Column="1"
-                                   Text="{Binding PageText}"
-                                   HorizontalAlignment="Center"
-                                   VerticalAlignment="Center"
-                                   Foreground="{Binding CardTextBrush}"
-                                   FontSize="10"
-                                   FontWeight="SemiBold" />
-                        <Button Grid.Column="2"
-                                Style="{StaticResource HeaderStatusNavButton}"
-                                menu:CButtonCommandBehavior.Command="{Binding Next}"
-                                Content="&gt;" />
-                    </Grid>
-                    <Border x:Name="HeaderStatusAccent"
-                            Grid.Row="3"
-                            Background="{Binding AccentBrush}"
-                            Margin="-8,3,-8,0" />
+                               TextWrapping="NoWrap"
+                               TextTrimming="CharacterEllipsis" />
                 </Grid>
             </Border>
             <DataTemplate.Triggers>
-                <DataTrigger Binding="{Binding Name}" Value="VISION">
-                    <Setter TargetName="HeaderStatusValue" Property="FontSize" Value="11" />
-                </DataTrigger>
-                <DataTrigger Binding="{Binding Name}" Value="ALARM">
-                    <Setter TargetName="HeaderStatusCard" Property="Cursor" Value="Hand" />
+                <DataTrigger Binding="{Binding Name}" Value="MODE">
+                    <Setter TargetName="HeaderContextCard" Property="Cursor" Value="Hand" />
                 </DataTrigger>
                 <DataTrigger Binding="{Binding Name}" Value="RECIPE">
-                    <Setter TargetName="HeaderStatusCard" Property="Width" Value="224" />
-                    <Setter TargetName="HeaderStatusCard" Property="Background" Value="{DynamicResource HeaderCardBackgroundBrush}" />
-                    <Setter TargetName="HeaderStatusName" Property="Text" Value="SELECTED RECIPE" />
-                    <Setter TargetName="HeaderStatusName" Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
-                    <Setter TargetName="HeaderStatusName" Property="FontSize" Value="10" />
-                    <Setter TargetName="HeaderStatusValueBadge" Property="Margin" Value="0,3,0,0" />
-                    <Setter TargetName="HeaderStatusValue" Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
-                    <Setter TargetName="HeaderStatusValue" Property="FontSize" Value="17" />
-                    <Setter TargetName="HeaderStatusValue" Property="FontWeight" Value="Bold" />
-                    <Setter TargetName="HeaderStatusAccent" Property="Background" Value="{DynamicResource AccentTextBrush}" />
-                    <Setter TargetName="HeaderStatusAccent" Property="Height" Value="5" />
+                    <Setter TargetName="HeaderContextCard" Property="Width" Value="190" />
+                    <Setter TargetName="HeaderContextCard" Property="Background" Value="{DynamicResource HeaderCardBackgroundBrush}" />
+                    <Setter TargetName="HeaderContextName" Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
                 </DataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Name}" Value="MODE" />
+                        <Condition Binding="{Binding IsMouseOver, ElementName=HeaderContextCard}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter TargetName="HeaderContextCard" Property="BorderBrush" Value="{DynamicResource MenuItemSelectedBorderBrush}" />
+                    <Setter TargetName="HeaderContextCard" Property="BorderThickness" Value="2" />
+                </MultiDataTrigger>
+            </DataTemplate.Triggers>
+        </DataTemplate>
+
+        <DataTemplate x:Key="HeaderCommunicationStatusItemTemplate">
+            <Border x:Name="HeaderCommunicationCard"
+                    Width="112"
+                    Height="34"
+                    Margin="3,0"
+                    Padding="4,0"
+                    Background="{Binding CardBrush}"
+                    BorderBrush="{DynamicResource HeaderCardBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="3"
+                    Cursor="Hand"
+                    menu:CButtonCommandBehavior.Command="{Binding Open}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="18" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="18" />
+                    </Grid.ColumnDefinitions>
+                    <Button Style="{StaticResource HeaderStatusNavButton}"
+                            VerticalAlignment="Center"
+                            Visibility="{Binding CanNavigate, Converter={StaticResource BooleanToVisibilityConverter}}"
+                            menu:CButtonCommandBehavior.Command="{Binding Previous}"
+                            Content="&lt;" />
+                    <StackPanel Grid.Column="1"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Name}"
+                                   HorizontalAlignment="Center"
+                                   TextAlignment="Center"
+                                   Foreground="{Binding CardTextBrush}"
+                                   FontSize="9"
+                                   FontWeight="SemiBold"
+                                   TextWrapping="NoWrap"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding PageText}"
+                                   Margin="0,-1,0,0"
+                                   HorizontalAlignment="Center"
+                                   TextAlignment="Center"
+                                   Foreground="{Binding CardTextBrush}"
+                                   FontSize="8"
+                                   FontWeight="SemiBold"
+                                   Visibility="{Binding CanNavigate, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    </StackPanel>
+                    <Button Grid.Column="2"
+                            Style="{StaticResource HeaderStatusNavButton}"
+                            VerticalAlignment="Center"
+                            Visibility="{Binding CanNavigate, Converter={StaticResource BooleanToVisibilityConverter}}"
+                            menu:CButtonCommandBehavior.Command="{Binding Next}"
+                            Content="&gt;" />
+                </Grid>
+            </Border>
+            <DataTemplate.Triggers>
+                <Trigger SourceName="HeaderCommunicationCard" Property="IsMouseOver" Value="True">
+                    <Setter TargetName="HeaderCommunicationCard" Property="BorderBrush" Value="{DynamicResource MenuItemSelectedBorderBrush}" />
+                    <Setter TargetName="HeaderCommunicationCard" Property="BorderThickness" Value="2" />
+                </Trigger>
             </DataTemplate.Triggers>
         </DataTemplate>
     </Window.Resources>
@@ -183,7 +209,7 @@
               Height="1080"
               Background="{DynamicResource ShellBackgroundBrush}">
         <Grid.RowDefinitions>
-            <RowDefinition Height="88" />
+            <RowDefinition Height="60" />
             <RowDefinition Height="*" />
             <RowDefinition Height="0" />
         </Grid.RowDefinitions>
@@ -192,33 +218,33 @@
                 Background="{DynamicResource HeaderBackgroundBrush}"
                 BorderBrush="{DynamicResource HeaderBorderBrush}"
                 BorderThickness="0,0,0,1"
-                Padding="20,6">
+                Padding="14,4">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="370" />
+                    <ColumnDefinition Width="336" />
                     <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="190" />
+                    <ColumnDefinition Width="158" />
                 </Grid.ColumnDefinitions>
 
                 <StackPanel Grid.Column="0"
                             VerticalAlignment="Center"
-                            Margin="0,0,14,0">
+                            Margin="0,0,10,0">
                     <TextBlock Text="Laser Drilling"
                                Foreground="{DynamicResource TextPrimaryBrush}"
-                               FontSize="30"
+                               FontSize="23"
                                FontWeight="SemiBold" />
                     <TextBlock Text="{Binding SoftwareVersion, Mode=OneTime}"
-                               Margin="0,4,0,0"
+                               Margin="0,1,0,0"
                                Foreground="{DynamicResource TextSecondaryBrush}"
-                               FontSize="15" />
+                               FontSize="11" />
                 </StackPanel>
 
                 <ItemsControl Grid.Column="1"
                               ItemsSource="{Binding HeaderContextStatusItems}"
-                              ItemTemplate="{StaticResource HeaderStatusItemTemplate}"
-                              Margin="0,0,12,0"
-                              VerticalAlignment="Stretch">
+                              ItemTemplate="{StaticResource HeaderContextStatusItemTemplate}"
+                              Margin="0,0,8,0"
+                              VerticalAlignment="Center">
                     <ItemsControl.ItemsPanel>
                         <ItemsPanelTemplate>
                             <StackPanel Orientation="Horizontal" />
@@ -228,9 +254,10 @@
 
                 <ItemsControl Grid.Column="2"
                               ItemsSource="{Binding HeaderCommunicationStatusItems}"
-                              ItemTemplate="{StaticResource HeaderStatusItemTemplate}"
-                              Margin="10,0"
-                              HorizontalAlignment="Right">
+                              ItemTemplate="{StaticResource HeaderCommunicationStatusItemTemplate}"
+                              Margin="6,0"
+                              HorizontalAlignment="Right"
+                              VerticalAlignment="Center">
                     <ItemsControl.ItemsPanel>
                         <ItemsPanelTemplate>
                             <StackPanel Orientation="Horizontal" />
@@ -245,23 +272,24 @@
                             menu:CButtonCommandBehavior.Command="{Binding ToggleThemeCommand}"
                             Style="{StaticResource ThemeToggleButton}"
                             HorizontalAlignment="Right"
-                            Margin="0,0,0,5"
+                            Margin="0,0,0,2"
                             ToolTip="{Binding ThemeModeText}" />
-                    <TextBlock Text="{Binding CurrentDateText}"
-                               HorizontalAlignment="Right"
-                               Foreground="{DynamicResource TextPrimaryBrush}"
-                               FontSize="16" />
-                    <TextBlock Text="{Binding CurrentTimeText}"
-                               HorizontalAlignment="Right"
-                               Foreground="{DynamicResource TextPrimaryBrush}"
-                               FontSize="15" />
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <TextBlock Text="{Binding CurrentDateText}"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   FontSize="11" />
+                        <TextBlock Text="{Binding CurrentTimeText}"
+                                   Margin="7,0,0,0"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   FontSize="11" />
+                    </StackPanel>
                 </StackPanel>
             </Grid>
         </Border>
 
         <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="190" />
+                <ColumnDefinition Width="120" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
@@ -269,7 +297,7 @@
                     Background="{DynamicResource SideBarBackgroundBrush}"
                     BorderBrush="{DynamicResource HeaderBorderBrush}"
                     BorderThickness="0,0,1,0"
-                    Padding="12,12,12,18">
+                    Padding="8,12,8,18">
                 <DockPanel>
                     <Button x:Name="StageSimulationButton" DockPanel.Dock="Bottom"
                             Visibility="{Binding MelsecSimulatorVisibility}"
@@ -332,7 +360,6 @@
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="4" />
-                                            <ColumnDefinition Width="36" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
                                         <Border>
@@ -347,23 +374,10 @@
                                                 </Style>
                                             </Border.Style>
                                         </Border>
-                                        <Viewbox Width="22"
-                                                 Height="22"
-                                                 Grid.Column="1"
-                                                 HorizontalAlignment="Left"
-                                                 VerticalAlignment="Center"
-                                                 Margin="11,0,0,0">
-                                            <Path Data="{Binding IconGeometry}"
-                                                  Stroke="{Binding RelativeSource={RelativeSource AncestorType=ListBoxItem}, Path=Foreground}"
-                                                  StrokeThickness="1.9"
-                                                  StrokeStartLineCap="Round"
-                                                  StrokeEndLineCap="Round"
-                                                  StrokeLineJoin="Round"
-                                                  Fill="Transparent" />
-                                        </Viewbox>
-                                        <TextBlock Grid.Column="2"
+                                        <TextBlock Grid.Column="0"
+                                                   Grid.ColumnSpan="2"
                                                    Text="{Binding Name}"
-                                                   Margin="10,0,0,0"
+                                                   HorizontalAlignment="Center"
                                                    VerticalAlignment="Center"
                                                    Foreground="{Binding RelativeSource={RelativeSource AncestorType=ListBoxItem}, Path=Foreground}"
                                                    FontSize="14"

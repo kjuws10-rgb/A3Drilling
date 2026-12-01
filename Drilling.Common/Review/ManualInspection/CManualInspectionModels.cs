@@ -125,6 +125,7 @@ public sealed record ST_MANUAL_POINT(
 public enum EN_MANUAL_CANDIDATE_STATE { Draft, Validated, Invalid, Applying, Applied }
 public enum EN_MANUAL_OPERATION_KIND { Move, Measure, MoveMeasure, Flying, MeasureAndCorrect }
 public enum EN_MANUAL_OPERATION_STATE { Running, Completed, Stopped, Error, CorrectionBlocked }
+public enum EN_MANUAL_RESULT_OFFSET_MODE { Replace, Accumulate }
 
 public sealed record ST_MANUAL_CANDIDATE_ROW(
     string Key, string OffsetKey, int CellNo, int HeadNo, int ShotNo, int BeamNo,

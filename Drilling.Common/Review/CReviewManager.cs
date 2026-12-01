@@ -1,5 +1,6 @@
 namespace Drilling.Common.Review
 {
+    using Drilling.Common.Review.ManualInspection;
     using Drilling.Common.Recipe;
     using System.Text;
     using Drilling.Common.Managers;
@@ -1578,12 +1579,17 @@ namespace Drilling.Common.Review
             CancellationToken cancellationToken = default)
         {
             var normalizedRecipe = recipeId.Trim();
-            var normalizedType = resultType.Trim().ToUpperInvariant();
+            var normalizedType = CReviewResultCategory.Normalize(resultType);
+            var category = CReviewResultCategory.Manual(normalizedType) ?? normalizedType;
+            var useLegacyRunType = normalizedType is "ONE_SHOT" or "ONE_LINE";
             var catalog = await reviewResultFile.ListCorrectionResults(cancellationToken).ConfigureAwait(false);
             var latest = catalog.FirstOrDefault(item =>
                 item.Source.Equals("MANUAL", StringComparison.OrdinalIgnoreCase)
                 && item.RecipeId.Equals(normalizedRecipe, StringComparison.OrdinalIgnoreCase)
-                && item.ResultType.Equals(normalizedType, StringComparison.OrdinalIgnoreCase));
+                && string.Equals(CReviewResultCategory.Manual(item.ResultType) ?? item.ResultType, category, StringComparison.OrdinalIgnoreCase)
+                && (!useLegacyRunType
+                    || item.RunType.Equals(normalizedType, StringComparison.OrdinalIgnoreCase)
+                    || item.ResultType.Equals(normalizedType, StringComparison.OrdinalIgnoreCase)));
             return latest is null
                 ? null
                 : await reviewResultFile.Load(latest.FilePath, cancellationToken).ConfigureAwait(false);
@@ -2539,6 +2545,9 @@ namespace Drilling.Common.Review
         }
 
         private int GetReviewStageDeviceNo() => interfaceManager.Melsec.Map.FirstOrDefault(row => row.Id.Equals("MOTOR_STAGE_Y_CUR_POS", StringComparison.OrdinalIgnoreCase))?.DeviceNo ?? interfaceManager.GetInterfaceList(EN_EQP_MODULE.Melsec).FirstOrDefault()?.Number ?? 0;
+        public (bool Stage, bool Vision) ReadReviewSimulationModes() =>
+            (IsReviewDeviceSimulation(EN_EQP_MODULE.Melsec, GetReviewStageDeviceNo()), IsReviewSimulation());
+
         private bool IsReviewDeviceSimulation(EN_EQP_MODULE module, int number)
         {
             // Use this device's effective mode even before it connects. Other devices must not change it.
@@ -3631,60 +3640,17 @@ namespace Drilling.Common.Review
                 throw new InvalidOperationException("중복된 검사 Shot이 있습니다.");
             if (measurements.Concat(targets).Any(point => !double.IsFinite(point.DesignX) || !double.IsFinite(point.DesignY)) || measurements.Any(point => !double.IsFinite(point.ErrorX) || !double.IsFinite(point.ErrorY)))
                 throw new InvalidOperationException("Shot 좌표 또는 검사 결과가 올바르지 않습니다.");
-            var columns = measurements.GroupBy(FineOffsetColumnKey).ToDictionary(group => group.Key, group => group.OrderBy(point => point.DesignY).ToArray());
-            var result = new List<ST_FINE_OFFSET_DELTA>();
-            foreach (var column in targets.GroupBy(FineOffsetColumnKey))
+            var targetInputs = targets.Select(point => new ST_FINE_INTERPOLATION_POINT<ST_REVIEW_PLAN_POINT>(
+                point, point.CellNo, point.DesignX, point.DesignY, 0, 0)).ToArray();
+            var measurementInputs = measurements.Select(point =>
             {
-                // Masking/CHESS may leave a column without any inspected Shot. Preserve that column's saved values.
-                if (!columns.TryGetValue(column.Key, out var anchors))
-                    continue;
-                if (anchors.Select(point => Math.Round(point.DesignY, 6)).Distinct().Count() != anchors.Length)
-                    throw new InvalidOperationException($"Cell{column.Key.Cell:00}의 같은 열/Y에 중복 검사 결과가 있습니다.");
-                var values = anchors.Select(point => CReviewManager.VisionErrorToStageOffset(point.ErrorX, point.ErrorY, flip)).ToArray();
-                var xs = values.Select(value => value.X).ToArray();
-                var ys = values.Select(value => value.Y).ToArray();
-                foreach (var shot in column)
-                {
-                    var x = InterpolateFineOffsetColumn(anchors, xs, shot.DesignY);
-                    var y = InterpolateFineOffsetColumn(anchors, ys, shot.DesignY);
-                    if (!double.IsFinite(x) || !double.IsFinite(y))
-                        throw new InvalidOperationException("FINE 보간 결과가 올바르지 않습니다.");
-                    result.Add(new(shot, x, y));
-                }
-            }
-
-            if (result.Count == 0)
-                throw new InvalidOperationException("적용할 Shot이 없습니다.");
-            return result;
-        }
-
-        private static (int Cell, double X) FineOffsetColumnKey(ST_REVIEW_PLAN_POINT point) => (point.CellNo, Math.Round(point.DesignX, 6));
-        private static double InterpolateFineOffsetColumn(ST_REVIEW_PLAN_POINT[] anchors, double[] values, double y)
-        {
-            if (anchors.Length == 1)
-                return values[0];
-            var origin = anchors[0].DesignY;
-            var range = anchors[^1].DesignY - origin;
-            var at = (y - origin) / range;
-            var sum = 0.0;
-            // At most seven anchors. Normalize Y and retain full precision until the accumulated value is saved.
-            for (var i = 0; i < anchors.Length; i++)
-            {
-                if (Math.Abs(y - anchors[i].DesignY) < 1e-9)
-                    return values[i];
-                var node = (anchors[i].DesignY - origin) / range;
-                var basis = 1.0;
-                for (var j = 0; j < anchors.Length; j++)
-                    if (i != j)
-                    {
-                        var other = (anchors[j].DesignY - origin) / range;
-                        basis *= (at - other) / (node - other);
-                    }
-
-                sum += basis * values[i];
-            }
-
-            return sum;
+                var converted = VisionErrorToStageOffset(point.ErrorX, point.ErrorY, flip);
+                return new ST_FINE_INTERPOLATION_POINT<ST_REVIEW_PLAN_POINT>(
+                    point, point.CellNo, point.DesignX, point.DesignY, converted.X, converted.Y);
+            }).ToArray();
+            return CFineOffsetInterpolator.Calculate(targetInputs, measurementInputs)
+                .Select(value => new ST_FINE_OFFSET_DELTA(value.Value, value.X, value.Y))
+                .ToArray();
         }
 #endregion
 
@@ -4271,6 +4237,8 @@ namespace Drilling.Common.Review
         public int GroupRow { get; init; } = -1;
         public double? DesignX { get; init; }
         public double? DesignY { get; init; }
+        public bool DesignXStoredAtMicrometerPrecision { get; init; }
+        public bool DesignYStoredAtMicrometerPrecision { get; init; }
         public string ResultSource { get; init; } = "";
         public int? VisionResultCode { get; init; }
         public string NgReason { get; init; } = "";
@@ -4308,7 +4276,12 @@ namespace Drilling.Common.Review
         double RawResultY,
         double ResultX,
         double ResultY,
-        string Judge);
+        string Judge)
+    {
+        public string? NgReason { get; init; }
+        public bool? IsStageSimulation { get; init; }
+        public bool? IsVisionSimulation { get; init; }
+    }
 
     public sealed record ST_REVIEW_RESULT_EDIT_UPDATE(
         int CellNo,
@@ -4318,6 +4291,9 @@ namespace Drilling.Common.Review
         double ResultX,
         double ResultY,
         string Judge);
+
+    public sealed record ST_REVIEW_RESULT_JUDGE_UPDATE(
+        int CellNo, string ShotKey, string ShotName, int SourceBeamNo, string Judge);
 
     public interface IReviewResultFile
     {
@@ -4354,6 +4330,7 @@ namespace Drilling.Common.Review
         public virtual Task<string> SaveBeamInspection(ST_BEAM_INSPECTION_SNAPSHOT result, string glassId, DateTimeOffset savedAt, CancellationToken cancellationToken = default) => throw new NotSupportedException("Beam Inspection 결과 저장이 구현되지 않았습니다.");
         public virtual Task<string> SaveReinspectionRevision(ST_REVIEW_RESULT_FILE_DATA source, IReadOnlyList<ST_REVIEW_REINSPECTION_UPDATE> updates, DateTimeOffset savedAt, CancellationToken cancellationToken = default) => throw new NotSupportedException("재검사 결과 저장이 구현되지 않았습니다.");
         public virtual Task<string> SaveEditedRevision(ST_REVIEW_RESULT_FILE_DATA source, IReadOnlyList<ST_REVIEW_RESULT_EDIT_UPDATE> updates, DateTimeOffset savedAt, CancellationToken cancellationToken = default) => throw new NotSupportedException("검사 결과 수정 저장이 구현되지 않았습니다.");
+        public virtual Task<string> SaveJudgeRevision(ST_REVIEW_RESULT_FILE_DATA source, IReadOnlyList<ST_REVIEW_RESULT_JUDGE_UPDATE> updates, DateTimeOffset savedAt, CancellationToken cancellationToken = default) => throw new NotSupportedException("검사 판정 수정 저장이 구현되지 않았습니다.");
         public abstract string RootPath { get; }
         public virtual IReadOnlyList<string> SearchRootPaths => [RootPath];
         public virtual string? LastSavedPath => null;

@@ -529,67 +529,10 @@
                 Margin="0,0,0,8">
             <Grid>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
 
-                <TextBlock Text="INSPECTION MODE"
-                           Style="{StaticResource ReviewLabelText}"
-                           VerticalAlignment="Center"
-                           Margin="0,0,14,0" />
-
-                <StackPanel Grid.Column="1" Orientation="Horizontal">
-                    <Button Content="ALL SHOT"
-                            Style="{StaticResource ReviewModeChoiceButton}"
-                            Command="{Binding CurrentScreen.Review.SelectModeCommand}"
-                            CommandParameter="ALL SHOT"
-                            Tag="{Binding CurrentScreen.Review.IsAllShotReviewMode}" />
-                    <Button Content="ONE SHOT"
-                            Style="{StaticResource ReviewModeChoiceButton}"
-                            Command="{Binding CurrentScreen.Review.SelectModeCommand}"
-                            CommandParameter="ONE SHOT"
-                            Tag="{Binding CurrentScreen.Review.IsOneShotReviewMode}" />
-                    <Button Content="ONE LINE"
-                            Style="{StaticResource ReviewModeChoiceButton}"
-                            Command="{Binding CurrentScreen.Review.SelectModeCommand}"
-                            CommandParameter="ONE LINE"
-                            Tag="{Binding CurrentScreen.Review.IsOneLineReviewMode}" />
-                    <Button Content="BEAM INSPECTION"
-                            MinWidth="154"
-                            Style="{StaticResource ReviewModeChoiceButton}"
-                            Command="{Binding CurrentScreen.Review.SelectModeCommand}"
-                            CommandParameter="BEAM INSPECTION"
-                            Tag="{Binding CurrentScreen.Review.IsBeamInspectionMode}" />
-                </StackPanel>
-
-                <Border Grid.Column="2"
-                        Width="1"
-                        Height="30"
-                        Margin="10,0"
-                        VerticalAlignment="Center"
-                        Background="{DynamicResource PanelBorderBrush}" />
-
-                <StackPanel Grid.Column="3" Orientation="Horizontal">
-                    <Button Content="ROUGH"
-                            MinWidth="116"
-                            Style="{StaticResource ReviewModeChoiceButton}"
-                            Command="{Binding CurrentScreen.Review.SelectModeCommand}"
-                            CommandParameter="ROUGH"
-                            Tag="{Binding CurrentScreen.Review.IsRoughInspectionMode}" />
-                    <Button Content="FINE"
-                            MinWidth="116"
-                            Margin="0"
-                            Style="{StaticResource ReviewModeChoiceButton}"
-                            Command="{Binding CurrentScreen.Review.SelectModeCommand}"
-                            CommandParameter="FINE"
-                            Tag="{Binding CurrentScreen.Review.IsFineInspectionMode}" />
-                </StackPanel>
-
-                <StackPanel Grid.Column="4"
-                            Orientation="Horizontal"
+                <StackPanel Orientation="Horizontal"
                             HorizontalAlignment="Right"
                             VerticalAlignment="Center">
                     <Button Content="RUN"
@@ -2132,13 +2075,6 @@
             </Grid>
             </Grid>
 
-            <views:CSimpleCorrectionView x:Name="RoughInspectionRunWorkspace"
-                DataContext="{Binding CurrentScreen.Correction.Rough}"
-                Visibility="{Binding DataContext.CurrentScreen.Review.IsRoughInspectionMode, RelativeSource={RelativeSource AncestorType=views:CReviewView}, Converter={StaticResource BooleanToVisibilityConverter}}" />
-
-            <views:CFineCorrectionView x:Name="FineInspectionRunWorkspace"
-                DataContext="{Binding CurrentScreen.Correction.Fine}"
-                Visibility="{Binding DataContext.CurrentScreen.Review.IsFineInspectionMode, RelativeSource={RelativeSource AncestorType=views:CReviewView}, Converter={StaticResource BooleanToVisibilityConverter}}" />
         </Grid>
 
         <views:CReviewDataView x:Name="InspectionResultWorkspace"

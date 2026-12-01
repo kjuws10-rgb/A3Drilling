@@ -366,10 +366,11 @@ namespace Drilling.UI.Menu.Menus
                         recipe.Key,
                         "RECIPE",
                         $"{recipe.Count():N0}",
-                        new[] { "ALL_SHOT", "ONE_SHOT", "ONE_LINE", "BEAM_INSPECTION", "ROUGH", "FINE" }
+                        CReviewResultCategory.ManualTypes
                             .Select(type =>
                             {
-                                var typeResults = recipe.Where(result => result.ResultType.Equals(type, StringComparison.OrdinalIgnoreCase)).OrderByDescending(result => result.SavedAt).ToArray();
+                                var typeResults = recipe.Where(result => CReviewResultCategory.Manual(result.ResultType) == type)
+                                    .OrderByDescending(result => result.SavedAt).ToArray();
                                 return new ST_REVIEW_RESULT_TREE_NODE(type.Replace('_', ' '), "TYPE", $"{typeResults.Length:N0}", typeResults.Select(CreateResultNode).ToArray(), null, false);
                             })
                             .ToArray(),
@@ -498,7 +499,7 @@ namespace Drilling.UI.Menu.Menus
                 }
 
                 return result.Source.Equals("MANUAL", StringComparison.OrdinalIgnoreCase)
-                    && result.ResultType.Equals(inspectionResultType, StringComparison.OrdinalIgnoreCase);
+                    && CReviewResultCategory.Manual(result.ResultType) == inspectionResultType;
             }
 
             private static string InspectionResultDisplayName(string resultType)
@@ -510,19 +511,12 @@ namespace Drilling.UI.Menu.Menus
 
             private static string NormalizeInspectionResultType(string? resultType)
             {
-                var normalized = (resultType ?? "ALL_SHOT")
-                    .Trim()
-                    .Replace('-', '_')
-                    .Replace(' ', '_')
-                    .ToUpperInvariant();
-                return normalized is "ALL_SHOT" or "ONE_SHOT" or "ONE_LINE" or "BEAM_INSPECTION" or "ROUGH" or "FINE"
-                    ? normalized
-                    : "ALL_SHOT";
+                return CReviewResultCategory.Manual(resultType) ?? "ALL_SHOT";
             }
 
             private static bool IsInspectionOffsetResultType(string? resultType)
             {
-                return NormalizeInspectionResultType(resultType) is "ALL_SHOT" or "ONE_SHOT" or "ONE_LINE" or "ROUGH" or "FINE";
+                return NormalizeInspectionResultType(resultType) is "ALL_SHOT" or "SELECT" or "ROUGH" or "FINE";
             }
 
             private static ST_REVIEW_RESULT_TREE_NODE CreateResultNode(ST_REVIEW_RESULT_CATALOG_ITEM result)

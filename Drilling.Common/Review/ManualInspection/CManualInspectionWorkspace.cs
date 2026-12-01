@@ -371,6 +371,14 @@ public sealed class CManualInspectionWorkspace
         return PreviewBulkCorrectionCore(population,ActiveInitializedOffsetKeys.ToHashSet(StringComparer.Ordinal),true);
     }
 
+    public ST_MANUAL_BULK_PREVIEW PreviewResultRecalculation(IEnumerable<string>? keys,
+        EN_MANUAL_RESULT_OFFSET_MODE mode)
+    {
+        RequireLoaded();var population=keys is null?_points.Values.ToArray():Select(keys,false).Select(GetPoint).ToArray();
+        return PreviewBulkCorrectionCore(population,ActiveInitializedOffsetKeys.ToHashSet(StringComparer.Ordinal),true,
+            replaceCurrent:mode==EN_MANUAL_RESULT_OFFSET_MODE.Replace);
+    }
+
     public IReadOnlyDictionary<int,ST_MANUAL_BULK_PREVIEW> PreviewMeasurementReplacementByCell()
     {
         RequireLoaded();var initialized=ActiveInitializedOffsetKeys.ToHashSet(StringComparer.Ordinal);
@@ -386,7 +394,8 @@ public sealed class CManualInspectionWorkspace
             group=>PreviewBulkCorrectionCore(group.ToArray(),initialized));
     }
 
-    private ST_MANUAL_BULK_PREVIEW PreviewBulkCorrectionCore(IReadOnlyList<ST_MANUAL_POINT> population,IReadOnlySet<string> initialized,bool measurementReplacement=false)
+    private ST_MANUAL_BULK_PREVIEW PreviewBulkCorrectionCore(IReadOnlyList<ST_MANUAL_POINT> population,IReadOnlySet<string> initialized,
+        bool measurementReplacement=false,bool replaceCurrent=false)
     {
         var keys=new List<string>();
         var masked=0;var ng=0;var missing=0;var consumed=0;var unchanged=0;var invalid=0;var manual=0;var numeric=0;
@@ -401,20 +410,25 @@ public sealed class CManualInspectionWorkspace
             if(isManual)
             {
                 try { var value=(measurementReplacement?ResolveMeasurementReferenceValue(point.Key):ResolveReferenceValue(point.Key)).Final;
-                    final=measurementReplacement?Add(_active[point.Key],value):value; }
+                    final=measurementReplacement?(replaceCurrent?value:Add(_active[point.Key],value)):value; }
                 catch(InvalidOperationException) { invalid++;continue; }
-                if(measurementReplacement&&(WasConsumed(point.Key,MeasurementReplacementToken(point))
+                if(measurementReplacement&&!replaceCurrent&&(WasConsumed(point.Key,MeasurementReplacementToken(point))
                     ||WasLegacyManualValueApplied(point,new(point.ErrorXUm!.Value,point.ErrorYUm!.Value)))){consumed++;continue;}
                 if(point.HasAppliedOffsetEvidence && !initialized.Contains(point.OffsetKey) && Equal(QuantizeForOffsetFile(final),QuantizeForOffsetFile(_active[point.Key]))) { unchanged++;continue; }
             }
             else
             {
-                if(!point.IsDirectMeasurement || !point.HasFiniteError) { missing++;continue; }
+                if(!point.IsDirectMeasurement || !point.HasFiniteError)
+                {
+                    if(point.Source=="IMPORTED"&&point.HasFiniteError&&point.AdoptedFileMeasurement is null)invalid++;
+                    else missing++;
+                    continue;
+                }
                 try { RequireMeasurementLineage(point); }
                 catch(InvalidOperationException) { invalid++;continue; }
-                if(WasConsumed(point.Key,MeasurementToken(point))) { consumed++;continue; }
+                if(!replaceCurrent&&WasConsumed(point.Key,MeasurementToken(point))) { consumed++;continue; }
                 var error=new ST_MANUAL_OFFSET(point.ErrorXUm!.Value,point.ErrorYUm!.Value);
-                final=Add(_active[point.Key],error);
+                final=replaceCurrent?error:Add(_active[point.Key],error);
             }
             var stored=final.IsFinite?QuantizeForOffsetFile(final):final;
             if(!stored.IsFinite || Magnitude(Subtract(final,_active[point.Key]))>Limits!.MaxDeltaUm || Magnitude(final)>Limits.MaxTotalUm
@@ -434,7 +448,8 @@ public sealed class CManualInspectionWorkspace
     {
         GuardCorrection();GuardNoOffsetEdit();
         var preview=PreviewBulkCorrection(keys);
-        if(preview.Keys.Count==0) throw new InvalidOperationException("일괄 보정할 새 OK 측정/대표 결과가 없습니다. NG·미측정·초기화·이미 적용된 결과는 제외합니다.");
+        if(preview.Keys.Count==0) throw new InvalidOperationException(
+            $"일괄 보정할 새 OK 측정/대표 결과가 없습니다. NG {preview.ExcludedNg:N0} / 미측정 {preview.ExcludedUnmeasured:N0} / 장치 모드·출처 불일치 {preview.ExcludedInvalid:N0} / 수치한계 {preview.ExcludedNumeric:N0} / 이미 누적됨 {preview.ExcludedConsumed:N0} / 동일값 {preview.ExcludedUnchanged:N0}점 제외");
         return BuildDirectCandidate(preview.Keys);
     }
 
@@ -491,6 +506,93 @@ public sealed class CManualInspectionWorkspace
         Log("MEASUREMENT_REPLACEMENT","현재 B에 직접/대표 측정편차를 한 번 반영");return Candidate;
     }
 
+    /// <summary>
+    /// 현재 Cell의 유효한 검사 편차를 절대 보정값으로 교체하거나 현재 보정값에 한 번 누적한다.
+    /// 다른 Cell과 결과 원본은 유지하며, 같은 Cell/Shot을 공유하는 Beam은 동일한 저장값을 사용한다.
+    /// </summary>
+    public ST_MANUAL_CANDIDATE BuildResultRecalculationCandidate(int cellNo,IEnumerable<string> keys,
+        EN_MANUAL_RESULT_OFFSET_MODE mode)
+    {
+        GuardCorrection();GuardNoOffsetEdit();var selected=Select(keys,true);
+        if(cellNo<=0||selected.Length==0)throw new InvalidOperationException("재계산할 현재 Cell과 OK 검사 결과를 선택하세요.");
+        if(selected.Select(GetPoint).Any(point=>point.CellNo!=cellNo))
+            throw new InvalidOperationException("한 Cell의 검사 결과만 보정값으로 재계산할 수 있습니다.");
+        var preview=PreviewResultRecalculation(selected,mode);
+        if(preview.Keys.Count!=selected.Length)
+            throw new InvalidOperationException($"재계산 대상이 바뀌었습니다. NG {preview.ExcludedNg:N0} / 미측정 {preview.ExcludedUnmeasured:N0} / 장치 모드·출처 불일치 {preview.ExcludedInvalid:N0} / 이미 누적됨 {preview.ExcludedConsumed:N0} / 동일값 {preview.ExcludedUnchanged:N0} / 수치 제한 {preview.ExcludedNumeric:N0}점 제외");
+        var finalByOffset=new Dictionary<string,ST_MANUAL_OFFSET>(StringComparer.Ordinal);
+        foreach(var key in selected)
+        {
+            var point=GetPoint(key);var deviation=ResolveMeasurementReferenceValue(key).Final;
+            var final=mode==EN_MANUAL_RESULT_OFFSET_MODE.Accumulate?Add(_active[key],deviation):deviation;
+            if(!final.IsFinite)throw new InvalidOperationException($"{key}: 재계산한 보정값이 유효한 숫자가 아닙니다.");
+            if(finalByOffset.TryGetValue(point.OffsetKey,out var other)&&!Equal(other,final))
+                throw new InvalidOperationException($"{point.OffsetKey}: 같은 Shot의 Beam별 검사 결과가 달라 하나의 보정값으로 저장할 수 없습니다.");
+            finalByOffset[point.OffsetKey]=final;
+        }
+        var affected=finalByOffset.Keys.ToHashSet(StringComparer.Ordinal);
+        var values=_points.Values.ToDictionary(point=>point.Key,
+            point=>finalByOffset.GetValueOrDefault(point.OffsetKey,_active[point.Key]),StringComparer.Ordinal);
+        var initialized=ActiveInitializedOffsetKeys.Where(key=>!affected.Contains(key)).ToHashSet(StringComparer.Ordinal);
+        var accumulate=mode==EN_MANUAL_RESULT_OFFSET_MODE.Accumulate;
+        return BuildScopedOffsetReplacementCandidate(cellNo,values,initialized,
+            accumulate?"검사 결과로 보정값 재계산 및 누적 · 현재 보정값 + 검사 편차":"검사 결과로 보정값 재계산 및 갱신 · 검사 편차로 교체",
+            false,accumulate?"RESULT_ACCUMULATE":"RESULT_REPLACE",affected);
+    }
+
+    /// <summary>
+    /// 원래 Fine 검사 Line의 결과만 기준점으로 사용해 현재 Cell 전체를 보간한다.
+    /// 원래 Line 밖에서 새로 검사한 Shot은 이 경로에 넣지 않으며 별도의 1:1 재계산으로 처리한다.
+    /// </summary>
+    public ST_MANUAL_CANDIDATE BuildFineResultRecalculationCandidate(int cellNo,IEnumerable<string> originalFineKeys,
+        EN_MANUAL_RESULT_OFFSET_MODE mode)
+    {
+        GuardCorrection();GuardNoOffsetEdit();
+        if(cellNo<=0)throw new InvalidOperationException("Fine 보정값을 재계산할 현재 Cell을 먼저 선택하세요.");
+        var selected=Select(originalFineKeys,false).Select(GetPoint).Where(point=>point.CellNo==cellNo).ToArray();
+        if(selected.Length==0)throw new InvalidOperationException("현재 Cell에서 원래 Fine 검사 Line의 결과를 찾지 못했습니다.");
+
+        var anchors=new List<ST_FINE_INTERPOLATION_POINT<ST_MANUAL_POINT>>();
+        foreach(var group in selected.GroupBy(point=>point.OffsetKey,StringComparer.Ordinal))
+        {
+            var points=group.ToArray();
+            if(points.Any(point=>point.Masked||point.Judge!="OK"||point.IsMeasurementOffsetInitialized||point.IsMeasurementStateCleared))
+                throw new InvalidOperationException($"{group.Key}: 원래 Fine 검사 Line의 결과가 모두 OK 상태여야 전체 보간할 수 있습니다.");
+            var values=points.Select(point=>ResolveMeasurementReferenceValue(point.Key).Final).ToArray();
+            if(values.Any(value=>!value.IsFinite)||values.Skip(1).Any(value=>!Equal(value,values[0])))
+                throw new InvalidOperationException($"{group.Key}: 같은 Shot의 Fine 검사 결과가 서로 달라 보간할 수 없습니다.");
+            if(mode==EN_MANUAL_RESULT_OFFSET_MODE.Accumulate&&points.Any(point=>
+                MeasurementToken(point) is var token&&token.Length>0&&WasConsumed(point.Key,token)
+                ||point.HasFiniteError&&WasLegacyManualValueApplied(point,new(point.ErrorXUm!.Value,point.ErrorYUm!.Value))))
+                throw new InvalidOperationException($"{group.Key}: 같은 Fine 검사 결과는 보정값에 다시 누적할 수 없습니다.");
+            var point=points[0];var value=values[0];
+            anchors.Add(new(point,point.CellNo,point.XMm,point.YMm,value.XUm,value.YUm));
+        }
+
+        var targets=_points.Values.Where(point=>point.CellNo==cellNo&&!point.Masked)
+            .GroupBy(point=>point.OffsetKey,StringComparer.Ordinal).Select(group=>group.First())
+            .Select(point=>new ST_FINE_INTERPOLATION_POINT<ST_MANUAL_POINT>(point,point.CellNo,point.XMm,point.YMm,0,0)).ToArray();
+        var projected=CFineOffsetInterpolator.Calculate(targets,anchors);
+        var finalByOffset=new Dictionary<string,ST_MANUAL_OFFSET>(StringComparer.Ordinal);
+        foreach(var value in projected)
+        {
+            var deviation=new ST_MANUAL_OFFSET(value.X,value.Y);
+            var final=mode==EN_MANUAL_RESULT_OFFSET_MODE.Accumulate?Add(_active[value.Value.Key],deviation):deviation;
+            if(!final.IsFinite)throw new InvalidOperationException($"{value.Value.OffsetKey}: Fine 보간 보정값이 유효한 숫자가 아닙니다.");
+            finalByOffset[value.Value.OffsetKey]=final;
+        }
+        var affected=finalByOffset.Keys.ToHashSet(StringComparer.Ordinal);
+        var valuesByPoint=_points.Values.ToDictionary(point=>point.Key,
+            point=>finalByOffset.GetValueOrDefault(point.OffsetKey,_active[point.Key]),StringComparer.Ordinal);
+        var initialized=ActiveInitializedOffsetKeys.Where(key=>!affected.Contains(key)).ToHashSet(StringComparer.Ordinal);
+        var accumulate=mode==EN_MANUAL_RESULT_OFFSET_MODE.Accumulate;
+        return BuildScopedOffsetReplacementCandidate(cellNo,valuesByPoint,initialized,
+            accumulate
+                ?$"Fine 원본 Line {anchors.Count:N0}점 보간 후 보정값 누적 · 현재 보정값 + 보간 편차"
+                :$"Fine 원본 Line {anchors.Count:N0}점 보간 후 보정값 갱신 · 보간 편차로 교체",
+            false,accumulate?"RESULT_FINE_ACCUMULATE":"RESULT_FINE_REPLACE",affected);
+    }
+
     /// <summary>Prepare a whole-model absolute Review map; no active value, raw packet or file is changed.</summary>
     public ST_MANUAL_CANDIDATE BuildOffsetReplacementCandidate(
         IReadOnlyDictionary<string, ST_MANUAL_OFFSET> values, string reason, bool initializeAllReviewRows,
@@ -524,11 +626,15 @@ public sealed class CManualInspectionWorkspace
         return Candidate;
     }
 
-    /// <summary>Stage only one Cell from a complete imported map or a Cell Init; all other states are retained.</summary>
+    /// <summary>Stage one Cell from a complete absolute map, manual edit, or Cell Init; all other states are retained.</summary>
     public ST_MANUAL_CANDIDATE BuildScopedOffsetReplacementCandidate(int cellNo,IReadOnlyDictionary<string,ST_MANUAL_OFFSET> imported,
-        IReadOnlySet<string> importedInitialized,string reason,bool initialize=false)
+        IReadOnlySet<string> importedInitialized,string reason,bool initialize=false,string editSource="OFFSET_FILE",
+        IReadOnlySet<string>? explicitlyEditedOffsetKeys=null)
     {
         GuardCorrection();GuardNoOffsetEdit();
+        if(!initialize&&editSource is not ("OFFSET_FILE" or "OFFSET_EDIT" or "RESULT_REPLACE" or "RESULT_ACCUMULATE"
+            or "RESULT_FINE_REPLACE" or "RESULT_FINE_ACCUMULATE"))
+            throw new InvalidOperationException("지원하지 않는 Offset 편집 출처입니다.");
         var inside=_points.Values.Where(p=>p.CellNo==cellNo).Select(p=>p.OffsetKey).ToHashSet(StringComparer.Ordinal);
         if(cellNo<=0||inside.Count==0)throw new InvalidOperationException("작업할 현재 Cell 하나를 먼저 선택하세요.");
         if(imported.Count!=_points.Count||_points.Keys.Any(key=>!imported.ContainsKey(key)))throw new InvalidOperationException("가져온 Offset의 전체 위치를 확인할 수 없습니다.");
@@ -537,7 +643,8 @@ public sealed class CManualInspectionWorkspace
         initialized.UnionWith(initialize?inside:importedInitialized.Where(inside.Contains));
         var candidate=BuildOffsetReplacementCandidate(values,reason,false,initialized);
         Candidate=candidate with{ReplacementCellNo=cellNo,InitializationOffsetKeys=initialize?inside.ToArray():[],InitializationCellNos=initialize?[cellNo]:[],
-            Rows=ReadOnly(candidate.Rows.Select(r=>r with{Source=r.CellNo!=cellNo?"OFFSET_KEEP":initialize?"OFFSET_INIT":"OFFSET_FILE"}).ToArray())};
+            Rows=ReadOnly(candidate.Rows.Select(r=>r with{Source=r.CellNo!=cellNo?"OFFSET_KEEP":initialize?"OFFSET_INIT"
+                :editSource!="OFFSET_FILE"&&explicitlyEditedOffsetKeys?.Contains(r.OffsetKey)!=true?"OFFSET_KEEP":editSource}).ToArray())};
         return Candidate;
     }
 
@@ -872,6 +979,13 @@ public sealed class CManualInspectionWorkspace
         if(candidate.InitializationCellNos.Any(cell=>!_points.Values.Any(p=>p.CellNo==cell)
             || _points.Values.Any(p=>p.CellNo==cell && !initialization.Contains(p.OffsetKey))))
             errors.Add("Cell 초기화 범위와 실제 후보가 일치하지 않습니다.");
+        var replacementSources=candidate.IsOffsetReplacement&&!candidate.IsMeasurementOffsetInitialization
+            ?candidate.Rows.Where(row=>(candidate.ReplacementCellNo is not int cell||row.CellNo==cell)&&row.Source!="OFFSET_KEEP")
+                .Select(row=>row.Source).Distinct(StringComparer.Ordinal).ToArray()
+            :[];
+        var replacementSourceValid=replacementSources.Length<=1
+            &&(replacementSources.Length==0||replacementSources[0] is "OFFSET_FILE" or "OFFSET_EDIT" or "RESULT_REPLACE" or "RESULT_ACCUMULATE"
+                or "RESULT_FINE_REPLACE" or "RESULT_FINE_ACCUMULATE");
         foreach (var row in candidate.Rows)
         {
             if (!seen.Add(row.Key)) { errors.Add($"{row.Key}: 후보 Key가 중복됐습니다."); continue; }
@@ -884,10 +998,14 @@ public sealed class CManualInspectionWorkspace
             {
                 var init=initialization.Contains(row.OffsetKey);
                 var outside=candidate.ReplacementCellNo is int cell&&row.CellNo!=cell;
-                var expected=outside?"OFFSET_KEEP":candidate.IsMeasurementOffsetInitialization?init?"OFFSET_INIT":"OFFSET_KEEP":"OFFSET_FILE";
-                if (row.Source!=expected || string.IsNullOrWhiteSpace(row.Reason) || row.MeasurementToken.Length>0
+                var sourceMatches=outside?row.Source=="OFFSET_KEEP"
+                    :candidate.IsMeasurementOffsetInitialization?row.Source==(init?"OFFSET_INIT":"OFFSET_KEEP")
+                    :row.Source=="OFFSET_KEEP"?candidate.ReplacementCellNo.HasValue
+                    :replacementSourceValid&&replacementSources.Length==1&&row.Source==replacementSources[0];
+                if (!sourceMatches || string.IsNullOrWhiteSpace(row.Reason) || row.MeasurementToken.Length>0
                     || init && row.Final!=ST_MANUAL_OFFSET.Zero || candidate.IsMeasurementOffsetInitialization && !init && row.Final!=row.Base
                     || candidate.IsMeasurementOffsetInitialization && !init && initialized.Contains(row.OffsetKey)!=activeInitialized.Contains(row.OffsetKey)
+                    || row.Source=="OFFSET_KEEP"&&(row.Final!=row.Base||row.Delta!=ST_MANUAL_OFFSET.Zero||initialized.Contains(row.OffsetKey)!=activeInitialized.Contains(row.OffsetKey))
                     || outside&&(row.Final!=row.Base||row.Delta!=ST_MANUAL_OFFSET.Zero||initialized.Contains(row.OffsetKey)!=activeInitialized.Contains(row.OffsetKey))
                     || initialized.Contains(row.OffsetKey) && row.Final!=ST_MANUAL_OFFSET.Zero)
                     errors.Add($"{row.Key}: 통합 Offset 교체/초기화 출처가 일치하지 않습니다.");
@@ -930,9 +1048,8 @@ public sealed class CManualInspectionWorkspace
             // A scoped Init must retain legacy B outside its scope exactly. Retaining that
             // value is not a new >limit correction; ordinary candidates/file replacement still
             // use every existing delta/total/field guard.
-            var retained=candidate.IsOffsetReplacement&&(candidate.IsMeasurementOffsetInitialization&&!initialization.Contains(row.OffsetKey)
-                    ||candidate.ReplacementCellNo is int retainedCell&&row.CellNo!=retainedCell);
-            var keptByInit=retained && row.Source=="OFFSET_KEEP"
+            var retained=candidate.IsOffsetReplacement&&row.Source=="OFFSET_KEEP";
+            var keptByInit=retained
                 && row.Final==row.Base && row.Delta==ST_MANUAL_OFFSET.Zero
                 && initialized.Contains(row.OffsetKey)==activeInitialized.Contains(row.OffsetKey);
             if(!keptByInit)
@@ -1044,13 +1161,26 @@ public sealed class CManualInspectionWorkspace
         }
         if (snapshot.IsOffsetReplacement)
         {
-            var affected=snapshot.IsMeasurementOffsetInitialization
+            var directEdit=snapshot.Rows.Any(row=>row.Source=="OFFSET_EDIT");
+            var resultRecalculation=snapshot.Rows.Any(row=>row.Source is "RESULT_REPLACE" or "RESULT_ACCUMULATE"
+                or "RESULT_FINE_REPLACE" or "RESULT_FINE_ACCUMULATE");
+            var preserveWorkingResult=directEdit||resultRecalculation;
+            var affected=preserveWorkingResult
+                ?snapshot.Rows.Where(row=>row.Source is "OFFSET_EDIT" or "RESULT_REPLACE" or "RESULT_ACCUMULATE"
+                    or "RESULT_FINE_REPLACE" or "RESULT_FINE_ACCUMULATE").Select(row=>row.OffsetKey).ToHashSet(StringComparer.Ordinal)
+                :snapshot.IsMeasurementOffsetInitialization
                 ?snapshot.InitializeAllReviewRows?_points.Values.Select(p=>p.OffsetKey).ToHashSet(StringComparer.Ordinal):snapshot.InitializationOffsetKeys.ToHashSet(StringComparer.Ordinal)
                 :_points.Values.Where(p=>snapshot.ReplacementCellNo is not int cell||p.CellNo==cell).Select(p=>p.OffsetKey).ToHashSet(StringComparer.Ordinal);
             var initialized=snapshot.InitializeAllReviewRows?_points.Values.Select(p=>p.OffsetKey).ToHashSet(StringComparer.Ordinal):snapshot.InitializedOffsetKeys.ToHashSet(StringComparer.Ordinal);
             foreach (var before in _points.Values.ToArray())
             {
                 if(!affected.Contains(before.OffsetKey)) continue;
+                if(preserveWorkingResult)
+                {
+                    AddHistory(before,before,resultRecalculation?"RESULT_OFFSET_SAVED":"OFFSET_EDIT_SAVED",
+                        resultRecalculation?"검사 결과 재계산 보정 저장 · 검사 결과 표시 유지 · 동일 측정 재누적 차단":"선택 Shot Offset 저장 · 검사 결과 표시 유지 · 동일 측정 재보정 차단");
+                    continue;
+                }
                 var after=before with { Judge="UNMEASURED",Source=HistoricalObservationSource(before),ErrorXUm=null,ErrorYUm=null,ProxySource=null,OperatorResult=null,AdoptedFileMeasurement=null,ExternalObservedAt=null,
                     IsMeasurementOffsetInitialized=initialized.Contains(before.OffsetKey),HasAppliedOffsetEvidence=!initialized.Contains(before.OffsetKey),
                     IsMeasurementStateCleared=false,StateCopySource=null,MeasurementStateChangedAt=NextStateEpoch([before]) };

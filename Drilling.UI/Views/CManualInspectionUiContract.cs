@@ -21,7 +21,7 @@ public enum EN_MANUAL_INSPECTION_UI_ACTION
     Calculate, Validate, Apply, Rollback, CopyReference, UndoCopy, UpdateLimits, SetAllowManual, UpdateLevels, ShowPoint,
     ReturnToPreviousWorkspace, InitializeOffsets, CancelOffsetEdit, ExportOffsetBundle, ImportOffsetBundle,
     BulkApply, UndoOffsets, RedoOffsets, ApplySelectedOffsets, ExportFinalOffsets, ForceMeasurement, ExportCurrentOffsetCsv,
-    LocateCurrentPosition
+    LocateCurrentPosition, StageOffsetValue, RecalculateOffsetsReplace, RecalculateOffsetsAccumulate
 }
 
 /// <summary>Display-only DESIGN-µm value read from the authoritative saved model file.</summary>
@@ -32,6 +32,7 @@ public sealed record CManualInspectionUiLayoutVertex(double Xmm, double Ymm);
 public sealed record CManualInspectionUiCellLayout
 {
     public int CellNo { get; init; }
+    public int ModelType { get; init; }
     public IReadOnlyList<CManualInspectionUiLayoutVertex> BoundaryMm { get; init; } = [];
     public bool Enabled { get; init; } = true;
 }
@@ -70,6 +71,9 @@ public sealed record CManualInspectionUiPoint
     public string MeasurementSourcePath { get; init; } = "";
     public double? CandidateXUm { get; init; }
     public double? CandidateYUm { get; init; }
+    /// <summary>저장 후보의 현재값 대비 변화량입니다. Offset 파일 Draft 비교 표시에만 사용합니다.</summary>
+    public double? CandidateDeltaXUm { get; init; }
+    public double? CandidateDeltaYUm { get; init; }
     /// <summary>Manual-resolved absolute replacement value: current measured deviation, never B + deviation.</summary>
     public double? ReferenceFinalXUm { get; init; }
     public double? ReferenceFinalYUm { get; init; }
@@ -132,6 +136,7 @@ public sealed record CManualInspectionUiCandidateRow
     public double DeltaYUm { get; init; }
     public double FinalXUm { get; init; }
     public double FinalYUm { get; init; }
+    public string Reason { get; init; } = "";
     public string BaseText => CManualInspectionUiPoint.Pair(BaseXUm, BaseYUm);
     public string DeltaText => CManualInspectionUiPoint.Pair(DeltaXUm, DeltaYUm);
     public string FinalText => CManualInspectionUiPoint.Pair(FinalXUm, FinalYUm);
@@ -257,6 +262,9 @@ public sealed record CManualInspectionUiSnapshot
     public int RedoOffsetCount { get; init; }
     public int BulkEligibleCount { get; init; }
     public IReadOnlyDictionary<int,int> CellBulkEligibleCounts { get; init; } = new Dictionary<int,int>();
+    /// <summary>Cell별 일괄 저장에 실제 포함되는 Point 키입니다. 미리보기와 CSV 저장 범위를 동일하게 표시할 때 사용합니다.</summary>
+    public IReadOnlyDictionary<int,IReadOnlyList<string>> CellBulkEligiblePointKeys { get; init; }
+        = new Dictionary<int,IReadOnlyList<string>>();
     public IReadOnlyDictionary<int,string> CellBulkSummaryTexts { get; init; } = new Dictionary<int,string>();
     public string BulkSummaryText { get; init; } = "측정된 보정 대상 없음";
     public string OffsetHistoryText { get; init; } = "되돌릴 적용 이력 없음";
@@ -274,6 +282,9 @@ public sealed record CManualInspectionUiSnapshot
     public string LevelMetric { get; init; } = "MAX_AXIS";
     public IReadOnlyList<double> LevelBoundsUm { get; init; } = [5, 10, 20];
     public IReadOnlyList<string> LevelNames { get; init; } = ["정상", "관찰", "주의", "점검"];
+    public IReadOnlyList<string> LevelColors { get; init; } = ["#2E9076", "#B88B2A", "#CA754A", "#BE4F68"];
+    public IReadOnlyList<double> CommonReviewLevelBoundsUm { get; init; } = [10, 20, 30];
+    public IReadOnlyList<string> CommonReviewLevelColors { get; init; } = ["#22C55E", "#84CC16", "#F59E0B", "#EF4444"];
 }
 
 public sealed record CManualInspectionUiRequest
@@ -296,6 +307,9 @@ public sealed record CManualInspectionUiRequest
     /// <summary>Explicit DESIGN-µm deviation; both null approve an existing value without inventing a zero.</summary>
     public double? ForcedXUm { get; init; }
     public double? ForcedYUm { get; init; }
+    /// <summary>선택 Shot에 저장할 절대 DESIGN-µm Review Offset입니다. 저장 전 Cell Draft로만 사용합니다.</summary>
+    public double? OffsetXUm { get; init; }
+    public double? OffsetYUm { get; init; }
     public string OffsetInitScope { get; init; } = "ALL";
     public int? OffsetInitCellNo { get; init; }
     public int? OffsetInitHeadNo { get; init; }
