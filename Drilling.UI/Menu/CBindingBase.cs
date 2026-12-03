@@ -101,7 +101,18 @@ public abstract class CBindingBase
     public event EventHandler? CellOverviewRowsChanged;
     public event EventHandler? CellPreviewImageChanged;
     public event EventHandler? CellPreviewLabelsChanged;
+    public event EventHandler? CellPreviewSummaryTextChanged;
+    public event EventHandler? CellShotDetailGridColumnChanged;
+    public event EventHandler? CellShotDetailGridColumnSpanChanged;
+    public event EventHandler? CellShotDetailGridRowChanged;
+    public event EventHandler? CellShotDetailGridRowSpanChanged;
+    public event EventHandler? CellShotDetailVerticalGapChanged;
+    public event EventHandler? CellShotMapGridColumnSpanChanged;
+    public event EventHandler? CellShotMapGridRowSpanChanged;
     public event EventHandler? CellShotMapImageChanged;
+    public event EventHandler? CellShotMapPanelHeightChanged;
+    public event EventHandler? CellShotMapSurfaceHeightChanged;
+    public event EventHandler? CellShotMapSurfaceWidthChanged;
     public event EventHandler? CenterMoveCommandChanged;
     public event EventHandler? CenterOnCommandChanged;
     public event EventHandler? CenterXTextChanged;
@@ -131,15 +142,23 @@ public abstract class CBindingBase
     public event EventHandler? ControllerTaskTextChanged;
     public event EventHandler? CoordinateBasisDescriptionChanged;
     public event EventHandler? CoordinateBasisOptionsChanged;
+    public event EventHandler? CoordinateCalculationRowsChanged;
+    public event EventHandler? CoordinateCalculationSummaryChanged;
     public event EventHandler? CoordinateCellPreviewLabelsChanged;
     public event EventHandler? CoordinateGlassPreviewImageChanged;
     public event EventHandler? CoordinateGlassPreviewSummaryChanged;
+    public event EventHandler? CoordinateHasCalculationRowsChanged;
     public event EventHandler? CoordinateIsCellDetailVisibleChanged;
     public event EventHandler? CoordinateIsGlassPreviewVisibleChanged;
+    public event EventHandler? CoordinateOffsetPreviewImageChanged;
+    public event EventHandler? CoordinateReviewSavedInfoTextChanged;
+    public event EventHandler? CoordinateReviewSavedInfoToolTipChanged;
     public event EventHandler? CoordinateSelectedBasisNameChanged;
     public event EventHandler? CoordinateSelectedCellNameChanged;
     public event EventHandler? CoordinateSelectedRecipeNameChanged;
+    public event EventHandler? CoordinateSelectedShotCoordinateRowChanged;
     public event EventHandler? CoordinateSelectedShotNameChanged;
+    public event EventHandler? CoordinateShotMapImageChanged;
     public event EventHandler? CoordinateShotMatrixRowsChanged;
     public event EventHandler? CoordinateValueRowsChanged;
     public event EventHandler? CorrectedCenterXChanged;
@@ -631,6 +650,7 @@ public abstract class CBindingBase
     public event EventHandler? SelectedSampleRuleUiChanged;
     public event EventHandler? SelectedSampleCellChanged;
     public event EventHandler? SelectedSampleHeadChanged;
+    public event EventHandler? SelectedShotDetailGridColumnSpanChanged;
     public event EventHandler? SelectedShotDetailImageChanged;
     public event EventHandler? SelectedShotInspectionChanged;
     public event EventHandler? SelectedShotGroupChanged;
@@ -684,6 +704,9 @@ public abstract class CBindingBase
     public event EventHandler? CellShotNoChanged;
     public event EventHandler? ShotGroupPatternSummaryChanged;
     public event EventHandler? ShotGroupRowsChanged;
+    public event EventHandler? ShotInformationGridColumnChanged;
+    public event EventHandler? ShotInformationGridColumnSpanChanged;
+    public event EventHandler? ShotInformationGridRowChanged;
     public event EventHandler? ShotTextChanged;
     public event EventHandler? ShowCycleControlsChanged;
     public event EventHandler? SimulChanged;
@@ -1087,8 +1110,41 @@ public abstract class CBindingBase
             case "CellPreviewLabels":
                 CellPreviewLabelsChanged?.Invoke(this, EventArgs.Empty);
                 break;
+            case "CellPreviewSummaryText":
+                CellPreviewSummaryTextChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CellShotDetailGridColumn":
+                CellShotDetailGridColumnChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CellShotDetailGridColumnSpan":
+                CellShotDetailGridColumnSpanChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CellShotDetailGridRow":
+                CellShotDetailGridRowChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CellShotDetailGridRowSpan":
+                CellShotDetailGridRowSpanChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CellShotDetailVerticalGap":
+                CellShotDetailVerticalGapChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CellShotMapGridColumnSpan":
+                CellShotMapGridColumnSpanChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CellShotMapGridRowSpan":
+                CellShotMapGridRowSpanChanged?.Invoke(this, EventArgs.Empty);
+                break;
             case "CellShotMapImage":
                 CellShotMapImageChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CellShotMapPanelHeight":
+                CellShotMapPanelHeightChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CellShotMapSurfaceHeight":
+                CellShotMapSurfaceHeightChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CellShotMapSurfaceWidth":
+                CellShotMapSurfaceWidthChanged?.Invoke(this, EventArgs.Empty);
                 break;
             case "CenterMoveCommand":
                 CenterMoveCommandChanged?.Invoke(this, EventArgs.Empty);
@@ -1177,6 +1233,12 @@ public abstract class CBindingBase
             case "CoordinateBasisOptions":
                 CoordinateBasisOptionsChanged?.Invoke(this, EventArgs.Empty);
                 break;
+            case "CoordinateCalculationRows":
+                CoordinateCalculationRowsChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CoordinateCalculationSummary":
+                CoordinateCalculationSummaryChanged?.Invoke(this, EventArgs.Empty);
+                break;
             case "CoordinateCellPreviewLabels":
                 CoordinateCellPreviewLabelsChanged?.Invoke(this, EventArgs.Empty);
                 break;
@@ -1186,11 +1248,23 @@ public abstract class CBindingBase
             case "CoordinateGlassPreviewSummary":
                 CoordinateGlassPreviewSummaryChanged?.Invoke(this, EventArgs.Empty);
                 break;
+            case "CoordinateHasCalculationRows":
+                CoordinateHasCalculationRowsChanged?.Invoke(this, EventArgs.Empty);
+                break;
             case "CoordinateIsCellDetailVisible":
                 CoordinateIsCellDetailVisibleChanged?.Invoke(this, EventArgs.Empty);
                 break;
             case "CoordinateIsGlassPreviewVisible":
                 CoordinateIsGlassPreviewVisibleChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CoordinateOffsetPreviewImage":
+                CoordinateOffsetPreviewImageChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CoordinateReviewSavedInfoText":
+                CoordinateReviewSavedInfoTextChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CoordinateReviewSavedInfoToolTip":
+                CoordinateReviewSavedInfoToolTipChanged?.Invoke(this, EventArgs.Empty);
                 break;
             case "CoordinateSelectedBasisName":
                 CoordinateSelectedBasisNameChanged?.Invoke(this, EventArgs.Empty);
@@ -1201,8 +1275,14 @@ public abstract class CBindingBase
             case "CoordinateSelectedRecipeName":
                 CoordinateSelectedRecipeNameChanged?.Invoke(this, EventArgs.Empty);
                 break;
+            case "CoordinateSelectedShotCoordinateRow":
+                CoordinateSelectedShotCoordinateRowChanged?.Invoke(this, EventArgs.Empty);
+                break;
             case "CoordinateSelectedShotName":
                 CoordinateSelectedShotNameChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CoordinateShotMapImage":
+                CoordinateShotMapImageChanged?.Invoke(this, EventArgs.Empty);
                 break;
             case "CoordinateShotMatrixRows":
                 CoordinateShotMatrixRowsChanged?.Invoke(this, EventArgs.Empty);
@@ -2677,6 +2757,9 @@ public abstract class CBindingBase
             case "SelectedSampleHead":
                 SelectedSampleHeadChanged?.Invoke(this, EventArgs.Empty);
                 break;
+            case "SelectedShotDetailGridColumnSpan":
+                SelectedShotDetailGridColumnSpanChanged?.Invoke(this, EventArgs.Empty);
+                break;
             case "SelectedShotDetailImage":
                 SelectedShotDetailImageChanged?.Invoke(this, EventArgs.Empty);
                 break;
@@ -2835,6 +2918,15 @@ public abstract class CBindingBase
                 break;
             case "ShotGroupRows":
                 ShotGroupRowsChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "ShotInformationGridColumn":
+                ShotInformationGridColumnChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "ShotInformationGridColumnSpan":
+                ShotInformationGridColumnSpanChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "ShotInformationGridRow":
+                ShotInformationGridRowChanged?.Invoke(this, EventArgs.Empty);
                 break;
             case "ShotText":
                 ShotTextChanged?.Invoke(this, EventArgs.Empty);

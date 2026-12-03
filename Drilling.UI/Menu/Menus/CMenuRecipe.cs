@@ -54,6 +54,7 @@
         private string _selectedGroup = "ALL";
         private int _selectedCellNo = 1;
         private int _selectedCellShotNo = 1;
+        private bool _lastPublishedCellShotMapLandscape;
         private ST_SHOT_GROUP_EDITOR_ROW? _selectedShotGroup;
         private IReadOnlyList<ST_RECIPE_CELL_VIEW_MODEL> _recipeCells = [];
         private IReadOnlyList<ST_RECIPE_FILE> _recipeFiles = [];
@@ -604,7 +605,7 @@
             var recipe = GetSelectedRecipe(recipes, viewRecipeId);
             var readEpoch=Interlocked.Increment(ref _savedOffsetReadEpoch);
             var savedFile=recipe is not null && _reviewOffsetFile is not null
-                ? await Task.Run(()=>_reviewOffsetFile.LoadLatest(recipe.Id,cancellationToken),cancellationToken) : null;
+                ? await Task.Run(()=>_reviewOffsetFile.LoadLatestForDisplay(recipe.Id,cancellationToken),cancellationToken) : null;
             cancellationToken.ThrowIfCancellationRequested();
             if(epoch!=Volatile.Read(ref _previewBuildEpoch) || readEpoch!=Volatile.Read(ref _savedOffsetReadEpoch)
                 || !viewRecipeId.Equals(NormalizeRecipeIdInput(_viewRecipeIdProvider()),StringComparison.OrdinalIgnoreCase)
@@ -737,7 +738,7 @@
                 var readEpoch = Interlocked.Increment(ref _savedOffsetReadEpoch);
                 // LoadLatest may synchronously parse a complete CSV after its lease is granted. Keep
                 // that work off the UI thread; only the guarded preview publication resumes here.
-                var saved = await Task.Run(() => _reviewOffsetFile.LoadLatest(recipeId, cancellationToken), cancellationToken);
+                var saved = await Task.Run(() => _reviewOffsetFile.LoadLatestForDisplay(recipeId, cancellationToken), cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 if (Volatile.Read(ref _previewBuildDepth) > 0 || epoch != Volatile.Read(ref _previewBuildEpoch)
                     || readEpoch != Volatile.Read(ref _savedOffsetReadEpoch)
@@ -2174,28 +2175,10 @@
             var edgeMaskingArea = cell is null ? null : BuildEdgeMaskingArea(AllManagedItems, cell.ModelType, cell.PatternLayout);
             CellShotMapImage = cell is null ? null : CRecipeCellPatternPreviewDrawing.CreateCellMap(cell, maskingAreas, edgeMaskingArea, ShotGroupRows, SelectedShotGroup);
             SelectedShotDetailImage = cell is null || SelectedShotGroup is null ? null : CRecipeCellPatternPreviewDrawing.CreateShotDetail(cell.PatternLayout.GroupPitchMillimeters, splitBeamCount, SelectedShotGroup.MaskedBeamNumbers, SelectedShotGroup.IsMasked);
+            NotifyCellShotMapLayout();
             OnPropertyChanged(nameof(CellShotMapImage));
             OnPropertyChanged(nameof(SelectedShotDetailImage));
             OnPropertyChanged(nameof(SelectedCellShotGroupTitle));
-            OnPropertyChanged(nameof(IsSelectedCellShotMapLandscape));
-            OnPropertyChanged(nameof(CellShotMapPanelHeight));
-            OnPropertyChanged(nameof(CellShotMapSurfaceWidth));
-            OnPropertyChanged(nameof(CellShotMapSurfaceHeight));
-            OnPropertyChanged(nameof(CellShotMapGridColumn));
-            OnPropertyChanged(nameof(CellShotMapGridColumnSpan));
-            OnPropertyChanged(nameof(CellShotMapGridRow));
-            OnPropertyChanged(nameof(CellShotMapGridRowSpan));
-            OnPropertyChanged(nameof(CellShotDetailGridColumn));
-            OnPropertyChanged(nameof(CellShotDetailGridColumnSpan));
-            OnPropertyChanged(nameof(CellShotDetailGridRow));
-            OnPropertyChanged(nameof(CellShotDetailGridRowSpan));
-            OnPropertyChanged(nameof(CellShotDetailVerticalGap));
-            OnPropertyChanged(nameof(SelectedShotDetailGridColumn));
-            OnPropertyChanged(nameof(SelectedShotDetailGridColumnSpan));
-            OnPropertyChanged(nameof(SelectedShotDetailGridRow));
-            OnPropertyChanged(nameof(ShotInformationGridColumn));
-            OnPropertyChanged(nameof(ShotInformationGridColumnSpan));
-            OnPropertyChanged(nameof(ShotInformationGridRow));
             OnPropertyChanged(nameof(SelectedCellExcludedTargetText));
             OnPropertyChanged(nameof(SelectedCellHasExcludedTargets));
             OnPropertyChanged(nameof(SelectedShotGroupGridText));
@@ -2204,6 +2187,29 @@
             OnPropertyChanged(nameof(SelectedShotGroupPixelWindowText));
             OnPropertyChanged(nameof(SelectedShotGroupPitchText));
             OnPropertyChanged(nameof(SelectedShotGroupStateText));
+        }
+
+        private void NotifyCellShotMapLayout()
+        {
+            // The drawing and click surface must use the same portrait/landscape geometry.
+            var landscape = IsSelectedCellShotMapLandscape;
+            if (_lastPublishedCellShotMapLandscape == landscape)
+                return;
+            _lastPublishedCellShotMapLandscape = landscape;
+            OnPropertyChanged(nameof(CellShotMapPanelHeight));
+            OnPropertyChanged(nameof(CellShotMapSurfaceWidth));
+            OnPropertyChanged(nameof(CellShotMapSurfaceHeight));
+            OnPropertyChanged(nameof(CellShotMapGridColumnSpan));
+            OnPropertyChanged(nameof(CellShotMapGridRowSpan));
+            OnPropertyChanged(nameof(CellShotDetailGridColumn));
+            OnPropertyChanged(nameof(CellShotDetailGridColumnSpan));
+            OnPropertyChanged(nameof(CellShotDetailGridRow));
+            OnPropertyChanged(nameof(CellShotDetailGridRowSpan));
+            OnPropertyChanged(nameof(CellShotDetailVerticalGap));
+            OnPropertyChanged(nameof(SelectedShotDetailGridColumnSpan));
+            OnPropertyChanged(nameof(ShotInformationGridColumn));
+            OnPropertyChanged(nameof(ShotInformationGridColumnSpan));
+            OnPropertyChanged(nameof(ShotInformationGridRow));
         }
 
         private ST_RECIPE_CELL_VIEW_MODEL? GetSelectedRecipeCell()

@@ -4399,6 +4399,8 @@ namespace Drilling.Common.Review
             => throw new NotSupportedException("이 저장소는 Manual Inspection의 활성 Revision 확인 저장을 지원하지 않습니다.");
 
         public abstract Task<ST_REVIEW_OFFSET_FILE_DATA> LoadLatest(string recipeId, CancellationToken cancellationToken = default);
+        public virtual Task<ST_REVIEW_OFFSET_FILE_DATA> LoadLatestForDisplay(string recipeId, CancellationToken cancellationToken = default)
+            => LoadLatest(recipeId, cancellationToken);
         public abstract Task<ST_REVIEW_OFFSET_FILE_DATA> SaveNew(string recipeId, IReadOnlyList<ST_REVIEW_OFFSET_ROW> rows, CancellationToken cancellationToken = default);
         /// <summary>Publish a map only if its calculation basis is still the authoritative file.</summary>
         public virtual Task<ST_REVIEW_OFFSET_FILE_DATA> SaveNewIfLatestUnchanged(

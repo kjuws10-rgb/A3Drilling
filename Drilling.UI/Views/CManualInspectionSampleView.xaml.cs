@@ -128,6 +128,7 @@ public partial class CManualInspectionSampleView : UserControl
         ResultMap.SelectionRequested += ResultMap_SelectionRequested;
         ResultMap.OperationMenuFactory = BuildSampleResultOperationMenu;
         ResultScatter.SelectionRequested += ResultMap_SelectionRequested;
+        IsVisibleChanged += (_, _) => { if (IsLoaded && IsVisible) Refresh(); };
         UpdateInspectionOptions();
     }
 
@@ -221,12 +222,12 @@ public partial class CManualInspectionSampleView : UserControl
 
     private void Controller_Changed(object? sender, EventArgs e)
     {
-        if (Dispatcher.CheckAccess()) { Refresh(); return; }
+        if (Dispatcher.CheckAccess()) { if (IsVisible) Refresh(); return; }
         if (Interlocked.Exchange(ref _refreshPending, 1) != 0) return;
         Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
         {
             Interlocked.Exchange(ref _refreshPending, 0);
-            Refresh();
+            if (IsVisible) Refresh();
         }));
     }
 
@@ -526,7 +527,10 @@ public partial class CManualInspectionSampleView : UserControl
         if (_inspectionMode == ResultEditMode) RefreshOpenReviewViewerRequest();
     }
 
-    private void SampleReviewResultsChanged(object? sender, EventArgs e) => RefreshMapsCore(resultOnly: true);
+    private void SampleReviewResultsChanged(object? sender, EventArgs e)
+    {
+        if (IsVisible) RefreshMapsCore(resultOnly: true);
+    }
 
     private void ApplyScopedSelection(CManualInspectionSelectionEventArgs e)
     {
@@ -693,20 +697,26 @@ public partial class CManualInspectionSampleView : UserControl
 
     private void SetResultMode(bool dispersion)
     {
+        if (_resultDispersion == dispersion) return;
         _resultDispersion = dispersion;
         UpdateViewModes();
+        RefreshMapsCore(resultOnly: true);
     }
 
     private void SetOffsetMode(bool dispersion)
     {
+        if (_offsetDispersion == dispersion) return;
         _offsetDispersion = dispersion;
         UpdateViewModes();
+        RefreshMaps();
     }
 
     private void SetOffsetCollapsed(bool collapsed)
     {
+        if (_offsetCollapsed == collapsed) return;
         _offsetCollapsed = collapsed;
         UpdateOffsetCollapse();
+        if (!collapsed) RefreshMaps();
     }
 
     private void UpdateViewModes()
@@ -1158,7 +1168,7 @@ public partial class CManualInspectionSampleView : UserControl
                 : GetResultPoints(basisPoints, projection))
             : OverlaySampleOffsetPreview(basisPoints, preview);
         var fitResultTiles = editing && HasResultViewFilter;
-        var resultMapPoints = fitResultTiles ? AddEditedFineLineMasks(offsetPoints, points) : points;
+        var resultMapPoints = !_resultDispersion && fitResultTiles ? AddEditedFineLineMasks(offsetPoints, points) : points;
         _renderedResultPoints = points;
         _renderedOffsetPoints = offsetPoints;
         var allCellScope = IsAllCellScope();
@@ -1203,7 +1213,7 @@ public partial class CManualInspectionSampleView : UserControl
         ResultMap.LimitShotTileSize = fitResultTiles;
         ResultMap.MaximumTileHeight = HasResultViewFilter ? 64 : double.PositiveInfinity;
         OffsetMap.MaximumTileHeight = double.PositiveInfinity;
-        if (!resultOnly)
+        if (!resultOnly && !_offsetCollapsed && !_offsetDispersion)
         {
             OffsetMap.Configure(offsetMapSnapshot, offsetPoints, offsetPoints, [], null, null,
                 "offsetplain", $"SAMPLE|OFFSET|{basisScope}",
@@ -1211,6 +1221,9 @@ public partial class CManualInspectionSampleView : UserControl
                 arrangeHeadGroupsHorizontally: arrangeHeadGroupsHorizontally,
                 arrangeCellGroupsByRecipeLayout: allCellScope,
                 fitCellGroupsToViewport: allCellScope);
+        }
+        if (!resultOnly && !_offsetCollapsed && _offsetDispersion)
+        {
             OffsetScatter.Configure(OffsetScatterPoints(offsetPoints, basisScope), [], singleCellScope, _snapshot.ToleranceXUm, _snapshot.ToleranceYUm,
                 $"{scopeLabel}에 저장된 Review Offset이 없습니다.", null,
                 $"{_snapshot.RecipeId}|{_snapshot.RunId}", $"SAMPLE|OFFSET|{basisScope}", "OFFSETS");
@@ -1225,19 +1238,25 @@ public partial class CManualInspectionSampleView : UserControl
         var inspectionOutlineKeys = _inspectionFilterEnabled || projection is null
             ? Enumerable.Empty<string>()
             : points.Where(point => projection.TargetKeys.Contains(point.Key)).Select(point => point.Key);
-        ResultMap.Configure(mapSnapshot, resultMapPoints, resultMapPoints, _selected, _focusKey, editing ? _sampleCopyReference?.Key : null,
-            preview is null ? "level" : "offsetpreview", $"SAMPLE|RESULT|{scope}", preserveCellPlacement: preserveHeadCellPlacement,
-            arrangeHeadGroupsHorizontally: arrangeHeadGroupsHorizontally,
-            arrangeCellGroupsByRecipeLayout: allCellScope,
-            fitCellGroupsToViewport: allCellScope,
-            inspectionTargetKeys: inspectionOutlineKeys);
-        ResultScatter.Configure(points, _selected, singleCellScope, _snapshot.ToleranceXUm, _snapshot.ToleranceYUm,
-            $"{scopeLabel}에 유효한 검사 결과가 없습니다.", _focusKey,
-            $"{_snapshot.RecipeId}|{_snapshot.RunId}", $"SAMPLE|RESULT|{scope}", "WORKING");
-        if (!_resultAxisInitialized)
+        if (!_resultDispersion)
         {
-            SeedScatterAxis(ResultScatter, ResultScatterMinInput, ResultScatterMaxInput, ResultScatterUnitInput);
-            _resultAxisInitialized = true;
+            ResultMap.Configure(mapSnapshot, resultMapPoints, resultMapPoints, _selected, _focusKey, editing ? _sampleCopyReference?.Key : null,
+                preview is null ? "level" : "offsetpreview", $"SAMPLE|RESULT|{scope}", preserveCellPlacement: preserveHeadCellPlacement,
+                arrangeHeadGroupsHorizontally: arrangeHeadGroupsHorizontally,
+                arrangeCellGroupsByRecipeLayout: allCellScope,
+                fitCellGroupsToViewport: allCellScope,
+                inspectionTargetKeys: inspectionOutlineKeys);
+        }
+        else
+        {
+            ResultScatter.Configure(points, _selected, singleCellScope, _snapshot.ToleranceXUm, _snapshot.ToleranceYUm,
+                $"{scopeLabel}에 유효한 검사 결과가 없습니다.", _focusKey,
+                $"{_snapshot.RecipeId}|{_snapshot.RunId}", $"SAMPLE|RESULT|{scope}", "WORKING");
+            if (!_resultAxisInitialized)
+            {
+                SeedScatterAxis(ResultScatter, ResultScatterMinInput, ResultScatterMaxInput, ResultScatterUnitInput);
+                _resultAxisInitialized = true;
+            }
         }
         GlassCellPreviewImage.Source = null;
         GlassCellPreviewOverlayImage.Source = null;

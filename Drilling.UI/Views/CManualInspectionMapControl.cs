@@ -45,6 +45,9 @@ public sealed class CManualInspectionMapControl : Control
     private HashSet<string> _inspectionTargets = new(StringComparer.Ordinal);
     private readonly List<Slot> _slots = [];
     private readonly List<(CManualInspectionUiPoint Point, Rect Bounds)> _hits = [];
+    private readonly Dictionary<string, int> _hitByKey = new(StringComparer.Ordinal);
+    private readonly DrawingGroup _pointerOverlay = new();
+    private readonly DrawingGroup _selectionOverlay = new();
     private readonly List<(Rect Bounds, Rect Grid, string Title, string Extents)> _frames = [];
     private readonly List<(int CellNo, Rect Header, Rect AllCells)> _cellHeaders = [];
     private sealed record CellLabel(int CellNo, Rect Bounds, string Text, bool Enabled, double FontSize, Point[]? CellPolygon);
@@ -219,6 +222,7 @@ public sealed class CManualInspectionMapControl : Control
         };
     }
 
+
     protected override AutomationPeer OnCreateAutomationPeer() => new CManualInspectionSurfacePeer(this);
 
     public void Configure(CManualInspectionUiSnapshot snapshot,
@@ -253,8 +257,8 @@ public sealed class CManualInspectionMapControl : Control
         var visibleChanged = !ReferenceEquals(_visibleKeys, nextVisibleKeys) && !_visibleKeys.SetEquals(nextVisibleKeys);
         var selectionChanged = !_selected.SetEquals(nextSelected);
         var inspectionTargetsChanged = !_inspectionTargets.SetEquals(nextInspectionTargets);
-        var presentationChanged = selectionChanged || inspectionTargetsChanged
-            || _focusKey != focusKey || _representative != representativeKey || colorChanged;
+        var selectionPresentationChanged = selectionChanged || _focusKey != focusKey;
+        var presentationChanged = inspectionTargetsChanged || _representative != representativeKey || colorChanged;
         var layoutFingerprint = _cellLayoutFingerprint;
         if (!ReferenceEquals(_fingerprintedLayouts,snapshot.CellLayouts) || _fingerprintYDown!=snapshot.CellLayoutYDown
             || _fingerprintGlassWidth!=snapshot.GlassWidthMm || _fingerprintGlassHeight!=snapshot.GlassHeightMm
@@ -315,13 +319,17 @@ public sealed class CManualInspectionMapControl : Control
             _zoom = 1; _pan = default;
             ViewChanged?.Invoke(this, EventArgs.Empty);
         }
-        // Selection/status changes repaint the retained drawing; they do not regroup/sort every
-        // matrix slot. Only real geometry/scope/size changes rebuild layout. Hidden slots remain.
+        // Only real geometry/scope/size changes rebuild layout. Hidden slots remain.
         if (!sameGeometry) _layoutDirty = true;
         if (_hoverKey is not null && !_visibleKeys.Contains(_hoverKey)) { _hoverKey = null; _tip.IsOpen = false; }
-        if (!samePoints || !sameGeometry || visibleChanged || presentationChanged || hadHover || scopeChanged)
+        if (!samePoints || !sameGeometry || visibleChanged || presentationChanged || scopeChanged)
             InvalidateVisual();
         else if (blinkChanged) InvalidateVisual();
+        else
+        {
+            if (selectionPresentationChanged) RedrawSelectionOverlay();
+            if (selectionPresentationChanged || hadHover && _hoverKey is null) RedrawPointerOverlay();
+        }
     }
 
     public void ResetView()
@@ -778,7 +786,7 @@ public sealed class CManualInspectionMapControl : Control
     protected override void OnRender(DrawingContext context)
     {
         base.OnRender(context);
-        BuildLayout(); _hits.Clear(); _hitBuckets.Clear(); _hitPolygons.Clear();
+        BuildLayout(); _hits.Clear(); _hitBuckets.Clear(); _hitPolygons.Clear(); _hitByKey.Clear();
         context.DrawRectangle(Background ?? Brushes.Transparent, null, new Rect(0, 0, ActualWidth, ActualHeight));
         context.PushClip(new RectangleGeometry(new Rect(0, 0, ActualWidth, ActualHeight)));
         var viewport = new Rect(0, 0, ActualWidth, ActualHeight);
@@ -842,8 +850,7 @@ public sealed class CManualInspectionMapControl : Control
                 ? sourcePolygon.Select(Screen).ToArray() : null;
             var minimum = Math.Min(r.Width, r.Height);
             if (polygon is not null) minimum = Math.Min((polygon[1] - polygon[0]).Length, (polygon[3] - polygon[0]).Length);
-            var selected = _selected.Contains(p.Key); var inspectionTarget = _inspectionTargets.Contains(p.Key);
-            var hover = p.Key == _hoverKey; var focused = p.Key == _focusKey;
+            var inspectionTarget = _inspectionTargets.Contains(p.Key);
             var brush = CManualInspectionDrawing.PointBrush(this, p, _colorMode, _snapshot);
             // Screen-space gutters stay small at any zoom. Subpixel overview slots reduce the
             // gutter proportionally, so a large dataset still has a visibly filled heat-map area.
@@ -863,17 +870,16 @@ public sealed class CManualInspectionMapControl : Control
                     context.DrawLine(pen, new(tile.Right - inset, tile.Top + inset), new(tile.Left + inset, tile.Bottom - inset));
                 }
             }
-            if (selected || inspectionTarget || hover)
+            if (inspectionTarget)
             {
-                var strongOutline = selected || inspectionTarget;
                 // 전체 Shot을 한 화면에 맞추면 Offset 영역의 펼침 상태에 따라 타일 폭이
                 // 4px 아래로 내려갈 수 있다. 화면 폭 때문에 검사 대상 표시가 사라지지
                 // 않도록 작은 타일일수록 inset과 선 두께만 줄여서 항상 남긴다.
-                var (outlineInset, outerThickness, accentThickness) = SelectionOutlineMetrics(minimum, strongOutline);
+                var (outlineInset, outerThickness, accentThickness) = SelectionOutlineMetrics(minimum, true);
                 var outline = Inset(tile, outlineInset);
                 // 전체 Shot 축소 화면에서는 검사 대상이 수만 개가 될 수 있다. 작은 타일은
                 // 단일 Accent 선만으로도 구분되므로 이중 외곽선 Draw를 생략한다.
-                if (minimum <= 5 && inspectionTarget && !selected && !hover)
+                if (minimum <= 5)
                 {
                     if (filledPolygon is not null)
                         DrawPolygon(context, InsetPolygon(filledPolygon, outlineInset), null, compactInspectionPen);
@@ -892,12 +898,6 @@ public sealed class CManualInspectionMapControl : Control
                     context.DrawRectangle(null, new Pen(accent, accentThickness), outline);
                 }
             }
-            if (focused && minimum > 12)
-            {
-                var focusPen = new Pen(textBrush, 1.2) { DashStyle = DashStyles.Dot };
-                if (filledPolygon is not null) DrawPolygon(context, InsetPolygon(filledPolygon, 4.5), null, focusPen);
-                else context.DrawRectangle(null, focusPen, Inset(tile, 4.5));
-            }
             if (p.Key == _representative && minimum > 12)
             {
                 if (filledPolygon is not null)
@@ -910,7 +910,7 @@ public sealed class CManualInspectionMapControl : Control
             var showValues = ShowTileValues || (ShowMeasuredTileValues && p.HasMeasurementHistory);
             if (showValues && r.Width > 18 && r.Height > 15 && (polygon is null || minimum > 15))
             {
-                DrawTileValues(context, p, tile, textBrush, selected || focused);
+                DrawTileValues(context, p, tile, textBrush, false);
             }
             else if (ShowTileValues && r.Width > 28 && r.Height > 18 && (polygon is null || minimum > 18))
             {
@@ -925,7 +925,7 @@ public sealed class CManualInspectionMapControl : Control
                 var textWidth = Math.Max(1, polygon is null ? tile.Width - 10 : Math.Min(tile.Width - 10, minimum * .7));
                 var textX = polygon is null ? tile.Left + 5 : polygon.Average(point => point.X) - textWidth / 2;
                 CManualInspectionDrawing.Text(context, this, label, new Point(textX, tile.Top + Math.Max(2, tile.Height / 2 - 7)),
-                    Math.Clamp(tile.Height / 3.3, 9, 12), textBrush, selected || focused, textWidth, singleLine: true);
+                    Math.Clamp(tile.Height / 3.3, 9, 12), textBrush, false, textWidth, singleLine: true);
             }
             else if (ShowTileValues && minimum > 12 && r.Width > 18 && p.WorkingJudge == "NG")
                 CManualInspectionDrawing.Text(context, this, "NG", new Point(tile.Left + 2, tile.Top + 1), 9, textBrush, true);
@@ -959,16 +959,64 @@ public sealed class CManualInspectionMapControl : Control
         if (_slots.Count == 0 && !_showCellOverview)
             CManualInspectionDrawing.Text(context, this, "표시할 위치가 없습니다. 현재 Recipe를 불러오거나 필터를 바꾸세요.", new Point(18, 30), 13, Foreground);
         DrawMeasurementBlink(context, viewport);
-        if (_gesture && !_panning && _moved)
-        {
-            var selection = new Rect(_start, _last);
-            context.DrawRectangle(CManualInspectionDrawing.Color("#223F83B5"),
-                new Pen(CManualInspectionDrawing.Resource(this, "AccentBrush", Brushes.SteelBlue), 1), selection);
-        }
+        RedrawSelectionOverlay();
+        context.DrawDrawing(_selectionOverlay);
+        RedrawPointerOverlay();
+        context.DrawDrawing(_pointerOverlay);
         context.Pop();
         if (IsKeyboardFocusWithin)
             context.DrawRectangle(null, new Pen(CManualInspectionDrawing.Resource(this, "AccentBrush", Brushes.SteelBlue), 2),
                 new Rect(1, 1, Math.Max(1, ActualWidth - 2), Math.Max(1, ActualHeight - 2)));
+    }
+
+    private void RedrawPointerOverlay()
+    {
+        // @성능 [검사맵] 포인터 - Hover와 드래그 표시만 바뀔 때 타일과 Hit 인덱스를 재생성하지 않는다.
+        using var context = _pointerOverlay.Open();
+        var accent = CManualInspectionDrawing.Resource(this, "AccentBrush", Brushes.SteelBlue);
+        if (_hoverKey is { } key && _hitByKey.TryGetValue(key, out var index))
+            DrawHitOutline(context, index, accent, _selected.Contains(key) || _inspectionTargets.Contains(key), false);
+        if (_gesture && !_panning && _moved)
+            context.DrawRectangle(CManualInspectionDrawing.Color("#223F83B5"), new Pen(accent, 1), new Rect(_start, _last));
+    }
+
+    private void RedrawSelectionOverlay()
+    {
+        using var context = _selectionOverlay.Open();
+        var accent = CManualInspectionDrawing.Resource(this, "AccentBrush", Brushes.SteelBlue);
+        foreach (var key in _selected)
+            if (_hitByKey.TryGetValue(key, out var index))
+                DrawHitOutline(context, index, accent, true, false);
+        if (_focusKey is { } focus && _hitByKey.TryGetValue(focus, out var focusIndex))
+            DrawHitOutline(context, focusIndex, accent, true, true);
+    }
+
+    private void DrawHitOutline(DrawingContext context, int index, Brush accent, bool strong, bool focus)
+    {
+        var hit = _hits[index];
+        var bounds = hit.Bounds;
+        var polygon = _hitPolygons[index];
+        var size = polygon is null ? Math.Min(bounds.Width, bounds.Height) :
+            Math.Min((polygon[1] - polygon[0]).Length, (polygon[3] - polygon[0]).Length);
+        if (focus && size <= 12) return;
+        var gap = Math.Min(1.5, size * .04);
+        var (inset, outer, inner) = SelectionOutlineMetrics(size, strong);
+        var brush = TileTextBrush(CManualInspectionDrawing.PointBrush(this, hit.Point, _colorMode, _snapshot));
+        if (focus) inset = 4.5;
+        var pen = focus ? new Pen(brush, 1.2) { DashStyle = DashStyles.Dot } : new Pen(brush, outer);
+        var accentPen = focus ? null : new Pen(accent, inner);
+        if (polygon is not null)
+        {
+            var outline = InsetPolygon(InsetPolygon(polygon, gap / 2), inset);
+            DrawPolygon(context, outline, null, pen);
+            if (accentPen is not null) DrawPolygon(context, outline, null, accentPen);
+        }
+        else
+        {
+            var outline = Inset(Inset(bounds, gap / 2), inset);
+            context.DrawRectangle(null, pen, outline);
+            if (accentPen is not null) context.DrawRectangle(null, accentPen, outline);
+        }
     }
 
     private string CompactFrameTitle(string title) => title
@@ -1258,6 +1306,7 @@ public sealed class CManualInspectionMapControl : Control
     private void AddHit(CManualInspectionUiPoint point, Rect rect, Rect viewport, Point[]? polygon = null)
     {
         var index = _hits.Count; _hits.Add((point, rect));
+        _hitByKey[point.Key] = index;
         _hitPolygons.Add(polygon);
         var clipped = Rect.Intersect(rect, viewport);
         if (clipped.IsEmpty) return;
@@ -1405,23 +1454,26 @@ public sealed class CManualInspectionMapControl : Control
             UpdatePointerGesture(at);e.Handled = true; return;
         }
         var overviewCell=HitOverviewCell(at);
-        if (overviewCell.HasValue || HitCell(at).HasValue || HitAllCells(at))
+        var cell = overviewCell ?? HitCell(at);
+        var allCells = HitAllCells(at);
+        if (cell.HasValue || allCells)
         {
+            var hadHover = _hoverKey is not null;
             _hoverKey = null; Cursor = IsReadOnly ? Cursors.Arrow : IsPanTool || Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)?Cursors.ScrollAll:Cursors.Hand;
-            var cell = overviewCell ?? HitCell(at);
             var disabled = _snapshot.CellLayouts.FirstOrDefault(layout => layout.CellNo == cell)?.Enabled == false;
-            _tip.Content = IsReadOnly
+            var tip = IsReadOnly
                 ? $"셀 {cell}" + (disabled ? " · 미사용 셀" : UseCompactShotToolTips ? "" : " · 현재 Review Offset")
-                : HitAllCells(at) ? "전체 셀의 레시피 배치 보기" : $"셀 {cell}" + (disabled ? " · 미사용 셀 · 활성 측정점 없음" : _showCellOverview?" 열기 · 드래그: 측정점 선택 · Ctrl+드래그: 추가 선택":" 열기 · Ctrl+클릭: 셀 전체 측정점 선택 추가/해제");
-            _tip.IsOpen = true; InvalidateVisual(); return;
+                : allCells ? "전체 셀의 레시피 배치 보기" : $"셀 {cell}" + (disabled ? " · 미사용 셀 · 활성 측정점 없음" : _showCellOverview?" 열기 · 드래그: 측정점 선택 · Ctrl+드래그: 추가 선택":" 열기 · Ctrl+클릭: 셀 전체 측정점 선택 추가/해제");
+            if (!Equals(_tip.Content, tip)) _tip.Content = tip;
+            _tip.IsOpen = true;
+            if (hadHover) RedrawPointerOverlay();
+            return;
         }
         Cursor = IsReadOnly ? Cursors.Arrow : IsPanTool ? Cursors.ScrollAll : Cursors.Cross;
         var point = Hit(at);
-        if (_hoverKey == point?.Key) return;
+        if (_hoverKey == point?.Key && (point is not null || !_tip.IsOpen)) return;
         _hoverKey = point?.Key;
-        InvalidateVisual();
-        _tip.SetResourceReference(Control.BackgroundProperty, "PreviewHoverTipBackgroundBrush");
-        _tip.SetResourceReference(Control.ForegroundProperty, "PreviewHoverTipTextBrush");
+        RedrawPointerOverlay();
         _tip.Content = point is null ? null : BuildShotToolTip(point);
         _tip.IsOpen = point is not null;
     }
@@ -1463,8 +1515,8 @@ public sealed class CManualInspectionMapControl : Control
         if(!_gesture || !double.IsFinite(at.X) || !double.IsFinite(at.Y)) return;
         _last=at;_moved|=(at-_start).Length>4;
         if(_moved) InvalidateClickSelection();
-        if(_panning) _pan=_startPan+at-_start;
-        InvalidateVisual();
+        if (_panning) { _pan = _startPan + at - _start; InvalidateVisual(); }
+        else if (_moved) RedrawPointerOverlay();
     }
 
     private bool CompletePointerGesture(Point end)
@@ -1498,7 +1550,7 @@ public sealed class CManualInspectionMapControl : Control
                 else if (!additive) SelectionRequested?.Invoke(this, new([], null));
             }
         }
-        InvalidateVisual();return true;
+        RedrawPointerOverlay();return true;
     }
 
     public void SelectRectangle(Rect rectangle, bool additive)
@@ -1517,7 +1569,7 @@ public sealed class CManualInspectionMapControl : Control
     protected override void OnMouseLeave(MouseEventArgs e)
     {
         base.OnMouseLeave(e);
-        if (!_gesture) { _tip.IsOpen = false; _hoverKey = null; InvalidateVisual(); }
+        if (!_gesture) { _tip.IsOpen = false; _hoverKey = null; RedrawPointerOverlay(); }
     }
 
     protected override void OnMouseWheel(MouseWheelEventArgs e)
@@ -1734,12 +1786,14 @@ public sealed class CManualInspectionMapControl : Control
     private void CancelGesture(bool restorePan)
     {
         InvalidateClickSelection();
-        if (restorePan && _gesture && _panning) _pan = _startPan;
+        var panChanged = restorePan && _gesture && _panning && _pan != _startPan;
+        if (panChanged) _pan = _startPan;
         _gesture = false;
         _panning = false; _moved = false;_overviewClickCell=null;
         if (IsMouseCaptured) ReleaseMouseCapture();
         Cursor = IsPanTool ? Cursors.ScrollAll : Cursors.Cross;
-        InvalidateVisual();
+        if (panChanged) InvalidateVisual();
+        RedrawPointerOverlay();
     }
 }
 

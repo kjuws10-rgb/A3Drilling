@@ -177,7 +177,7 @@ public partial class CMonitorView : UserControl
         }
 
         grid.ScrollIntoView(row);
-        if (row.IsSelected)
+        if (ReferenceEquals(row, monitor.CoordinateSelectedShotCoordinateRow))
         {
             return;
         }

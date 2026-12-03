@@ -173,9 +173,8 @@ internal static class CRecipeCellPatternPreviewDrawing
             {
                 for (var column = 0; column < countX; column += sampleStep)
                 {
-                    var x = mapRect.Left + ((column + 0.5) * cellWidth);
-                    var y = mapRect.Top + ((row + 0.5) * cellHeight);
-                    AddCircle(geometryContext, x, y, pointSize);
+                    var point = GetShotMapPoint(mapRect, cellWidth, cellHeight, column + 1, row + 1);
+                    AddCircle(geometryContext, point.X, point.Y, pointSize);
                 }
             }
         }
@@ -408,7 +407,8 @@ internal static class CRecipeCellPatternPreviewDrawing
             var sampleStep = groups.Count <= maximumMaskedPreviewMarkers ? 1 : (int)Math.Ceiling(groups.Count / (double)maximumMaskedPreviewMarkers);
             for (var index = 0; index < groups.Count; index += sampleStep)
             {
-                var point = ToShotMapPoint(mapRect, cell, groups[index]);
+                var shot = groups[index];
+                var point = GetShotMapPoint(mapRect, cellWidth, cellHeight, shot.Column, shot.Row);
                 context.DrawEllipse(fillBrush, null, point, radius * 0.58, radius * 0.58);
                 context.DrawLine(pen, new Point(point.X - radius, point.Y - radius), new Point(point.X + radius, point.Y + radius));
                 context.DrawLine(pen, new Point(point.X - radius, point.Y + radius), new Point(point.X + radius, point.Y - radius));
@@ -424,30 +424,22 @@ internal static class CRecipeCellPatternPreviewDrawing
             return;
         }
 
-        var point = ToShotMapPoint(mapRect, cell, selectedGroup);
-        var x = Math.Clamp(point.X, mapRect.Left, mapRect.Right);
-        var y = Math.Clamp(point.Y, mapRect.Top, mapRect.Bottom);
+        var point = GetShotMapPoint(mapRect, mapRect.Width / cell.PatternLayout.GroupCountX,
+            mapRect.Height / cell.PatternLayout.GroupCountY, selectedGroup.Column, selectedGroup.Row);
+        var (x, y) = (point.X, point.Y);
         var markerBrush = selectedGroup.IsChessSkipped
             ? CreateBrush(255, 192, 132, 252)
             : selectedGroup.IsMasked || !selectedGroup.IsInsideGlass ? CreateBrush(255, 248, 113, 113) : CreateBrush(255, 251, 191, 36);
         var markerPen = new Pen(markerBrush, 2.0);
         markerPen.Freeze();
-        context.DrawEllipse(CreateBrush(150, 17, 24, 32), markerPen, new Point(x, y), 8.0, 8.0);
+        context.DrawEllipse(CreateBrush(150, 17, 24, 32), markerPen, point, 8.0, 8.0);
         context.DrawLine(markerPen, new Point(x - 12.0, y), new Point(x + 12.0, y));
         context.DrawLine(markerPen, new Point(x, y - 12.0), new Point(x, y + 12.0));
     }
 
-    private static Point ToShotMapPoint(Rect mapRect, ST_RECIPE_CELL_VIEW_MODEL cell, ST_SHOT_GROUP_EDITOR_ROW shotGroup)
-    {
-        var countX = cell.PatternLayout.GroupCountX;
-        var countY = cell.PatternLayout.GroupCountY;
-        var cellWidth = mapRect.Width / countX;
-        var cellHeight = mapRect.Height / countY;
-        var groupPitch = cell.PatternLayout.GroupPitchMillimeters;
-        var offsetScaleX = groupPitch > 0.0 ? cellWidth / groupPitch : 0.0;
-        var offsetScaleY = groupPitch > 0.0 ? cellHeight / groupPitch : 0.0;
-        return new Point(mapRect.Left + ((shotGroup.Column - 0.5) * cellWidth) + ((shotGroup.CorrectedCenterX - shotGroup.BaseCenterX) * offsetScaleX), mapRect.Top + ((shotGroup.Row - 0.5) * cellHeight) + ((shotGroup.CorrectedCenterY - shotGroup.BaseCenterY) * offsetScaleY));
-    }
+    // The dots, status markers and hit test use the same grid, regardless of machining offsets.
+    private static Point GetShotMapPoint(Rect mapRect, double cellWidth, double cellHeight, int column, int row) =>
+        new(mapRect.Left + ((column - 0.5) * cellWidth), mapRect.Top + ((row - 0.5) * cellHeight));
 
     private static bool IsLandscape(ST_CELL_PATTERN_LAYOUT patternLayout)
     {

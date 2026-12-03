@@ -49,6 +49,7 @@ public sealed class CReviewOffsetFile : CReviewOffsetFileBase
     private readonly Func<DateTimeOffset> _now;
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> StoreLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _fileLock;
+    private (string RecipeId, string Path, long Length, DateTime LastWrite, DateTime Created, ST_REVIEW_OFFSET_FILE_DATA Value)? _displayCache;
     private readonly Dictionary<string, ST_APPLY_HISTORY_CACHE> _applyHistoryCache
         = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ST_RECIPE_APPLY_HISTORY_CACHE> _recipeApplyHistoryCache
@@ -73,6 +74,39 @@ public sealed class CReviewOffsetFile : CReviewOffsetFileBase
     }
 
     public override string RootPath => _recipeRoot;
+
+    public override async Task<ST_REVIEW_OFFSET_FILE_DATA> LoadLatestForDisplay(string recipeId, CancellationToken cancellationToken = default)
+    {
+        await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var id = NormalizeRecipeId(recipeId);
+            if (string.IsNullOrWhiteSpace(id)) return ST_REVIEW_OFFSET_FILE_DATA.Empty(id);
+            var directory = GetRecipeOffsetDirectory(id);
+            var path = Directory.Exists(directory) ? EnumerateActiveFiles(directory).FirstOrDefault() : null;
+            if (path is null)
+            {
+                _displayCache = null;
+                return ST_REVIEW_OFFSET_FILE_DATA.Empty(id);
+            }
+
+            // @성능 [리뷰옵셋] 표시 캐시 - 변경되지 않은 파일은 다시 파싱하지 않는다. 적용은 LoadLatest로 원본을 검증한다.
+            var info = new FileInfo(path);
+            if (_displayCache is { } cached && cached.RecipeId == id && cached.Path == path
+                && info.Exists && cached.Length == info.Length && cached.LastWrite == info.LastWriteTimeUtc && cached.Created == info.CreationTimeUtc)
+                return cached.Value;
+
+            using var lease = await AcquireProcessLease(cancellationToken).ConfigureAwait(false);
+            path = Directory.Exists(directory) ? EnumerateActiveFiles(directory).FirstOrDefault() : null;
+            if (path is null) { _displayCache = null; return ST_REVIEW_OFFSET_FILE_DATA.Empty(id); }
+            info = new FileInfo(path);
+            var stamp = (info.Length, info.LastWriteTimeUtc, info.CreationTimeUtc);
+            var value = Load(id, path, cancellationToken);
+            _displayCache = (id, path, stamp.Length, stamp.LastWriteTimeUtc, stamp.CreationTimeUtc, value);
+            return value;
+        }
+        finally { _fileLock.Release(); }
+    }
 
     public override async Task<ST_REVIEW_OFFSET_FILE_DATA> LoadLatest(
         string recipeId,

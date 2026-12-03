@@ -61,10 +61,8 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
 
     public void RefreshMelsecNow() => PollMelsec(GetContext().MelsecGroup, CancellationToken.None);
 
-    public void RefreshMotorNow(CancellationToken cancellationToken = default)
-    {
-        PollMotorSerialized(true, cancellationToken);
-    }
+    public Task RefreshMotorNowAsync(CancellationToken cancellationToken = default) =>
+        Task.Run(() => PollMotorSerialized(true, cancellationToken), cancellationToken);
 
     public override void Run()
     {

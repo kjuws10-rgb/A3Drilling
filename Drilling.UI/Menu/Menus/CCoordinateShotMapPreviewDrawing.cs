@@ -99,7 +99,7 @@ internal static class CCoordinateShotMapPreviewDrawing
 
             if (selectedShot is not null)
             {
-                DrawSelectedShot(context, mapRect, cellWidth, cellHeight, selectedShot);
+                DrawSelectedShot(context, mapRect, cellWidth, cellHeight, selectedShot.GroupColumn, selectedShot.GroupRow);
             }
 
             var framePen = new Pen(CreateBrush(102, 136, 164), 1.4);
@@ -111,6 +111,23 @@ internal static class CCoordinateShotMapPreviewDrawing
         var image = new DrawingImage(drawing);
         image.Freeze();
         return new ST_COORDINATE_SHOT_MAP_RENDER(image, size.Width, size.Height);
+    }
+
+    public static ImageSource? AddSelection(ImageSource? background, int column, int row, int groupCountX, int groupCountY)
+    {
+        if (background is not DrawingImage image || groupCountX <= 0 || groupCountY <= 0)
+            return background;
+        var rect = GetMapRect(groupCountX, groupCountY);
+        var drawing = new DrawingGroup();
+        using (var context = drawing.Open())
+        {
+            context.DrawDrawing(image.Drawing);
+            DrawSelectedShot(context, rect, rect.Width / groupCountX, rect.Height / groupCountY, column, row);
+        }
+        drawing.Freeze();
+        var selected = new DrawingImage(drawing);
+        selected.Freeze();
+        return selected;
     }
 
     public static bool TryResolveShot(
@@ -176,13 +193,14 @@ internal static class CCoordinateShotMapPreviewDrawing
         Rect mapRect,
         double cellWidth,
         double cellHeight,
-        ST_COORDINATE_SHOT_MAP_POINT selectedShot)
+        int column,
+        int row)
     {
-        var x = mapRect.Left + ((selectedShot.GroupColumn + 0.5) * cellWidth);
-        var y = mapRect.Top + ((selectedShot.GroupRow + 0.5) * cellHeight);
+        var x = mapRect.Left + ((column + 0.5) * cellWidth);
+        var y = mapRect.Top + ((row + 0.5) * cellHeight);
         var selectedRect = new Rect(
-            mapRect.Left + (selectedShot.GroupColumn * cellWidth) + 0.6,
-            mapRect.Top + (selectedShot.GroupRow * cellHeight) + 0.6,
+            mapRect.Left + (column * cellWidth) + 0.6,
+            mapRect.Top + (row * cellHeight) + 0.6,
             Math.Max(0.1, cellWidth - 1.2),
             Math.Max(0.1, cellHeight - 1.2));
         var selectedBrush = CreateBrush(246, 196, 83);

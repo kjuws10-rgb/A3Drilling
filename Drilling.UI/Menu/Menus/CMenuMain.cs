@@ -2488,9 +2488,9 @@
         public IReadOnlyList<ST_REVIEW_LEVEL_LEGEND_ITEM> ReviewLevelLegendItems { get; }
         public string Header { get; private set; } = "Review Monitor · FINE";
         public string ProgressText { get; private set; } = "검사 대기";
-        public string Status { get; private set; } = "AUTO Review 실행은 아직 미연결입니다. 현재는 Manual FINE의 실제 진행 스냅샷도 표시합니다.";
+        public string Status { get; private set; } = "AUTO Review 대기 · Manual/AUTO FINE 진행 상태를 표시합니다.";
         public string Tolerance { get; private set; } = "Tolerance X / Y : -";
-        public string OffsetStatus { get; private set; } = "검사 결과 대기 · AUTO 보정 저장 연결 전";
+        public string OffsetStatus { get; private set; } = "Stage Review START 대기 · 보정 미저장";
         public string ResultFile { get; private set; } = "";
         public Visibility FinalVisibility { get; private set; } = Visibility.Collapsed;
         public int ResultRefreshCount { get; private set; }

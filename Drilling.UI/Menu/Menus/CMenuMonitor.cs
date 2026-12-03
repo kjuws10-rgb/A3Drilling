@@ -102,6 +102,17 @@ namespace Drilling.UI.Menu.Menus
         private string _coordinateReviewOffsetError = "";
         private string _coordinateReviewSavedInfo = "";
         private string _coordinateReviewSavedToolTip = "";
+        private CoordinatePlanCache? _coordinatePlanCache;
+        private CoordinateSelectionContext? _coordinateSelectionContext;
+        private ST_RECIPE_DEFINITION? _coordinateDisplayRecipe;
+        private IReadOnlyList<ST_SYSTEM_PARAMETER>? _coordinateDisplayOptions, _coordinateDisplayMotors;
+        private sealed record CoordinatePlanCache(string RecipeId, string OffsetVersion,
+            IReadOnlyDictionary<string, string> SourceParameters, IReadOnlyDictionary<string, string> Parameters,
+            ST_SHOT_COORDINATE_PLAN? Plan = null);
+        private sealed record CoordinateSelectionContext(string RecipeSelection, string Basis, int CellNo,
+            ST_RECIPE_DEFINITION Recipe, ST_REVIEW_OFFSET_FILE_DATA Offset,
+            IReadOnlyDictionary<string, string> Parameters, IReadOnlyList<ST_MONITOR_COORDINATE_VALUE_ROW> ValueRows,
+            IReadOnlyDictionary<string, ST_HEAD_SHOT_POINT> Shots, ImageSource? MapBackground);
         private static readonly string[] MonitorTabs = ["PRODUCT", "LASER", "ATTENUATOR", "BET", "MELSEC", "XPS", "PICO MOTOR", "COORDINATE VIEWER", "LOG VIEWER"];
         private static readonly string[] HomeTypeOptions = ["1: Current Position as HOME", "4: Negative End Limit as HOME", "5: End Run Offset Init (Service)"];
         public IReadOnlyList<ST_SCREEN_SECTION> DeviceTabs { get; private set; } = [];
@@ -1056,8 +1067,8 @@ namespace Drilling.UI.Menu.Menus
             return Task.CompletedTask;
         }
 
-        // The coordinate viewer is mostly static. Poll the authoritative Review file version,
-        // and rebuild only when that model's saved offset changes (including Undo/Redo/Init).
+        // The coordinate viewer is mostly static. Rebuild only when the recipe, settings, or
+        // saved-offset display snapshot changes (including Undo/Redo/Init).
         // Never write Recipe parameters or issue a device operation from this display refresh.
         private async Task RefreshCoordinateReviewOffsets(CancellationToken token)
         {
@@ -1075,16 +1086,25 @@ namespace Drilling.UI.Menu.Menus
                         await _refreshCurrentScreen();
                     return;
                 }
-                var saved = await Task.Run(() => _reviewOffsetFile.LoadLatest(recipe.Id, token), token);
+                var (saved, options, motors) = await Task.Run(async () =>
+                {
+                    var file = await _reviewOffsetFile.LoadLatestForDisplay(recipe.Id, token).ConfigureAwait(false);
+                    return (file, _settingManager.LoadSection(EN_SETTING_TAB.Option, token),
+                        _settingManager.LoadSection(EN_SETTING_TAB.Motor, token));
+                }, token);
                 token.ThrowIfCancellationRequested();
                 if (!StillSelected()) return;
                 var version = CoordinateReviewOffsetVersion(recipe.Id, saved);
-                if (version != _coordinateReviewOffsetVersion)
+                if (version != _coordinateReviewOffsetVersion || !ReferenceEquals(_coordinateDisplayRecipe, recipe)
+                    || !ReferenceEquals(_coordinateDisplayOptions, options) || !ReferenceEquals(_coordinateDisplayMotors, motors))
                     await _refreshCurrentScreen();
                 if (!StillSelected()) return;
                 // A successful unchanged read ends an earlier error episode as well.
-                _coordinateReviewOffsetError = "";
-                NotifyCoordinateReviewSavedInfo();
+                if (_coordinateReviewOffsetError.Length != 0)
+                {
+                    _coordinateReviewOffsetError = "";
+                    NotifyCoordinateReviewSavedInfo();
+                }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
             catch (Exception error)
@@ -1397,7 +1417,7 @@ namespace Drilling.UI.Menu.Menus
             _setStatusMessage(result.Message);
             if (SelectedTab == "XPS")
             {
-                _statusPollingService.RefreshMotorNow();
+                await _statusPollingService.RefreshMotorNowAsync();
             }
 
             if (SelectedTab is "XPS" or "LASER" or "ATTENUATOR" or "BET" or "POWER METER" or "PICO MOTOR")
@@ -2854,9 +2874,43 @@ namespace Drilling.UI.Menu.Menus
                 return;
             }
 
-            _coordinateSelectedShotKey = shotKey.Trim();
+            shotKey = shotKey.Trim();
+            if (_coordinateSelectedShotKey.Equals(shotKey, StringComparison.OrdinalIgnoreCase)) return;
+            _coordinateSelectedShotKey = shotKey;
             _setStatusMessage($"Coordinate viewer {_coordinateSelectedShotKey} selected.");
-            await _refreshCurrentScreen();
+            if (!TryApplyCoordinateShotSelection(shotKey)) await _refreshCurrentScreen();
+        }
+
+        private bool TryApplyCoordinateShotSelection(string shotKey)
+        {
+            if (SelectedTab != "COORDINATE VIEWER" || !_coordinateIsCellDetailVisible ||
+                _coordinateSelectionContext is not { } context || context.CellNo != _coordinateSelectedCellNo ||
+                context.Basis != _coordinateBasis ||
+                !context.RecipeSelection.Equals((_selectedRecipeIdProvider() ?? "").Trim(), StringComparison.OrdinalIgnoreCase) ||
+                !context.Shots.TryGetValue(shotKey, out var shot))
+                return false;
+
+            // @성능 [좌표뷰어] Shot 선택 - 좌표 계획과 표는 그대로 두고 선택된 한 점의 상세만 갱신한다.
+            var rows = context.ValueRows.ToList();
+            var calculation = BuildCoordinateCalculationRows(shot, context.Parameters);
+            var display = BuildCoordinateShotDetail(shot, calculation, context.Parameters, rows);
+            var review = BuildCoordinateReviewSavedInfo(context.Recipe, context.Offset, shot, context.Parameters);
+            CoordinateValueRows = rows;
+            CoordinateCalculationRows = calculation.Rows;
+            CoordinateCalculationSummary = display.CalculationSummary;
+            CoordinateOffsetPreviewImage = display.Image;
+            CoordinateOffsetPreviewSummary = display.OffsetSummary;
+            CoordinateSelectedShotCoordinateRow = CoordinateShotCoordinateRows.FirstOrDefault(row =>
+                row.ShotKey.Equals(shotKey, StringComparison.OrdinalIgnoreCase));
+            CoordinateShotMapImage = AddCoordinateShotSelection(context.MapBackground, shot);
+            _coordinateReviewSavedInfo = review.Text;
+            _coordinateReviewSavedToolTip = review.ToolTip;
+            NotifyCoordinateReviewSavedInfo();
+            NotifyMonitorLiveProperties(nameof(CoordinateValueRows), nameof(CoordinateCalculationRows),
+                nameof(CoordinateHasCalculationRows), nameof(CoordinateCalculationSummary), nameof(CoordinateOffsetPreviewImage),
+                nameof(CoordinateOffsetPreviewSummary), nameof(CoordinateSelectedShotCoordinateRow),
+                nameof(CoordinateShotMapImage), nameof(CoordinateSelectedShotName));
+            return true;
         }
 
         public async Task SelectCoordinateShotFromGrid(string shotKey)
@@ -3168,6 +3222,7 @@ namespace Drilling.UI.Menu.Menus
 
         private async Task<ST_MONITOR_COORDINATE_VIEWER_DATA> BuildCoordinateViewerData(CancellationToken cancellationToken)
         {
+            _coordinateSelectionContext = null;
             var requestedSelection = (_selectedRecipeIdProvider() ?? "").Trim();
             bool SameSelection() => requestedSelection.Equals((_selectedRecipeIdProvider() ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
             ST_MONITOR_COORDINATE_VIEWER_DATA SelectionChanged() => BuildUnavailableCoordinateViewerData(
@@ -3176,21 +3231,31 @@ namespace Drilling.UI.Menu.Menus
             try { recipe = await LoadSelectedCoordinateRecipe(cancellationToken); }
             catch (Exception) when (!cancellationToken.IsCancellationRequested && !SameSelection()) { return SelectionChanged(); }
             if (!SameSelection()) return SelectionChanged();
-            var settings = new List<ST_SYSTEM_PARAMETER>();
-            settings.AddRange(_settingManager.LoadSection(EN_SETTING_TAB.Option, cancellationToken));
-            settings.AddRange(_settingManager.LoadSection(EN_SETTING_TAB.Motor, cancellationToken));
+            var options = _settingManager.LoadSection(EN_SETTING_TAB.Option, cancellationToken);
+            var motors = _settingManager.LoadSection(EN_SETTING_TAB.Motor, cancellationToken);
+            IReadOnlyList<ST_SYSTEM_PARAMETER> settings = [.. options, .. motors];
             var basis = NormalizeCoordinateBasis(_coordinateBasis);
             _coordinateBasis = string.IsNullOrWhiteSpace(basis) ? "DESIGN" : basis;
             if (recipe is null) return BuildUnavailableCoordinateViewerData(requestedSelection);
 
-            var parameterMap = BuildCoordinateParameterMap(recipe, settings);
+            var sourceParameters = BuildCoordinateParameterMap(recipe, settings);
             ST_REVIEW_OFFSET_FILE_DATA reviewOffsetFile;
-            try { reviewOffsetFile = await _reviewOffsetFile.LoadLatest(recipe.Id, cancellationToken); }
+            try { reviewOffsetFile = await Task.Run(() => _reviewOffsetFile.LoadLatestForDisplay(recipe.Id, cancellationToken), cancellationToken); }
             catch (Exception) when (!cancellationToken.IsCancellationRequested && !SameSelection()) { return SelectionChanged(); }
             if (!SameSelection()) return SelectionChanged();
-            // The latest model file is authoritative. Validate its model and rows before drawing;
-            // never let Recipe/Setting preview values become a second Review Offset store.
-            parameterMap = CReviewOffsetDisplaySnapshot.Create(recipe.Id, reviewOffsetFile).ApplyToCopy(parameterMap);
+            var offsetVersion = CoordinateReviewOffsetVersion(recipe.Id, reviewOffsetFile);
+            var cached = _coordinatePlanCache;
+            if (cached is null || !cached.RecipeId.Equals(recipe.Id, StringComparison.OrdinalIgnoreCase)
+                || cached.OffsetVersion != offsetVersion || cached.SourceParameters.Count != sourceParameters.Count
+                || sourceParameters.Any(pair => !cached.SourceParameters.TryGetValue(pair.Key, out var value) || value != pair.Value))
+            {
+                var parameters = await Task.Run(() => CReviewOffsetDisplaySnapshot.Create(recipe.Id, reviewOffsetFile)
+                    .ApplyToCopy(sourceParameters), cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!SameSelection()) return SelectionChanged();
+                _coordinatePlanCache = cached = new(recipe.Id, offsetVersion, sourceParameters, parameters);
+            }
+            var parameterMap = cached.Parameters;
             var recipeCellCount = Math.Max(CCellPatternCalculator.MinCellCount, ReadCoordinateInt(parameterMap, CCellPatternCalculator.MinCellCount, "MAX_CELL_NUMBER"));
             if (_coordinateIsCellDetailVisible)
             {
@@ -3203,14 +3268,18 @@ namespace Drilling.UI.Menu.Menus
             }
 
             ST_SHOT_COORDINATE_PLAN? coordinatePlan = null;
-            var valueRows = BuildCoordinateValueRows(recipe, settings, recipeCellCount, parameterMap).ToList();
+            var baseRows = BuildCoordinateValueRows(recipe, settings, recipeCellCount, parameterMap);
+            var valueRows = baseRows.ToList();
             if (_coordinateIsCellDetailVisible)
             {
                 try
                 {
-                    coordinatePlan = CShotCoordinatePlanBuilder.Build(parameterMap);
+                    coordinatePlan = cached.Plan ?? await Task.Run(() => CShotCoordinatePlanBuilder.Build(parameterMap), cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!SameSelection()) return SelectionChanged();
+                    if (cached.Plan is null) _coordinatePlanCache = cached with { Plan = coordinatePlan };
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     valueRows.Insert(0, new ST_MONITOR_COORDINATE_VALUE_ROW("PLAN", "ERROR", "Coordinate Plan", ex.Message, "", "CShotCoordinatePlanBuilder.Build"));
                 }
@@ -3256,6 +3325,7 @@ namespace Drilling.UI.Menu.Menus
             var shotCoordinateSummary = "Select a cell to view all shot coordinates.";
             ImageSource? offsetPreviewImage = null;
             var offsetPreviewSummary = "Select a shot to compare its basis position.";
+            CoordinateSelectionContext? selectionContext = null;
             if (_coordinateIsCellDetailVisible && coordinatePlan is not null)
             {
                 var selectedCellShots = coordinatePlan.Shots.Where(MatchesCellNo).OrderBy(SelectGroupRow).ThenBy(SelectGroupColumn).ThenBy(SelectCellShotNo).ToArray();
@@ -3316,40 +3386,16 @@ namespace Drilling.UI.Menu.Menus
 
                 if (selectedShot is not null && selectedCalculation is not null)
                 {
-                    InsertCoordinateSelectedShotRows(valueRows, BuildCoordinateSelectedShotRows(selectedShot, parameterMap));
                     calculationRows = selectedCalculation.Rows;
-                    if (selectedCalculation.IsReviewCamera)
-                    {
-                        offsetPreviewImage = CCoordinateOffsetPreviewDrawing.CreateReviewCamera(
-                            selectedCalculation.XAxisLabel,
-                            selectedCalculation.YAxisLabel,
-                            selectedCalculation.MachiningDeltaX,
-                            selectedCalculation.MachiningDeltaY,
-                            selectedCalculation.DeltaX,
-                            selectedCalculation.DeltaY,
-                            selectedCalculation.XPositiveDirection,
-                            selectedCalculation.YPositiveDirection,
-                            _coordinateOffsetPreviewMinimum,
-                            _coordinateOffsetPreviewMaximum);
-                        offsetPreviewSummary = $"MACHINING {selectedCalculation.XAxisLabel} {FormatCoordinateValue(selectedCalculation.BaseX + selectedCalculation.MachiningDeltaX)} / {selectedCalculation.YAxisLabel} {FormatCoordinateValue(selectedCalculation.BaseY + selectedCalculation.MachiningDeltaY)}  |  INSPECTION {selectedCalculation.XAxisLabel} {FormatCoordinateValue(selectedCalculation.AppliedX)} / {selectedCalculation.YAxisLabel} {FormatCoordinateValue(selectedCalculation.AppliedY)}";
-                    }
-                    else
-                    {
-                        offsetPreviewImage = CCoordinateOffsetPreviewDrawing.Create(
-                            selectedCalculation.XAxisLabel,
-                            selectedCalculation.YAxisLabel,
-                            selectedCalculation.DeltaX,
-                            selectedCalculation.DeltaY,
-                            selectedCalculation.XPositiveDirection,
-                            selectedCalculation.YPositiveDirection,
-                            _coordinateOffsetPreviewMinimum,
-                            _coordinateOffsetPreviewMaximum);
-                        offsetPreviewSummary = $"BASE {selectedCalculation.XAxisLabel} {FormatCoordinateValue(selectedCalculation.BaseX)} / {selectedCalculation.YAxisLabel} {FormatCoordinateValue(selectedCalculation.BaseY)}  ->  APPLIED {selectedCalculation.XAxisLabel} {FormatCoordinateValue(selectedCalculation.AppliedX)} / {selectedCalculation.YAxisLabel} {FormatCoordinateValue(selectedCalculation.AppliedY)}";
-                    }
-                    calculationSummary = $"CELL{selectedShot.CellNo:000} / {CReviewShotNameFormatter.ToMatrixName(selectedShot.CellShotNo, selectedShot.GroupCountX)} / H{selectedShot.HeadNo:00}";
+                    (offsetPreviewImage, offsetPreviewSummary, calculationSummary) =
+                        BuildCoordinateShotDetail(selectedShot, selectedCalculation, parameterMap, valueRows);
                 }
 
-                shotMap = BuildCoordinateShotMap(shotMatrixRows, _coordinateSelectedShotKey);
+                shotMap = BuildCoordinateShotMap(shotMatrixRows, "");
+                selectionContext = new(requestedSelection, _coordinateBasis, _coordinateSelectedCellNo, recipe,
+                    reviewOffsetFile, parameterMap, baseRows,
+                    selectedCellShots.ToDictionary(shot => shot.ShotKey, StringComparer.OrdinalIgnoreCase), shotMap.Image);
+                if (selectedShot is not null) shotMap = shotMap with { Image = AddCoordinateShotSelection(shotMap.Image, selectedShot) };
             }
 
             var currentCellNo = _coordinateIsCellDetailVisible ? _coordinateSelectedCellNo : 0;
@@ -3358,7 +3404,11 @@ namespace Drilling.UI.Menu.Menus
                 cellCount,
                 currentCellNo);
             if (!SameSelection()) return SelectionChanged();
-            _coordinateReviewOffsetVersion = CoordinateReviewOffsetVersion(recipe.Id, reviewOffsetFile);
+            _coordinateSelectionContext = selectionContext;
+            _coordinateDisplayRecipe = recipe;
+            _coordinateDisplayOptions = options;
+            _coordinateDisplayMotors = motors;
+            _coordinateReviewOffsetVersion = offsetVersion;
             _coordinateReviewOffsetError = "";
             var reviewInfo = BuildCoordinateReviewSavedInfo(recipe, reviewOffsetFile, selectedShot, parameterMap);
             return new ST_MONITOR_COORDINATE_VIEWER_DATA(
@@ -3382,6 +3432,29 @@ namespace Drilling.UI.Menu.Menus
                 GetCoordinateBasisDescription(_coordinateBasis)
             ) { ReviewSavedInfoText = reviewInfo.Text, ReviewSavedInfoToolTip = reviewInfo.ToolTip };
         }
+
+        private (ImageSource? Image, string OffsetSummary, string CalculationSummary) BuildCoordinateShotDetail(
+            ST_HEAD_SHOT_POINT shot, ST_MONITOR_COORDINATE_CALCULATION_RESULT calculation,
+            IReadOnlyDictionary<string, string> parameters, List<ST_MONITOR_COORDINATE_VALUE_ROW> rows)
+        {
+            InsertCoordinateSelectedShotRows(rows, BuildCoordinateSelectedShotRows(shot, parameters));
+            var (x, y) = (calculation.XAxisLabel, calculation.YAxisLabel);
+            var image = calculation.IsReviewCamera
+                ? CCoordinateOffsetPreviewDrawing.CreateReviewCamera(x, y, calculation.MachiningDeltaX, calculation.MachiningDeltaY,
+                    calculation.DeltaX, calculation.DeltaY, calculation.XPositiveDirection, calculation.YPositiveDirection,
+                    _coordinateOffsetPreviewMinimum, _coordinateOffsetPreviewMaximum)
+                : CCoordinateOffsetPreviewDrawing.Create(x, y, calculation.DeltaX, calculation.DeltaY,
+                    calculation.XPositiveDirection, calculation.YPositiveDirection, _coordinateOffsetPreviewMinimum, _coordinateOffsetPreviewMaximum);
+            string Position(double px, double py) => $"{x} {FormatCoordinateValue(px)} / {y} {FormatCoordinateValue(py)}";
+            var applied = Position(calculation.AppliedX, calculation.AppliedY);
+            var summary = calculation.IsReviewCamera
+                ? $"MACHINING {Position(calculation.BaseX + calculation.MachiningDeltaX, calculation.BaseY + calculation.MachiningDeltaY)}  |  INSPECTION {applied}"
+                : $"BASE {Position(calculation.BaseX, calculation.BaseY)}  ->  APPLIED {applied}";
+            return (image, summary, $"CELL{shot.CellNo:000} / {CReviewShotNameFormatter.ToMatrixName(shot.CellShotNo, shot.GroupCountX)} / H{shot.HeadNo:00}");
+        }
+
+        private static ImageSource? AddCoordinateShotSelection(ImageSource? background, ST_HEAD_SHOT_POINT shot) =>
+            CCoordinateShotMapPreviewDrawing.AddSelection(background, shot.GroupColumn, shot.GroupRow, shot.GroupCountX, shot.GroupCountY);
 
         private ST_MONITOR_COORDINATE_VIEWER_DATA BuildUnavailableCoordinateViewerData(string requested, bool selectionChanged = false)
         {
