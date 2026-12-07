@@ -1509,12 +1509,14 @@
 
     public static class CProgramOpenLog
     {
-        private static string LogDirectory
+        private static string? _logDirectory;
+
+        private static string LogDirectory => _logDirectory ?? Path.Combine(FindProjectRoot(), "Log", "ProgramOpen");
+
+        public static void UseConfigRoot(string configRoot)
         {
-            get
-            {
-                return Path.Combine(FindProjectRoot(), "Log", "ProgramOpen");
-            }
+            var root = Directory.GetParent(configRoot)?.FullName ?? configRoot;
+            _logDirectory = Path.Combine(root, "Log", "ProgramOpen");
         }
 
         public static string LogPath

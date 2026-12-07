@@ -3641,16 +3641,19 @@ namespace Drilling.Common.Review
             if (measurements.Concat(targets).Any(point => !double.IsFinite(point.DesignX) || !double.IsFinite(point.DesignY)) || measurements.Any(point => !double.IsFinite(point.ErrorX) || !double.IsFinite(point.ErrorY)))
                 throw new InvalidOperationException("Shot 좌표 또는 검사 결과가 올바르지 않습니다.");
             var targetInputs = targets.Select(point => new ST_FINE_INTERPOLATION_POINT<ST_REVIEW_PLAN_POINT>(
-                point, point.CellNo, point.DesignX, point.DesignY, 0, 0)).ToArray();
+                point, point.CellNo, point.DesignX, point.DesignY, 0, 0) { MatrixColumn = MatrixColumn(point) }).ToArray();
             var measurementInputs = measurements.Select(point =>
             {
                 var converted = VisionErrorToStageOffset(point.ErrorX, point.ErrorY, flip);
                 return new ST_FINE_INTERPOLATION_POINT<ST_REVIEW_PLAN_POINT>(
-                    point, point.CellNo, point.DesignX, point.DesignY, converted.X, converted.Y);
+                    point, point.CellNo, point.DesignX, point.DesignY, converted.X, converted.Y) { MatrixColumn = MatrixColumn(point) };
             }).ToArray();
             return CFineOffsetInterpolator.Calculate(targetInputs, measurementInputs)
                 .Select(value => new ST_FINE_OFFSET_DELTA(value.Value, value.X, value.Y))
                 .ToArray();
+
+            static int? MatrixColumn(ST_REVIEW_PLAN_POINT point) =>
+                point.ShotNo > 0 && point.PixelCountX > 0 ? (point.ShotNo - 1) % point.PixelCountX : null;
         }
 #endregion
 

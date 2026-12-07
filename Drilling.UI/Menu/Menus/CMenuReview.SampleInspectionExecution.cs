@@ -30,7 +30,7 @@ public sealed partial class CMenuReview
 
         var preview = BuildSampleInspectionPreview(request);
         if (preview.Targets.Count == 0)
-            throw new InvalidOperationException("검사 대상 Shot이 없습니다. 검사 조건 또는 Shot 선택을 확인해 주세요.");
+            throw new InvalidOperationException(preview.ValidationMessage ?? "검사 대상 Shot이 없습니다. 검사 조건 또는 Shot 선택을 확인해 주세요.");
 
         var detail = $"Recipe: {recipeId}\n{preview.Summary}\n{request.InspectionMethod} / Beam {request.BeamNo}";
         var shift = (X: 0.0, Y: 0.0);
@@ -234,7 +234,10 @@ public sealed partial class CMenuReview
         IReadOnlyList<CSampleInspectionTarget> confirmedTargets)
     {
         var confirmed = confirmedTargets.ToHashSet();
-        var targets = BuildSampleInspectionPreview(request, allPlan).Targets;
+        var preview = BuildSampleInspectionPreview(request, allPlan);
+        var targets = preview.Targets;
+        if (preview.ValidationMessage is { } validationMessage)
+            throw new InvalidOperationException(validationMessage);
         if (confirmed.Count == 0 || !confirmed.SetEquals(targets))
             throw new InvalidOperationException("Recipe 또는 Setting 변경으로 검사 대상이 달라졌습니다. 도면을 다시 확인해 주세요.");
 

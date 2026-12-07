@@ -5,11 +5,14 @@
         public static ST_REVIEW_RULE_PLAN Build(ST_REVIEW_PLAN plan, ST_REVIEW_RULE_CONFIGURATION configuration)
         {
             ArgumentNullException.ThrowIfNull(plan);
+            if (configuration.Rule == EN_REVIEW_CORRECTION_RULE.Fine && !configuration.IsZeroLineFollowUp)
+                return BuildFine(plan, configuration);
+
             var targets = configuration.Rule switch
             {
                 EN_REVIEW_CORRECTION_RULE.Simple => BuildSimple(plan, configuration.ReferenceShotKey),
                 EN_REVIEW_CORRECTION_RULE.Rough => BuildRough(plan, configuration.RoughReference, configuration.Scope),
-                EN_REVIEW_CORRECTION_RULE.Fine => BuildFine(plan, configuration.FineLineCount),
+                EN_REVIEW_CORRECTION_RULE.Fine => BuildUnshiftedFine(plan, configuration.FineLineCount),
                 EN_REVIEW_CORRECTION_RULE.Edge => BuildEdge(plan),
                 _ => []
             };
@@ -51,7 +54,7 @@
                     for (var column = 0; column < cell.Columns; column++)
                     {
                         var point = GetPoint(plan, cell, row, column);
-                        if (!IsExecutableRoughPoint(point) || !targetYByHead.TryGetValue(point.HeadNo, out var targetY))
+                        if (!IsExecutablePoint(point) || !targetYByHead.TryGetValue(point.HeadNo, out var targetY))
                         {
                             continue;
                         }
@@ -115,7 +118,7 @@
                         for (var column = 0; column < cell.Columns; column++)
                         {
                             var point = GetPoint(plan, cell, row, column);
-                            if (point.HeadNo != headNo || !IsExecutableRoughPoint(point))
+                            if (point.HeadNo != headNo || !IsExecutablePoint(point))
                             {
                                 continue;
                             }
@@ -237,22 +240,6 @@
             }
         }
 
-        private static int FindNearestRow(double firstY, double lastY, int rowCount, double targetY)
-        {
-            if (rowCount <= 1 || !double.IsFinite(firstY) || !double.IsFinite(lastY) || !double.IsFinite(targetY))
-            {
-                return 0;
-            }
-
-            var rowStepY = (lastY - firstY) / (rowCount - 1);
-            if (!double.IsFinite(rowStepY) || Math.Abs(rowStepY) <= double.Epsilon)
-            {
-                return 0;
-            }
-
-            return Math.Clamp((int)Math.Round((targetY - firstY) / rowStepY, MidpointRounding.AwayFromZero), 0, rowCount - 1);
-        }
-
         private static bool IsEarlierRoughPoint(ST_REVIEW_PLAN_POINT candidate, ST_REVIEW_PLAN_POINT selected, double targetY)
         {
             var candidateDistance = Math.Abs(candidate.DesignY - targetY);
@@ -279,13 +266,8 @@
             return cellComparison != 0 ? cellComparison < 0 : candidate.ShotNo < selected.ShotNo;
         }
 
-        private static IReadOnlyList<ST_REVIEW_RULE_TARGET> BuildFine(ST_REVIEW_PLAN plan, int lineCount)
+        private static IReadOnlyList<ST_REVIEW_RULE_TARGET> BuildUnshiftedFine(ST_REVIEW_PLAN plan, int lineCount)
         {
-            if (plan.Points is IReviewCellPointSource)
-            {
-                return BuildFineFromCellSource(plan, lineCount);
-            }
-
             return plan.Points.Where(point => point.CellNo > 0 && point.HeadNo > 0 && double.IsFinite(point.DesignY)).GroupBy(point => point.CellNo).OrderBy(cell => cell.Key).SelectMany(cell =>
             {
                 var rows = cell.GroupBy(point => CoordinateKey(point.DesignY)).OrderBy(row => row.Key).ToArray();
@@ -293,7 +275,7 @@
             }).ToArray();
         }
 
-        private static bool IsExecutableRoughPoint(ST_REVIEW_PLAN_POINT point) => point.HeadNo > 0 && point.Use && string.IsNullOrWhiteSpace(point.ExclusionReason) && double.IsFinite(point.DesignX) && double.IsFinite(point.DesignY);
+        private static bool IsExecutablePoint(ST_REVIEW_PLAN_POINT point) => point.HeadNo > 0 && point.Use && string.IsNullOrWhiteSpace(point.ExclusionReason) && double.IsFinite(point.DesignX) && double.IsFinite(point.DesignY);
         private static IReadOnlyList<ST_REVIEW_RULE_TARGET> BuildEdge(ST_REVIEW_PLAN plan)
         {
             var targets = new List<ST_REVIEW_RULE_TARGET>();
@@ -358,66 +340,107 @@
             }
         }
 
-        private static IReadOnlyList<ST_REVIEW_RULE_TARGET> BuildFineFromCellSource(ST_REVIEW_PLAN plan, int requestedCount)
+        private static ST_REVIEW_RULE_PLAN BuildFine(ST_REVIEW_PLAN plan, ST_REVIEW_RULE_CONFIGURATION configuration)
         {
-            var cells = EnumerateCells(plan).ToArray();
-            var cellRanges = cells.Select(cell => CreateFineCellRange(plan, cell)).Where(range => range.HasAssignedPoint).ToArray();
-            if (cellRanges.Length == 0)
-            {
-                return[];
-            }
-
             var selected = new List<ST_REVIEW_RULE_TARGET>();
-            foreach (var range in cellRanges)
+            foreach (var cell in EnumerateFineCells(plan))
             {
-                // Distribute lines independently within each Cell's Shot range.
-                var count = Math.Clamp(requestedCount, 1, Math.Min(7, range.Cell.Rows));
-                var targetRows = count == 1 ? new[]
+                var (cellNo, y, getRow) = cell;
+                var rows = Enumerable.Range(0, y.Length).OrderBy(row => y[row]).ToArray();
+                var count = Math.Clamp(configuration.FineLineCount, 1, 7);
+                var clean = new bool?[rows.Length];
+                var hasAssignedPoint = false;
+                bool IsClean(int index)
                 {
-                    range.MinimumY + ((range.MaximumY - range.MinimumY) / 2.0)
+                    if (clean[index] is bool cached) return cached;
+                    var hasMask = false;
+                    var hasTarget = false;
+                    foreach (var point in getRow(rows[index]))
+                    {
+                        hasAssignedPoint |= point.HeadNo > 0;
+                        hasMask |= point.ExclusionReason.StartsWith("MASKING", StringComparison.OrdinalIgnoreCase);
+                        hasTarget |= IsExecutablePoint(point);
+                    }
+                    var eligible = !hasMask && hasTarget && double.IsFinite(y[rows[index]]);
+                    clean[index] = eligible;
+                    return eligible;
                 }
 
-                : Enumerable.Range(0, count).Select(index => range.MinimumY + ((range.MaximumY - range.MinimumY) * index / (count - 1.0))).ToArray();
-                var selectedRows = new HashSet<int>();
-                for (var targetIndex = 0; targetIndex < targetRows.Length; targetIndex++)
+                var indices = Enumerable.Range(0, rows.Length);
+                var available = indices.Where(IsClean).Take(count).ToArray();
+                if (available.Length < count)
                 {
-                    var nearestRow = FindNearestRow(range.FirstRowY, range.LastRowY, range.Cell.Rows, targetRows[targetIndex]);
-                    var rowStep = range.Cell.Rows <= 1 ? 0 : (range.LastRowY - range.FirstRowY) / (range.Cell.Rows - 1);
-                    var row = Enumerable.Range(Math.Max(0, nearestRow - 1), Math.Min(range.Cell.Rows - 1, nearestRow + 1) - Math.Max(0, nearestRow - 1) + 1).OrderBy(candidate => Math.Abs(range.FirstRowY + rowStep * candidate - targetRows[targetIndex])).ThenBy(candidate => range.FirstRowY + rowStep * candidate).First();
-                    if (!selectedRows.Add(row))
-                        continue;
-                    for (var column = 0; column < range.Cell.Columns; column++)
+                    if (!hasAssignedPoint) continue;
+                    return new(configuration, [])
                     {
-                        var point = GetPoint(plan, range.Cell, row, column);
-                        if (point.HeadNo > 0 && double.IsFinite(point.DesignX) && double.IsFinite(point.DesignY))
-                        {
-                            selected.Add(CreateTarget(point, $"CELL {point.CellNo:00} LINE {targetIndex + 1}"));
-                        }
-                    }
+                        ValidationMessage = $"CELL {cellNo:00}: FINE {count}줄 검사에 사용할 수 있는 마스킹 없는 줄이 {available.Length}개뿐입니다."
+                    };
                 }
+
+                var chosen = new int[count];
+                IEnumerable<int> Nearest(int start, int end, double targetY) => Enumerable.Range(start, end - start + 1)
+                    .OrderBy(index => CoordinateKey(Math.Abs(y[rows[index]] - targetY)));
+                int Closest(int start, int end, double targetY)
+                {
+                    var original = y[rows[Nearest(0, rows.Length - 1, targetY).First()]];
+                    return Nearest(start, end, original).First(IsClean);
+                }
+                void SelectInterior(int left, int right)
+                {
+                    if (right - left < 2) return;
+                    // Choose the middle slot first, leaving enough distinct clean rows on both sides.
+                    var slot = (left + right) / 2;
+                    var lower = Enumerable.Range(chosen[left] + 1, chosen[right] - chosen[left] - 1)
+                        .Where(IsClean).Skip(slot - left - 1).First();
+                    var upper = Enumerable.Range(chosen[left] + 1, chosen[right] - chosen[left] - 1).Reverse()
+                        .Where(IsClean).Skip(right - slot - 1).First();
+                    var targetY = y[rows[0]] + (y[rows[^1]] - y[rows[0]]) * slot / (count - 1);
+                    chosen[slot] = Closest(lower, upper, targetY);
+                    SelectInterior(left, slot);
+                    SelectInterior(slot, right);
+                }
+
+                if (count == 1)
+                    chosen[0] = Closest(0, rows.Length - 1, (y[rows[0]] + y[rows[^1]]) / 2);
+                else
+                {
+                    chosen[0] = available[0];
+                    chosen[^1] = indices.Reverse().First(IsClean);
+                    SelectInterior(0, count - 1);
+                }
+
+                for (var line = 0; line < chosen.Length; line++)
+                    foreach (var point in getRow(rows[chosen[line]]))
+                    {
+                        if (point.HeadNo > 0 && double.IsFinite(point.DesignX) && double.IsFinite(point.DesignY))
+                            selected.Add(CreateTarget(point, $"CELL {point.CellNo:00} LINE {line + 1}"));
+                    }
             }
 
-            return selected.DistinctBy(item => item.ShotKey, StringComparer.OrdinalIgnoreCase).ToArray();
+            return new(configuration, selected);
         }
 
-        private static FineCellRange CreateFineCellRange(ST_REVIEW_PLAN plan, CellSlice cell)
+        private static IEnumerable<(int CellNo, double[] Y, Func<int, IEnumerable<ST_REVIEW_PLAN_POINT>> GetRow)> EnumerateFineCells(ST_REVIEW_PLAN plan)
         {
-            var corners = new[]
+            if (plan.Points is IReviewCellPointSource)
             {
-                GetPoint(plan, cell, 0, 0),
-                GetPoint(plan, cell, 0, cell.Columns - 1),
-                GetPoint(plan, cell, cell.Rows - 1, 0),
-                GetPoint(plan, cell, cell.Rows - 1, cell.Columns - 1)
-            };
-            var assignedCorners = corners.Where(point => point.HeadNo > 0 && double.IsFinite(point.DesignY)).ToArray();
-            if (assignedCorners.Length == 0)
-            {
-                return new FineCellRange(cell, 0.0, 0.0, 0.0, 0.0, false);
+                foreach (var cell in EnumerateCells(plan))
+                {
+                    var y = Enumerable.Range(0, cell.Rows).Select(row =>
+                        (GetPoint(plan, cell, row, 0).DesignY + GetPoint(plan, cell, row, cell.Columns - 1).DesignY) / 2).ToArray();
+                    yield return (GetPoint(plan, cell, 0, 0).CellNo, y,
+                        row => Enumerable.Range(0, cell.Columns).Select(column => GetPoint(plan, cell, row, column)));
+                }
+                yield break;
             }
 
-            var firstRowY = corners.Take(2).Where(point => double.IsFinite(point.DesignY)).Average(point => point.DesignY);
-            var lastRowY = corners.Skip(2).Where(point => double.IsFinite(point.DesignY)).Average(point => point.DesignY);
-            return new FineCellRange(cell, assignedCorners.Min(point => point.DesignY), assignedCorners.Max(point => point.DesignY), firstRowY, lastRowY, true);
+            // AUTO's materialized plan can omit unassigned columns. Keep the original matrix row IDs.
+            foreach (var cell in plan.Points.Where(point => point.CellNo > 0).GroupBy(point => point.CellNo).OrderBy(cell => cell.Key))
+            {
+                var rows = cell.GroupBy(point => (point.ShotNo - 1) / Math.Max(1, point.PixelCountX))
+                    .OrderBy(row => row.Key).Select(row => row.OrderBy(point => point.ShotNo).ToArray()).ToArray();
+                yield return (cell.Key, rows.Select(row => row.Average(point => point.DesignY)).ToArray(), row => rows[row]);
+            }
         }
 
         private static double DistanceToRange(double value, double minimum, double maximum)
@@ -460,7 +483,6 @@
         }
 
         private static double CoordinateKey(double value) => Math.Round(value, 6);
-        private readonly record struct FineCellRange(CellSlice Cell, double MinimumY, double MaximumY, double FirstRowY, double LastRowY, bool HasAssignedPoint);
         private readonly record struct CellSlice(int Start, int Columns, int Rows, IReadOnlyList<ST_REVIEW_PLAN_POINT>? Points = null);
 #region 검사점 선택
         public static IReadOnlyCollection<string> SelectEdgeShotKeys(ST_REVIEW_PLAN plan)
@@ -528,10 +550,14 @@
         string ReferenceShotKey, 
         EN_REVIEW_REFERENCE_LINE RoughReference, 
         int FineLineCount
-    );
+    )
+    {
+        public bool IsZeroLineFollowUp { get; init; }
+    }
     public sealed record ST_REVIEW_RULE_TARGET(string ShotKey, int HeadNo, int CellNo, int RowNo, int ColumnNo, string Role);
     public sealed record ST_REVIEW_RULE_PLAN(ST_REVIEW_RULE_CONFIGURATION Configuration, IReadOnlyList<ST_REVIEW_RULE_TARGET> Targets)
     {
         public IReadOnlyCollection<string> ShotKeys { get; } = Targets.Select(target => target.ShotKey).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        public string ValidationMessage { get; init; } = "";
     }
 }

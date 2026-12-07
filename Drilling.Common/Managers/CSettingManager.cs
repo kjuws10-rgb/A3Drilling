@@ -168,13 +168,16 @@ namespace Drilling.Common.Managers
         public async Task SaveInterfaceList(IReadOnlyList<ST_INTERFACE_DATA> interfaces, CancellationToken cancellationToken = default)
         {
             interfaceFile.SaveAll(interfaces, cancellationToken);
-            await interfaceManager.Reload(interfaces, reconnect: false, cancellationToken);
+            await interfaceManager.Reload(interfaces, reconnect: true, cancellationToken);
         }
 
         public Task ConnectInterface(EN_EQP_MODULE module, int number, CancellationToken cancellationToken = default)
         {
             return interfaceManager.Connect(module, number, cancellationToken: cancellationToken);
         }
+
+        public Task<ST_INTERFACE_CONNECT_RESULT> ConnectOfflineInterfaces(IProgress<ST_INTERFACE_CONNECT_PROGRESS> progress, CancellationToken stopAfterCurrent)
+            => interfaceManager.ConnectOfflineInterfaces(progress, stopAfterCurrent: stopAfterCurrent);
 
         public Task DisconnectInterface(EN_EQP_MODULE module, int number, CancellationToken cancellationToken = default)
         {

@@ -51,7 +51,9 @@
             foreach (var axis in status.Motors)
             {
                 var axisName = string.IsNullOrWhiteSpace(axis.Name) ? axis.AxisId : axis.Name;
-                items.Add(new ST_INTERLOCK_ITEM(axisName, axis.AlarmOn ? EN_INTERLOCK_LEVEL.Error : EN_INTERLOCK_LEVEL.Ok, axis.AlarmOn ? "ALARM" : "READY", $"{axis.AxisId}: Alarm {(axis.AlarmOn ? "ON" : "OFF")}") { Group = "MOTION", BlocksAutoRun = axis.AlarmOn });
+                items.Add(new ST_INTERLOCK_ITEM(axisName, axis.AlarmOn ? EN_INTERLOCK_LEVEL.Error : EN_INTERLOCK_LEVEL.Ok,
+                    axis.IsOffline ? "OFFLINE" : axis.AlarmOn ? "ALARM" : "READY",
+                    axis.IsOffline ? $"{axis.AxisId}: OFFLINE" : $"{axis.AxisId}: Alarm {(axis.AlarmOn ? "ON" : "OFF")}") { Group = "MOTION", BlocksAutoRun = axis.AlarmOn });
             }
 
             var betOk = !status.Bet.AlarmOn;

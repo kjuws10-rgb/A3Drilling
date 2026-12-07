@@ -159,9 +159,7 @@
                     continue;
                 try
                 {
-                    var status = await controller.ReadAxisStatusAsync(axisData, cancellationToken).ConfigureAwait(false);
-                    if (status is not null)
-                        ApplyAxisStatus(status);
+                    ApplyPolledAxisStatus(axisData, controller, await controller.ReadAxisStatusAsync(axisData, cancellationToken).ConfigureAwait(false));
                 }
                 catch (Exception exception)when (exception is InvalidOperationException or TimeoutException or IOException)
                 {
@@ -183,21 +181,23 @@
 
             global::Drilling.Common.Motion.ST_MOTOR_AXIS_STATUS BuildMotor(global::Drilling.Common.Motion.CMotionManager.ST_AXIS_STATE axis)
             {
+                var offline = _axisData.TryGetValue(axis.AxisId, out var data) && !IsAxisSimulation(data)
+                    && (axis.StatusOffline || !_controllers.TryGetValue(GetControllerKey(data.DevType, data.DevNo), out var controller) || !controller.IsStatusConnected());
                 return new ST_MOTOR_AXIS_STATUS(
                     axis.AxisId, 
                     axis.Name, 
                     axis.CurrentPosition, 
                     axis.TargetPosition, 
                     axis.CommandPosition, 
-                    axis.ServoOn, 
-                    axis.HomeCompleted, 
+                    !offline && axis.ServoOn,
+                    !offline && axis.HomeCompleted,
                     axis.LimitPlusOn, 
                     axis.LimitMinusOn, 
-                    axis.AlarmOn, 
-                    axis.FeedbackVelocity, 
-                    axis.FeedbackAcceleration, 
+                    offline || axis.AlarmOn,
+                    offline ? 0 : axis.FeedbackVelocity,
+                    offline ? 0 : axis.FeedbackAcceleration,
                     axis.DisplayOrder
-                );
+                ) { IsOffline = offline };
             }
 
             var axes = _axes.Values.OrderBy(SelectDisplayOrder).Select(BuildMotor).ToArray();
@@ -575,17 +575,23 @@
 
                 try
                 {
-                    var status = controller.ReadAxisStatus(axisData, cancellationToken);
-                    if (status is not null)
-                    {
-                        ApplyAxisStatus(status);
-                    }
+                    ApplyPolledAxisStatus(axisData, controller, controller.ReadAxisStatus(axisData, cancellationToken));
                 }
                 catch (Exception exception)when (exception is InvalidOperationException or TimeoutException or IOException)
                 {
                     MarkAxisAlarm(axisData.Name);
                 }
             }
+        }
+
+        private void ApplyPolledAxisStatus(ST_MOTOR_DATA data, CMotionController controller, ST_MOTOR_AXIS_STATUS? status)
+        {
+            if (status is not null)
+                ApplyAxisStatus(status);
+            else if (!controller.IsStatusConnected() && _axes.TryGetValue(NormalizeAxisId(data.Name), out var axis))
+                axis.StatusOffline = true;
+            else
+                MarkAxisAlarm(data.Name);
         }
 
         private void ApplyAxisStatus(ST_MOTOR_AXIS_STATUS status)
@@ -604,6 +610,7 @@
             axis.LimitPlusOn = status.LimitPlusOn;
             axis.LimitMinusOn = status.LimitMinusOn;
             axis.AlarmOn = status.AlarmOn;
+            axis.StatusOffline = false;
             axis.FeedbackVelocity = status.FeedbackVelocity;
             axis.FeedbackAcceleration = status.FeedbackAcceleration;
             axis.SimulationLastTimestamp = Stopwatch.GetTimestamp();
@@ -1154,6 +1161,7 @@
             public bool LimitPlusOn { get; set; } = limitPlusOn;
             public bool LimitMinusOn { get; set; } = limitMinusOn;
             public bool AlarmOn { get; set; } = alarmOn;
+            public bool StatusOffline { get; set; }
             public int DisplayOrder { get; } = displayOrder;
         }
 
@@ -1422,6 +1430,8 @@
             return interfaceData is null || _interfaceManager?.IsSimul(interfaceData.Device, interfaceData.Number) != false;
         }
 
+        public bool IsStatusConnected() => GetInterfaceData() is { } data && _interfaceManager?.IsConnect(data.Device, data.Number) == true;
+
         public virtual async Task Initialize(IReadOnlyList<ST_MOTOR_DATA> axes, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1463,20 +1473,20 @@
         }
 
         public virtual ST_MOTOR_AXIS_STATUS? ReadAxisStatus(ST_MOTOR_DATA axis, CancellationToken cancellationToken = default)
-        {
-            var response = Send(BuildAxisCommand(axis, EN_MOTION_COMMAND.Refresh, 0.0), cancellationToken).GetAwaiter().GetResult();
-            return TryParseAxisStatus(axis, response);
-        }
+            => ReadAxisStatusAsync(axis, cancellationToken).GetAwaiter().GetResult();
 
         public async Task<ST_MOTOR_AXIS_STATUS?> ReadAxisStatusAsync(ST_MOTOR_DATA axis, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var data = GetInterfaceData();
             if (data is null || _interfaceManager?.IsConnect(data.Device, data.Number) != true)
-                throw new IOException($"{Controller} 상태 조회 대상이 연결되어 있지 않습니다.");
-            var response = await Send(BuildAxisCommand(axis, EN_MOTION_COMMAND.Refresh, 0.0), cancellationToken).ConfigureAwait(false);
+                return null;
+            var command = BuildAxisCommand(axis, EN_MOTION_COMMAND.Refresh, 0.0);
+            var response = await _interfaceManager.ExecuteFunction(data.Device, data.Number, command, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            return TryParseAxisStatus(axis, response);
+            if (!_interfaceManager.IsConnect(data.Device, data.Number))
+                return null;
+            return TryParseAxisStatus(axis, ValidateResponse(command, response));
         }
 
         public virtual async Task<bool?> ReadIo(string address, bool isOutput, CancellationToken cancellationToken = default)
@@ -1580,6 +1590,11 @@
                 priorityStopTimeout?.Dispose();
             }
 
+            return ValidateResponse(command, response);
+        }
+
+        private string ValidateResponse(string command, string response)
+        {
             if (string.IsNullOrWhiteSpace(response))
             {
                 throw new TimeoutException($"{Controller} motion command timeout: {command}");
@@ -1696,7 +1711,10 @@
         double FeedbackVelocity = 0.0, 
         double FeedbackAcceleration = 0.0, 
         int AxisNo = -1
-    );
+    )
+    {
+        public bool IsOffline { get; init; }
+    }
     public sealed record ST_MOTOR_DATA(
         string Name, 
         bool Use, 

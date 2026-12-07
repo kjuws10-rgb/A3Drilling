@@ -96,6 +96,7 @@
         ScanInProgress = 49,
         Timeout = -1,
         InvalidResponse = -2,
+        Offline = -3,
         NotSupported = -99
     }
 
@@ -423,6 +424,7 @@
 
         public async Task<ST_PICO_MOTOR_STATUS> Refresh(int number, bool simulation, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (simulation)
             {
                 return GetStatus(number)with
@@ -435,8 +437,12 @@
             global::Drilling.Common.Interface.ST_PICO_MOTOR_STATUS SelectStatus()
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var session = GetSession(number, requireConnected: true);
+                CPicoMotorCommandSession? session;
+                lock (_syncRoot)
+                    _sessions.TryGetValue(number, out session);
                 var before = GetStatus(number);
+                if (session is not { IsConnected: true })
+                    return before with { IsConnected = false, CommOk = false, MotionState = "OFFLINE", LastError = EN_PICO_MOTOR_ERROR.Offline };
                 var motorNo = Math.Clamp(before.SelectedMotorNo, 1, 4);
                 var identification = session.GetIdentification();
                 var errorCode = session.GetErrorCode();
@@ -512,7 +518,14 @@
                     return new ST_DEVICE_COMMAND_RESULT(true, $"SIM:PICO_MOTOR:{command}:MOTOR={motorNo}:VALUE={parameter:0.###}");
                 }
 
-                await Task.Run(ExecuteLiveCallback, cancellationToken);
+                if (command == EN_PICO_MOTOR_COMMAND.Refresh)
+                {
+                    var status = await Refresh(number, false, cancellationToken);
+                    if (!status.CommOk)
+                        return new ST_DEVICE_COMMAND_RESULT(false, $"PICO_MOTOR {command}: {status.LastError.ToString().ToUpperInvariant()}");
+                }
+                else
+                    await Task.Run(ExecuteLiveCallback, cancellationToken);
                 return new ST_DEVICE_COMMAND_RESULT(true, $"PICO_MOTOR {command} OK. MOTOR={motorNo}");
             }
             catch (OperationCanceledException)
@@ -842,9 +855,6 @@
                 case EN_PICO_MOTOR_COMMAND.MoveAbsolute:
                     live.AbsoluteMove(motorNo, CPicoMotor.MillimeterToStep(parameter));
                     break;
-                case EN_PICO_MOTOR_COMMAND.Refresh:
-                    Refresh(number, false).GetAwaiter().GetResult();
-                    return;
             }
 
             var status = GetStatus(number);

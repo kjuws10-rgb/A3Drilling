@@ -1276,12 +1276,14 @@ public partial class CManualInspectionSampleView : UserControl
 
         var inspectionSummary = !editing && _inspectionFilterEnabled ? $" · INSPECTION · {InspectionConditionSummary()}" : "";
         var allScopeMapName = preview is not null ? "계산된 OFFSET MAP" : editing ? "검사 결과 MAP" : "검사 대상 SHOT MAP";
-        CellBasisText.Text = (_viewBasis == "HEAD"
+        var planError = editing ? null : _inspectionPreview.ValidationMessage;
+        CellBasisText.Text = planError ?? ((_viewBasis == "HEAD"
             ? $"H{_selectedHead:00} 기준 · {(preserveHeadCellPlacement ? "실제 CELL 행열" : "CELL 배치 정보 없음")} · CELL {points.Select(point => point.CellNo).Distinct().Count():N0}개 · SHOT {shotCount:N0}개"
             : allCellScope
                 ? $"ALL · {allScopeMapName} · CELL {points.Select(point => point.CellNo).Distinct().Count():N0}개 · SHOT {shotCount:N0}개"
                 : $"CELL {_selectedCell:00} 기준 · HEAD {points.Select(point => point.HeadNo).Distinct().Count():N0}개 · SHOT {shotCount:N0}개")
-            + inspectionSummary;
+            + inspectionSummary);
+        CellBasisText.ToolTip = planError;
         ResultMapTitle.Text = preview is null ? "검사 결과" : "계산된 OFFSET";
         ResultSummaryText.Text = preview is null
             ? $"측정 {measured:N0} · OK {ok:N0} · NG {ng:N0} · 미측정 {Math.Max(0, points.Length - measured):N0}"

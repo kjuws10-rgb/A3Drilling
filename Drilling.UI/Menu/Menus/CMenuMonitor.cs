@@ -266,7 +266,14 @@ namespace Drilling.UI.Menu.Menus
             SelectHeadDeviceCommand = new CButtonCommand(SelectHeadDeviceCallback, CanSelectHeadDeviceCallback);
             async void ExecuteOperationCallback(object? parameter)
             {
-                await ExecuteOperation(parameter);
+                try
+                {
+                    await ExecuteOperation(parameter);
+                }
+                catch (Exception exception)
+                {
+                    _setStatusMessage($"Monitor operation failed. {exception.Message}");
+                }
             }
 
             ExecuteOperationCommand = new CButtonCommand(ExecuteOperationCallback);
@@ -6475,14 +6482,14 @@ namespace Drilling.UI.Menu.Menus
                     axis.AxisId, 
                     axis.AxisNo >= 0 ? axis.AxisNo.ToString(CultureInfo.InvariantCulture) : axis.AxisId, 
                     axis.Name, 
-                    FormatAxisPosition(axis.AxisId, axis.CurrentPosition), 
-                    FormatAxisFeedback(axis.FeedbackVelocity), 
-                    FormatAxisFeedback(axis.FeedbackAcceleration), 
+                    axis.IsOffline ? "-" : FormatAxisPosition(axis.AxisId, axis.CurrentPosition),
+                    axis.IsOffline ? "-" : FormatAxisFeedback(axis.FeedbackVelocity),
+                    axis.IsOffline ? "-" : FormatAxisFeedback(axis.FeedbackAcceleration),
                     OnOffText(axis.ServoOn), 
                     axis.HomeCompleted ? "YES" : "NO", 
                     axis.LimitPlusOn ? "ON" : "OK", 
                     axis.LimitMinusOn ? "ON" : "OK", 
-                    axis.AlarmOn ? "ALARM" : "OK", 
+                    axis.IsOffline ? "OFFLINE" : axis.AlarmOn ? "ALARM" : "OK",
                     axis.AxisId.Equals(selectedAxisId, StringComparison.OrdinalIgnoreCase)
                 );
             }
@@ -6558,17 +6565,20 @@ namespace Drilling.UI.Menu.Menus
 
         private static IReadOnlyList<ST_MONITOR_STATUS_ROW> CreatePicoMotorStatusRows(ST_PICO_MOTOR_STATUS status)
         {
+            var offline = status.LastError == EN_PICO_MOTOR_ERROR.Offline;
+            string Reading(double value, string format) => offline ? "-" : value.ToString(format, CultureInfo.InvariantCulture);
+            var quality = offline ? "OFFLINE" : status.CommOk ? "OK" : "ERROR";
             return[
                 new("Connection", status.IsConnected ? "CONNECTED" : "DISCONNECTED", status.IsConnected ? "ONLINE" : "OFFLINE", "-", "PicoMotor controller connection"), 
-                new("Controller", status.Controller, status.CommOk ? "OK" : "ERROR", "-", "Controller identification"), 
-                new("Motor 1 Position", status.Motor1Position.ToString("F3", CultureInfo.InvariantCulture), "OK", "mm", "Motor 1 position"), 
-                new("Motor 2 Position", status.Motor2Position.ToString("F3", CultureInfo.InvariantCulture), "OK", "mm", "Motor 2 position"), 
-                new("Motor 3 Position", status.Motor3Position.ToString("F3", CultureInfo.InvariantCulture), "OK", "mm", "Motor 3 position"), 
-                new("Motor 4 Position", status.Motor4Position.ToString("F3", CultureInfo.InvariantCulture), "OK", "mm", "Motor 4 position"), 
-                new("Current Velocity", status.CurrentVelocity.ToString("F2", CultureInfo.InvariantCulture), "OK", "mm/sec", "Current velocity"), 
-                new("Current Acceleration", status.CurrentAcceleration.ToString("F2", CultureInfo.InvariantCulture), "OK", "msec", "Current acceleration"), 
+                new("Controller", status.Controller, quality, "-", "Controller identification"),
+                new("Motor 1 Position", Reading(status.Motor1Position, "F3"), quality, "mm", "Motor 1 position"),
+                new("Motor 2 Position", Reading(status.Motor2Position, "F3"), quality, "mm", "Motor 2 position"),
+                new("Motor 3 Position", Reading(status.Motor3Position, "F3"), quality, "mm", "Motor 3 position"),
+                new("Motor 4 Position", Reading(status.Motor4Position, "F3"), quality, "mm", "Motor 4 position"),
+                new("Current Velocity", Reading(status.CurrentVelocity, "F2"), quality, "mm/sec", "Current velocity"),
+                new("Current Acceleration", Reading(status.CurrentAcceleration, "F2"), quality, "msec", "Current acceleration"),
                 new("Motion State", status.MotionState, status.MotionState, "-", "Motion state"), 
-                new("Error Code", status.ErrorCode.ToString(CultureInfo.InvariantCulture), status.ErrorCode == 0 ? "OK" : "ERROR", "-", status.LastError.ToString())
+                new("Error Code", offline ? "-" : status.ErrorCode.ToString(CultureInfo.InvariantCulture), offline ? quality : status.ErrorCode == 0 ? "OK" : "ERROR", "-", status.LastError.ToString())
             ];
         }
 
@@ -6906,7 +6916,7 @@ namespace Drilling.UI.Menu.Menus
 
         private static string FormatAxisPosition(string axisId, double value)
         {
-            return axisId.StartsWith("BET_", StringComparison.OrdinalIgnoreCase) ? $"{value:F3} step" : value.ToString("F3");
+            return axisId.StartsWith("BET_", StringComparison.OrdinalIgnoreCase) ? $"{value:F3} step" : value.ToString("F6", CultureInfo.InvariantCulture);
         }
 
         private static string FormatNullableDouble(double? value)

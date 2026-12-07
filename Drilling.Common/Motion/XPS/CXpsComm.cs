@@ -72,6 +72,13 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
                 return CreateErrorResponse("XPS command invalidated by priority stop.");
             }
 
+            if ((_api is null || ConnectionState != EN_COMM_STATE.Online)
+                && function.StartsWith("XPS:AXIS:", StringComparison.OrdinalIgnoreCase)
+                && function.EndsWith(":READ", StringComparison.OrdinalIgnoreCase))
+            {
+                return CreateErrorResponse("XPS primary connection is offline.");
+            }
+
             var diagnosticSequence = BeginCommandDiagnostic(function);
             try
             {

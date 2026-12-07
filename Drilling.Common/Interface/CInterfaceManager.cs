@@ -59,8 +59,10 @@
                 async (number, command, token) =>
             {
                 if (!IsConnect(EN_EQP_MODULE.Attenuator, number) && !IsSimul(EN_EQP_MODULE.Attenuator, number))
-                    throw new IOException("ATT가 연결되어 있지 않습니다.");
+                    return "";
                 var response = await ExecuteAttenuatorCommand(number, command, cancellationToken: token, suppressCommandLog: true).ConfigureAwait(false);
+                if (!IsConnect(EN_EQP_MODULE.Attenuator, number) && !IsSimul(EN_EQP_MODULE.Attenuator, number))
+                    return "";
                 if (!response.IsSuccess)
                     throw new IOException(response.Message);
                 if (!IsSimul(EN_EQP_MODULE.Attenuator, number))
@@ -257,6 +259,59 @@
             _melsec.DeInitialize();
             _picoMotorService.DisconnectAll();
             return _devices.Count;
+        }
+
+        public async Task<ST_INTERFACE_CONNECT_RESULT> ConnectOfflineInterfaces(
+            IProgress<ST_INTERFACE_CONNECT_PROGRESS>? progress, CancellationToken cancellationToken = default,
+            CancellationToken stopAfterCurrent = default)
+        {
+            await _reloadLock.WaitAsync(cancellationToken);
+            try
+            {
+                static bool IsTarget(CInterfaceDevice device) => !device.Data.IsSimulation && !device.IsSimulation
+                    && device.ConnectionState == EN_COMM_STATE.Offline;
+
+                var targets = _devices.Values.Where(IsTarget).OrderBy(device => device.Data.Device).ThenBy(device => device.Data.Number).ToArray();
+                var failures = new List<string>();
+                var connected = 0;
+                var skipped = 0;
+                var completed = 0;
+                for (; completed < targets.Length && !stopAfterCurrent.IsCancellationRequested; completed++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var device = targets[completed];
+                    var name = device.Data.NickName;
+                    progress?.Report(new(targets.Length, completed, name));
+
+                    if (!IsTarget(device))
+                    {
+                        skipped++;
+                        continue;
+                    }
+
+                    try
+                    {
+                        await Connect(device.Data.Device, device.Data.Number, cancellationToken: cancellationToken);
+                        var status = device.GetCommunicationStatus();
+                        if (status.ConnectionState == EN_COMM_STATE.Online)
+                            connected++;
+                        else
+                            failures.Add($"{name}: {(string.IsNullOrWhiteSpace(status.LastError) ? "OFFLINE" : status.LastError)}");
+                    }
+                    catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException or UnauthorizedAccessException)
+                    {
+                        failures.Add($"{name}: {error.Message}");
+                        WriteInterfaceErrorLog(device.Data, "CONNECT", error.Message);
+                    }
+                }
+
+                progress?.Report(new(targets.Length, completed, ""));
+                return new(targets.Length, completed, connected, skipped, failures.AsReadOnly());
+            }
+            finally
+            {
+                _reloadLock.Release();
+            }
         }
 
         public async Task Connect(EN_EQP_MODULE module, int number, bool autoConnection = true, CancellationToken cancellationToken = default)
@@ -1456,7 +1511,7 @@
 
             if (!IsConnect(interfaceData.Device, interfaceData.Number))
             {
-                SetPowerMeterStatus(number, GetPowerMeterStatusValue(number)with { LastError = EN_POWER_METER_ERROR.Timeout, MeasuredAt = DateTimeOffset.Now });
+                SetPowerMeterStatus(number, GetPowerMeterStatusValue(number)with { LastError = EN_POWER_METER_ERROR.Timeout });
                 WriteInterfaceErrorLog(interfaceData, commandText, "OFFLINE");
                 return new ST_DEVICE_COMMAND_RESULT(false, $"PowerMeter interface is offline: {FormatDeviceName(interfaceData)}");
             }
@@ -1464,7 +1519,14 @@
             var response = await ExecuteFunction(interfaceData.Device, interfaceData.Number, commandText, cancellationToken);
             var updatedStatus = CPowerMeter.Apply(command, parameter, response, GetPowerMeterStatusValue(number), simulation: false);
             SetPowerMeterStatus(number, updatedStatus);
-            return CPowerMeter.IsSuccessResponse(response) && updatedStatus.LastError == EN_POWER_METER_ERROR.Ok ? new ST_DEVICE_COMMAND_RESULT(true, response) : new ST_DEVICE_COMMAND_RESULT(false, $"PowerMeter command failed. Command={commandText}, Response={response}");
+            if (updatedStatus.LastError == EN_POWER_METER_ERROR.Ok)
+            {
+                return new ST_DEVICE_COMMAND_RESULT(true, response);
+            }
+
+            var error = $"PowerMeter {updatedStatus.LastError}. Command={commandText}, Response={response}";
+            WriteInterfaceErrorLog(interfaceData, commandText, error);
+            return new ST_DEVICE_COMMAND_RESULT(false, error);
         }
 
         public ST_POWER_METER_STATUS RefreshPowerMeterStatus(CancellationToken cancellationToken = default)
@@ -1990,28 +2052,18 @@
 
 #endregion
 #region AlarmSnapshots
-        public Task<ST_LASER_STATUS> ReadLaserStatusAsync(CancellationToken token)
+        public ST_SHARED_DEVICE_SNAPSHOT<ST_LASER_STATUS> GetAlarmLaserSnapshot()
         {
-            token.ThrowIfCancellationRequested();
             var data = GetTalonInterfaceData();
-            if (data is null)
-                return Task.FromResult(new ST_LASER_STATUS(false, false, false, 0));
-            if (!IsSimul(data.Device, data.Number) && !IsConnect(data.Device, data.Number))
-                throw new IOException("LASER가 연결되어 있지 않아 상태 수집을 보류합니다.");
-            var snapshot = OpticSnapshots.GetLaser(data.Number);
-            return Task.FromResult(snapshot.Value ?? throw new IOException($"LASER {snapshot.State}: {snapshot.Detail}"));
+            return data is null ? new(new(false, false, false, 0), "OK", "", default)
+                : OpticSnapshots.GetLaser(data.Number);
         }
 
-        public Task<ST_BET_STATUS> ReadBetStatusAsync(CancellationToken token)
+        public ST_SHARED_DEVICE_SNAPSHOT<ST_BET_STATUS> GetAlarmBetSnapshot()
         {
-            token.ThrowIfCancellationRequested();
             var data = GetBETInterfaceData();
-            if (data is null)
-                return Task.FromResult(CreateDefaultBETStatus());
-            if (!IsSimul(data.Device, data.Number) && !IsConnect(data.Device, data.Number))
-                throw new IOException("BET가 연결되어 있지 않아 상태 수집을 보류합니다.");
-            var snapshot = OpticSnapshots.GetBet(data.Number);
-            return Task.FromResult(snapshot.Value ?? throw new IOException($"BET {snapshot.State}: {snapshot.Detail}"));
+            return data is null ? new(CreateDefaultBETStatus(), "OK", "", default)
+                : OpticSnapshots.GetBet(data.Number);
         }
 
 #endregion
@@ -2022,26 +2074,26 @@
             ReadOpticLaserStatus, 
             ReadOpticBetStatus
         );
-        private async Task<ST_LASER_STATUS> ReadOpticLaserStatus(int number, CancellationToken token)
+        private async Task<ST_SHARED_DEVICE_SNAPSHOT<ST_LASER_STATUS>> ReadOpticLaserStatus(int number, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             if (!IsSimul(EN_EQP_MODULE.TalonLaser, number) && !IsConnect(EN_EQP_MODULE.TalonLaser, number))
-                throw new IOException("LASER가 연결되어 있지 않습니다.");
+                return new(null, "OFFLINE", "장치가 연결되지 않았습니다.", default);
             var value = await RefreshTalonLaserStatusAsync(number, token, suppressCommandLog: true).ConfigureAwait(false);
             if (value.LastError != EN_TALON_ERROR.Ok)
-                throw new IOException($"LASER 상태 수집 실패: {value.LastError}");
-            return new(value.LaserOn, value.ShutterOpen, value.GateOpen, value.OutputPower);
+                return new(null, "ERROR", $"LASER 상태 수집 실패: {value.LastError}", default);
+            return new(new(value.LaserOn, value.ShutterOpen, value.GateOpen, value.OutputPower), "OK", "", DateTimeOffset.Now);
         }
 
-        private async Task<ST_BET_STATUS> ReadOpticBetStatus(int number, CancellationToken token)
+        private async Task<ST_SHARED_DEVICE_SNAPSHOT<ST_BET_STATUS>> ReadOpticBetStatus(int number, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             if (!IsSimul(EN_EQP_MODULE.Bet, number) && !IsConnect(EN_EQP_MODULE.Bet, number))
-                throw new IOException("BET가 연결되어 있지 않습니다.");
+                return new(null, "OFFLINE", "장치가 연결되지 않았습니다.", default);
             var value = await RefreshBETStatusAsync(number, token, suppressCommandLog: true).ConfigureAwait(false);
             if (!value.CommOk || value.LastError != EN_BET_ERROR.Ok)
-                throw new IOException($"BET 상태 수집 실패: {value.LastError}");
-            return value;
+                return new(null, "ERROR", $"BET 상태 수집 실패: {value.LastError}", default);
+            return new(value, "OK", "", DateTimeOffset.Now);
         }
 
         public ST_LASER_STATUS GetCachedLaserStatus(int number)
@@ -2108,7 +2160,7 @@
                 PruneDeviceStateMaps();
                 foreach (var device in replacements.Values)
                 {
-                    if (reconnect && device.Data.AutoConnection)
+                    if (reconnect && device.Data.AutoConnection && !device.Data.IsSimulation && !device.IsSimulation)
                         await ConnectDevice(device, autoConnection: true, cancellationToken);
                     if (device.Data.Device == EN_EQP_MODULE.Attenuator)
                     {
@@ -2707,6 +2759,15 @@
                     cancellationToken.ThrowIfCancellationRequested();
                     if (generation != Volatile.Read(ref _generation))
                         return;
+                    if (frame is null)
+                    {
+                        lock (_publication)
+                        {
+                            if (_epochs.GetOrAdd(number, 0) == epoch && generation == Volatile.Read(ref _generation))
+                                Invalidate(number, "OFFLINE", "ATT 연결이 해제되었습니다.");
+                        }
+                        return;
+                    }
                     var cached = _cachedValue?.Invoke(number);
                     var value = new ST_ATTENUATOR_STATUS(
                         frame.Position, 
@@ -2771,11 +2832,14 @@
             }
         }
 
-        private async Task<CFrame> ReadFrame(int number, CancellationToken cancellationToken)
+        private async Task<CFrame?> ReadFrame(int number, CancellationToken cancellationToken)
         {
             // Both state samples must indicate READY. A transition during TP cannot report in-position.
-            var before = ParseState(await Read(EN_ATTENUATOR_COMMAND.PollState).ConfigureAwait(false));
+            var beforeText = await Read(EN_ATTENUATOR_COMMAND.PollState).ConfigureAwait(false);
+            if (beforeText is null) return null;
+            var before = ParseState(beforeText);
             var positionText = await Read(EN_ATTENUATOR_COMMAND.PollCurrentPosition).ConfigureAwait(false);
+            if (positionText is null) return null;
             var fields = positionText.Split(':', StringSplitOptions.TrimEntries);
             if (fields.Length != 2 || !fields[0].Equals("TP", StringComparison.OrdinalIgnoreCase) || !double.TryParse(fields[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var position) || !double.IsFinite(position))
                 throw new InvalidDataException($"ATT TP 위치 응답이 잘못되었습니다. {positionText}");
@@ -2783,20 +2847,24 @@
             if (before is "READY" or "MOVING" or "HOMING" or "DISABLE")
             {
                 var targetText = await Read(EN_ATTENUATOR_COMMAND.PollTargetPosition).ConfigureAwait(false);
+                if (targetText is null) return null;
                 fields = targetText.Split(':', StringSplitOptions.TrimEntries);
                 if (fields.Length != 2 || !fields[0].Equals("TH", StringComparison.OrdinalIgnoreCase) || !double.TryParse(fields[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedTarget) || !double.IsFinite(parsedTarget))
                     throw new InvalidDataException($"ATT TH 목표 위치 응답이 잘못되었습니다. {targetText}");
                 target = parsedTarget;
             }
 
-            var after = ParseState(await Read(EN_ATTENUATOR_COMMAND.PollState).ConfigureAwait(false));
+            var afterText = await Read(EN_ATTENUATOR_COMMAND.PollState).ConfigureAwait(false);
+            if (afterText is null) return null;
+            var after = ParseState(afterText);
             return new(position, target, after, before == "READY" && after == "READY");
-            async Task<string> Read(EN_ATTENUATOR_COMMAND command)
+            async Task<string?> Read(EN_ATTENUATOR_COMMAND command)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!_isConnected(number))
-                    throw new IOException("ATT가 연결되어 있지 않습니다.");
-                return await _read(number, command, cancellationToken).ConfigureAwait(false);
+                    return null;
+                var response = await _read(number, command, cancellationToken).ConfigureAwait(false);
+                return _isConnected(number) ? response : null;
             }
         }
 
@@ -2844,7 +2912,7 @@
         private sealed class CDeviceRead
         {
             public SemaphoreSlim Gate { get; } = new(1, 1);
-            public Task<CFrame>? InFlight { get; set; }
+            public Task<CFrame?>? InFlight { get; set; }
         }
 
         private sealed record CFrame(double Position, double? Target, string State, bool InPosition);
@@ -2889,6 +2957,8 @@
     }
 
     public sealed record ST_DEVICE_COMM_STATUS(EN_EQP_MODULE Module, EN_COMM_STATE ConnectionState);
+    public sealed record ST_INTERFACE_CONNECT_PROGRESS(int Total, int Completed, string CurrentDevice);
+    public sealed record ST_INTERFACE_CONNECT_RESULT(int Total, int Completed, int Connected, int Skipped, IReadOnlyList<string> Failures);
     public sealed record ST_INTERFACE_CONNECT_OPTION(
         string Endpoint, 
         string LocalAddress, 
@@ -3346,7 +3416,7 @@
     /// <summary>Shared Laser/BET readers. Consumers only inspect snapshots; offline devices are never queried.</summary>
     public sealed class COpticStatusSnapshotService : IAsyncDisposable
     {
-        private sealed record Versioned<T>(long Version, T Value)
+        private sealed record Versioned<T>(long Version, ST_SHARED_DEVICE_SNAPSHOT<T> Snapshot)
             where T : class;
         private sealed class Entry<T>
             where T : class
@@ -3357,8 +3427,8 @@
 
         private readonly Func<IReadOnlyList<(EN_EQP_MODULE Module, int Number)>> _devices;
         private readonly Func<EN_EQP_MODULE, int, bool> _connected;
-        private readonly Func<int, CancellationToken, Task<ST_LASER_STATUS>> _laserRead;
-        private readonly Func<int, CancellationToken, Task<ST_BET_STATUS>> _betRead;
+        private readonly Func<int, CancellationToken, Task<ST_SHARED_DEVICE_SNAPSHOT<ST_LASER_STATUS>>> _laserRead;
+        private readonly Func<int, CancellationToken, Task<ST_SHARED_DEVICE_SNAPSHOT<ST_BET_STATUS>>> _betRead;
         private readonly Dictionary<int, Entry<ST_LASER_STATUS>> _lasers = [];
         private readonly Dictionary<int, Entry<ST_BET_STATUS>> _bets = [];
         private readonly object _sync = new();
@@ -3367,8 +3437,8 @@
         public COpticStatusSnapshotService(
             Func<IReadOnlyList<(EN_EQP_MODULE Module, int Number)>> devices, 
             Func<EN_EQP_MODULE, int, bool> connected, 
-            Func<int, CancellationToken, Task<ST_LASER_STATUS>> laserRead, 
-            Func<int, CancellationToken, Task<ST_BET_STATUS>> betRead
+            Func<int, CancellationToken, Task<ST_SHARED_DEVICE_SNAPSHOT<ST_LASER_STATUS>>> laserRead,
+            Func<int, CancellationToken, Task<ST_SHARED_DEVICE_SNAPSHOT<ST_BET_STATUS>>> betRead
         )
         {
             _devices = devices;
@@ -3379,7 +3449,8 @@
 
         public ST_SHARED_DEVICE_SNAPSHOT<ST_LASER_STATUS> GetLaser(int number) => Get(EN_EQP_MODULE.TalonLaser, number, _lasers, _laserRead);
         public ST_SHARED_DEVICE_SNAPSHOT<ST_BET_STATUS> GetBet(int number) => Get(EN_EQP_MODULE.Bet, number, _bets, _betRead);
-        private ST_SHARED_DEVICE_SNAPSHOT<T> Get<T>(EN_EQP_MODULE module, int number, Dictionary<int, Entry<T>> entries, Func<int, CancellationToken, Task<T>> read)
+        private ST_SHARED_DEVICE_SNAPSHOT<T> Get<T>(EN_EQP_MODULE module, int number, Dictionary<int, Entry<T>> entries,
+            Func<int, CancellationToken, Task<ST_SHARED_DEVICE_SNAPSHOT<T>>> read)
             where T : class
         {
             lock (_sync)
@@ -3399,12 +3470,16 @@
                 {
                     entry = new Entry<T>();
                     var target = entry;
-                    entry.Reader = new(async token =>
+                    entry.Reader = new(token =>
                     {
                         var version = Interlocked.Read(ref target.Version);
                         if (!_connected(module, number))
-                            throw new IOException("장치가 연결되지 않아 조회를 보류합니다.");
-                        return new Versioned<T>(version, await read(number, token).ConfigureAwait(false));
+                            return Task.FromResult(new Versioned<T>(version, new(null, "OFFLINE", "장치가 연결되지 않았습니다.", default)));
+
+                        return ReadVersioned(read(number, token), version);
+
+                        static async Task<Versioned<T>> ReadVersioned(Task<ST_SHARED_DEVICE_SNAPSHOT<T>> task, long version)
+                            => new(version, await task.ConfigureAwait(false));
                     }, readTimeout: TimeSpan.FromSeconds(5));
                     entries.Add(number, entry);
                 }
@@ -3415,7 +3490,7 @@
                     return new(null, snapshot.State, snapshot.Detail, snapshot.UpdatedAt);
                 if (current.Version != Interlocked.Read(ref entry.Version))
                     return new(null, "LOADING", "연결 설정 변경 후 새 상태를 기다리고 있습니다.", default);
-                return new(current.Value, snapshot.State, snapshot.Detail, snapshot.UpdatedAt);
+                return current.Snapshot;
             }
         }
 
@@ -3578,7 +3653,7 @@
                             readStop = CancellationTokenSource.CreateLinkedTokenSource(token);
                             readStop.CancelAfter(_timeout);
                             var readToken = readStop.Token;
-                            _inflight = readTask = Task.Run(() => _read(readToken), CancellationToken.None);
+                            _inflight = readTask = Task.Run(() => ReadAsTask(readToken), CancellationToken.None);
                             var lifetime = readStop;
                             _ = readTask.ContinueWith(
                                 task =>
@@ -3628,6 +3703,18 @@
             }
             catch (OperationCanceledException)when (token.IsCancellationRequested)
             {
+            }
+        }
+
+        private Task<T> ReadAsTask(CancellationToken token)
+        {
+            try
+            {
+                return _read(token);
+            }
+            catch (Exception exception)
+            {
+                return Task.FromException<T>(exception);
             }
         }
     }

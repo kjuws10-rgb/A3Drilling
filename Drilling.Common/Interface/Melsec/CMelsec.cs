@@ -2911,7 +2911,12 @@
             try
             {
                 var first = selected.Items[0].Data;
-                var connection = GetInterfaceData(first);
+                var connection = _interfaceManager.GetInterfaceData(EN_EQP_MODULE.Melsec, first.DeviceNo);
+                if (connection is null)
+                {
+                    CompletePollingFailure(selected, generation, EN_MELSEC_CACHE_STATE.Offline, $"MELSEC_{first.DeviceNo} is not registered.");
+                    return true;
+                }
                 if (!IsSimulation(connection))
                 {
                     bool open;

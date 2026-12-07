@@ -33,8 +33,6 @@ public sealed class CManager
     private readonly CMotionManager _motionManager;
     private readonly CAlarmManager _alarmManager;
     private readonly CSharedDeviceSnapshotService<IReadOnlyList<ST_MOTOR_AXIS_STATUS>> _alarmMotorSnapshots;
-    private readonly CSharedDeviceSnapshotService<ST_LASER_STATUS> _alarmLaserSnapshots;
-    private readonly CSharedDeviceSnapshotService<ST_BET_STATUS> _alarmBetSnapshots;
     private readonly CInterLockManager _interLockManager = new();
     private readonly CStationManager _stationManager;
     private readonly CRecipeManager _recipeManager;
@@ -113,8 +111,6 @@ public sealed class CManager
         IReadOnlyList<ST_IO_DATA> ioData = [];
         _motionManager = new CMotionManager(_interfaceManager, motorData, ioData, isSimulation: GetMotionSimulationMode(simulationMode));
         _alarmMotorSnapshots = new(_motionManager.GetAxisStatusAsync);
-        _alarmLaserSnapshots = new(_interfaceManager.ReadLaserStatusAsync);
-        _alarmBetSnapshots = new(_interfaceManager.ReadBetStatusAsync);
         AddStartupStep("Create Motion Manager", EN_MANAGER_STARTUP_RESULT.Ready, $"CMotionManager created. Axis={motorData.Count}, Simul={_motionManager.IsSimulation}");
         _productManager = new CProductManager(_productFile, _logManager);
         AddStartupStep("Create Product Manager", EN_MANAGER_STARTUP_RESULT.Ready, "CProductManager created.");
@@ -132,7 +128,7 @@ public sealed class CManager
             _reviewOffsetFile, 
             _productManager, 
             _logManager, 
-            GetScriptDirectory(), 
+            Path.Combine(GetProjectRoot(), "Data"),
             _recipeManager, 
             _reviewManager,
             HandleProtectWindowRetryExhausted
@@ -270,8 +266,6 @@ public sealed class CManager
         _stationManager.StartProtectWindowCompletionMonitoring(() => _settingManager.GetValue(EN_SETTING_TAB.Option, "SELECT_RECIPE", "DRILL_A01"));
         _alarmManager.EnsureDefinitionsRequested();
         _alarmMotorSnapshots.Start();
-        _alarmLaserSnapshots.Start();
-        _alarmBetSnapshots.Start();
         _alarmManager.StartMonitoring(_settingManager, _automationManager, ReadAlarmDeviceSnapshot, _interLockManager, exception => CProgramOpenLog.Write("ALARM_MONITOR_FAILED", exception));
     }
 
@@ -281,7 +275,7 @@ public sealed class CManager
         await _stationManager.StopZeroLinePrewaitMonitoring().ConfigureAwait(false);
         await _stationManager.StopProtectWindowCompletionMonitoring().ConfigureAwait(false);
         await _alarmManager.StopMonitoringAsync().ConfigureAwait(false);
-        await Task.WhenAll(_alarmMotorSnapshots.StopAsync(), _alarmLaserSnapshots.StopAsync(), _alarmBetSnapshots.StopAsync()).ConfigureAwait(false);
+        await _alarmMotorSnapshots.StopAsync().ConfigureAwait(false);
         _automationManager.StatusSnapshots.Dispose();
     }
 
@@ -289,8 +283,8 @@ public sealed class CManager
     {
         // Memory-only: neither a blocked SDK nor a disconnected serial device can hold the alarm worker.
         var motors = _alarmMotorSnapshots.GetSnapshot();
-        var laser = _alarmLaserSnapshots.GetSnapshot();
-        var bet = _alarmBetSnapshots.GetSnapshot();
+        var laser = _interfaceManager.GetAlarmLaserSnapshot();
+        var bet = _interfaceManager.GetAlarmBetSnapshot();
         var errors = new List<string>();
         if (motors.State != "OK")
             errors.Add($"MOTION {motors.State}: {motors.Detail}");

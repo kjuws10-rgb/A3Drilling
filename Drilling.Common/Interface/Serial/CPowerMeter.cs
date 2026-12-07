@@ -14,9 +14,11 @@ namespace Drilling.Common.Interface;
 [CCommType("ModbusSerial", "PowerMeter")]
 internal sealed class CPowerMeter(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTION option) : CSerialComm(data, option)
 {
-    private const int ResponseTimeoutThreshold = 3;
     private const int ResponsePollIntervalMs = 10;
-    private int _consecutiveResponseTimeouts;
+    private const int MaxResponseLength = 512;
+    private const int DiagnosticTailLength = 32;
+    private const int MaxReadAttempts = 3;
+    private bool _responseRecoveryRequired;
     protected override string CommandNewLine
     {
         get
@@ -53,73 +55,26 @@ internal sealed class CPowerMeter(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
             LastSent = FormatCommand(function);
             try
             {
-                SerialPort.DiscardInBuffer();
-                SerialPort.Write(LastSent + CommandNewLine);
-                if (IsNoResponseCommand(LastSent))
+                return await ExecuteWithReceiveRetry(LastSent, async token =>
                 {
-                    LastReceived = "OK";
-                    LastError = "";
-                    SetState(EN_COMM_STATE.Online);
-                    return LastReceived;
-                }
-
-                LastReceived = await Task.Run(ReadResponse, cancellationToken);
-                if (string.IsNullOrWhiteSpace(LastReceived))
+                    SerialPort.DiscardInBuffer();
+                    SerialPort.Write(LastSent + CommandNewLine);
+                    if (IsNoResponseCommand(LastSent)) return ("OK", null);
+                    return await Task.Run(() => ReadResponse(token), token);
+                }, async token =>
                 {
-                    _consecutiveResponseTimeouts++;
-                    LastError = "PowerMeter response timeout.";
-                    if (_consecutiveResponseTimeouts >= ResponseTimeoutThreshold)
-                    {
-                        CloseSerialPort();
-                        SetError(LastError);
-                    }
-
-                    return "";
-                }
-
-                _consecutiveResponseTimeouts = 0;
-                LastError = "";
-                SetState(EN_COMM_STATE.Online);
-                return LastReceived;
+                    // Hold SerialLock while allowing a late reply to arrive, then discard it.
+                    // A continuous tagged stream need not become idle to recover.
+                    await Task.Delay(Math.Max(500, Option.TimeoutMs), token);
+                    SerialPort.DiscardInBuffer();
+                }, cancellationToken);
             }
-            catch (TimeoutException)
+            catch (Exception ex)when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
             {
-                var remaining = "";
-                try
-                {
-                    remaining = SerialPort?.ReadExisting().Trim() ?? "";
-                }
-                catch (Exception ex)when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ObjectDisposedException)
-                {
-                    CloseSerialPort();
-                    SetError(ex);
-                    return "";
-                }
-
-                if (!string.IsNullOrWhiteSpace(remaining))
-                {
-                    _consecutiveResponseTimeouts = 0;
-                    LastReceived = remaining;
-                    LastError = "";
-                    SetState(EN_COMM_STATE.Online);
-                    return LastReceived;
-                }
-
-                _consecutiveResponseTimeouts++;
-                LastReceived = "";
-                LastError = "PowerMeter response timeout.";
-                if (_consecutiveResponseTimeouts >= ResponseTimeoutThreshold)
-                {
-                    CloseSerialPort();
-                    SetError(LastError);
-                }
-
-                return "";
-            }
-            catch (Exception ex)when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ObjectDisposedException or OperationCanceledException)
-            {
+                // Only an actual port/I/O failure closes the connection, never an RX timeout.
                 CloseSerialPort();
-                SetError(ex);
+                LastReceived = "";
+                SetError($"PowerMeter I/O failed on {Option.SerialPort} for {LastSent}: {ex.GetType().Name}: {ex.Message}");
                 return "";
             }
         }
@@ -129,46 +84,176 @@ internal sealed class CPowerMeter(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
         }
     }
 
-    private string ReadResponse()
+    internal async Task<string> ExecuteWithReceiveRetry(string command,
+        Func<CancellationToken, Task<(string Response, string? Error)>> exchange,
+        Func<CancellationToken, Task> recover, CancellationToken token)
+    {
+        // Replay only read-only commands. Do not resend reset/streaming/settings commands.
+        var attempts = command.Trim().ToLowerInvariant() is "pw?" or "*ind" or "msn?" or "wv?" or "pos"
+            ? MaxReadAttempts : 1;
+        try
+        {
+            for (var attempt = 1; attempt <= attempts; attempt++)
+            {
+                token.ThrowIfCancellationRequested();
+                (string Response, string? Error) frame;
+                try
+                {
+                    if (_responseRecoveryRequired)
+                    {
+                        await recover(token);
+                        _responseRecoveryRequired = false;
+                    }
+                    frame = await exchange(token);
+                }
+                catch (TimeoutException error)
+                {
+                    // SerialPort can time out even after BytesToRead reported available data.
+                    frame = ("", error.Message);
+                }
+
+                if (frame.Error is null && !string.IsNullOrWhiteSpace(frame.Response))
+                {
+                    LastReceived = frame.Response;
+                    LastError = "";
+                    SetState(EN_COMM_STATE.Online);
+                    return LastReceived;
+                }
+
+                _responseRecoveryRequired = true;
+                LastReceived = "";
+                // SetError would mark an otherwise open serial connection OFFLINE.
+                LastError = $"PowerMeter RX failed on {Option.SerialPort} for {command} (attempt {attempt}/{attempts}): {frame.Error ?? "Empty reply"}";
+            }
+            return "";
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            _responseRecoveryRequired = true;
+            LastReceived = "";
+            LastError = "PowerMeter command canceled.";
+            throw;
+        }
+    }
+
+    private (string Response, string? Error) ReadResponse(CancellationToken cancellationToken)
     {
         var port = SerialPort ?? throw new InvalidOperationException("Serial port is not open.");
-        var response = new StringBuilder();
-        var timeoutMs = Math.Max(500, port.ReadTimeout);
-        var deadline = Environment.TickCount64 + timeoutMs;
-        while (Environment.TickCount64 < deadline)
+        var deadline = Environment.TickCount64 + Math.Max(500, port.ReadTimeout);
+        int ReadNextByte()
         {
-            if (!port.IsOpen)
+            while (Environment.TickCount64 < deadline)
             {
-                throw new InvalidOperationException("Serial port is closed.");
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!port.IsOpen)
+                {
+                    throw new InvalidOperationException("Serial port is closed.");
+                }
 
-            if (port.BytesToRead <= 0)
-            {
+                if (port.BytesToRead > 0)
+                {
+                    return port.ReadByte();
+                }
+
                 Thread.Sleep(ResponsePollIntervalMs);
-                continue;
             }
 
-            var value = port.ReadByte();
+            return -1;
+        }
+
+        return ReadResponseFrame(ReadNextByte);
+    }
+
+    internal static (string Response, string? Error) ReadResponseFrame(Func<int> readNextByte)
+    {
+        var response = new StringBuilder();
+        var rxTail = new byte[DiagnosticTailLength];
+        var rxCount = 0;
+        var streamLength = 0;
+        var streamSawCr = false;
+        var skippedStreamFrames = 0;
+
+        (string Response, string Error) Fail(string reason)
+        {
+            var length = Math.Min(rxCount, rxTail.Length);
+            Span<byte> tail = stackalloc byte[length];
+            for (var i = 0; i < length; i++)
+                tail[i] = rxTail[(rxCount - length + i) % rxTail.Length];
+            return ("", $"{reason}; ReplyBytes={response.Length}; RxBytes={rxCount}; SkippedStreamFrames={skippedStreamFrames}; "
+                + $"PendingStreamBytes={streamLength}; StreamCR={streamSawCr}; RxTailHex={Convert.ToHexString(tail)}");
+        }
+
+        while (true)
+        {
+            var value = readNextByte();
             if (value < 0)
             {
+                return Fail(response.Length == 0 ? "Timeout waiting for reply" : "Timeout before reply CR");
+            }
+
+            rxTail[rxCount++ % rxTail.Length] = (byte)value;
+            // PowerMax tags every byte of an unsolicited SCPI stream frame, including CR/LF, with bit 7.
+            // Keep it separate from the reply; do not strip a stray high bit from the reply itself.
+            if ((value & 0x80) != 0)
+            {
+                var payload = value & 0x7F;
+                if (payload == '\n' && streamSawCr)
+                {
+                    streamSawCr = false;
+                    streamLength = 0;
+                    skippedStreamFrames++;
+                }
+                else if (payload == '\n' && streamLength == 0 && response.Length == 0)
+                {
+                    // DiscardInBuffer can leave a delayed LF from a previously received streaming frame.
+                }
+                else if (streamSawCr)
+                {
+                    return Fail($"Expected tagged LF after tagged CR, got 0x{value:X2}");
+                }
+                else if (payload == '\r')
+                {
+                    streamSawCr = true;
+                }
+                else if (payload is < ' ' or > '~')
+                {
+                    return Fail($"Invalid tagged stream byte 0x{value:X2}");
+                }
+                else if (streamLength >= MaxResponseLength)
+                {
+                    return Fail($"Tagged stream exceeds {MaxResponseLength} bytes");
+                }
+                else
+                {
+                    streamLength++;
+                }
                 continue;
             }
 
-            var character = (char)value;
-            if (character is '\r' or '\n')
+            if (value == '\r')
             {
                 if (response.Length > 0)
                 {
-                    break;
+                    if (streamSawCr || streamLength > 0)
+                        return Fail("Incomplete tagged stream at reply CR");
+                    return (response.ToString().Trim(), null);
                 }
 
                 continue;
             }
 
-            response.Append(character);
-        }
+            if (value == '\n' && response.Length == 0)
+            {
+                continue;
+            }
 
-        return response.ToString().Trim();
+            if (value is < ' ' or > '~')
+                return Fail($"Invalid ASCII reply byte 0x{value:X2}");
+            if (response.Length >= MaxResponseLength)
+                return Fail($"Reply exceeds {MaxResponseLength} bytes");
+
+            response.Append((char)value);
+        }
     }
 
     private static bool IsNoResponseCommand(string command)
@@ -201,32 +286,26 @@ internal sealed class CPowerMeter(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
     public static ST_POWER_METER_STATUS Apply(EN_POWER_METER_COMMAND command, double parameter, string response, ST_POWER_METER_STATUS current, bool simulation, double? simulationPower = null)
     {
         var value = simulation ? CreateSimulationResponse(command, parameter, current, simulationPower) : response.Trim();
-        if (!simulation && command != EN_POWER_METER_COMMAND.Reset && !IsSuccessResponse(value))
-        {
-            return current with
-            {
-                LastError = EN_POWER_METER_ERROR.InvalidResponse,
-                MeasuredAt = DateTimeOffset.Now
-            };
-        }
-
         var ok = current with
         {
             LastCommand = command.ToString().ToUpperInvariant(),
-            LastError = EN_POWER_METER_ERROR.Ok,
-            MeasuredAt = DateTimeOffset.Now
+            LastError = EN_POWER_METER_ERROR.Ok
         };
+        if (!IsSuccessResponse(value))
+        {
+            return ok with { LastError = EN_POWER_METER_ERROR.InvalidResponse };
+        }
+
         return command switch
         {
             EN_POWER_METER_COMMAND.ReadPower => TryReadPower(value, out var power) ? ApplyPowerValue(ok, power) : ok with { LastError = EN_POWER_METER_ERROR.InvalidResponse },
-            EN_POWER_METER_COMMAND.QueryHardwareDescription => ok with
-            {
-                ModelName = value
-            },
-            EN_POWER_METER_COMMAND.QuerySerialNumber => ok with
-            {
-                SerialNumber = value
-            },
+            EN_POWER_METER_COMMAND.QueryHardwareDescription => IsIdentityReply(value) && char.IsAsciiLetter(value[0])
+                ? ok with { ModelName = value }
+                : ok with { LastError = EN_POWER_METER_ERROR.InvalidResponse },
+            EN_POWER_METER_COMMAND.QuerySerialNumber => IsIdentityReply(value) && value.Any(char.IsAsciiLetterOrDigit)
+                && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '/')
+                ? ok with { SerialNumber = value }
+                : ok with { LastError = EN_POWER_METER_ERROR.InvalidResponse },
             EN_POWER_METER_COMMAND.QueryWaveLength => ok with
             {
                 WaveLengthNm = ReadWaveLengthNm(value)
@@ -267,9 +346,14 @@ internal sealed class CPowerMeter(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
             MinPower = min,
             MaxPower = max,
             SampleCount = sampleCount,
+            MeasuredAt = DateTimeOffset.Now,
             Unit = "W"
         };
     }
+
+    private static bool IsIdentityReply(string value) =>
+        !value.Equals("OK", StringComparison.OrdinalIgnoreCase)
+        && value.All(c => c is >= ' ' and <= '~' and not '?');
 
     private static ST_POWER_METER_STATUS ApplyBeamPosition(ST_POWER_METER_STATUS current, string value)
     {
@@ -314,9 +398,7 @@ internal sealed class CPowerMeter(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
 
     internal static bool TryReadPower(string value, out double power)
     {
-        var text = value.Trim();
-        var number = new string(text.TakeWhile(c => char.IsAsciiDigit(c) || c is '-' or '+' or '.' or 'E' or 'e').ToArray());
-        return double.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture, out power) && double.IsFinite(power) && power >= 0;
+        return double.TryParse(value.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out power) && double.IsFinite(power) && power >= 0;
     }
 
     private static double ReadDouble(string value)

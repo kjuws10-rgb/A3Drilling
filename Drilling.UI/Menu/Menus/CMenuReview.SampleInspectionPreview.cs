@@ -333,8 +333,11 @@ public sealed partial class CMenuReview
             request.BeamNo,
             "",
             EN_REVIEW_REFERENCE_LINE.First,
-            lineCount)).ShotKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var displayPoints = plan.Points.Where(point => selection.Contains(point.ShotKey)).ToArray();
+            lineCount));
+        if (selection.ValidationMessage.Length > 0)
+            return CSampleInspectionPreview.Empty(selection.ValidationMessage) with { ValidationMessage = selection.ValidationMessage };
+        var selectedKeys = selection.ShotKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var displayPoints = plan.Points.Where(point => selectedKeys.Contains(point.ShotKey)).ToArray();
         var targets = displayPoints.Where(IsSampleReviewTarget).Select(ToSampleTarget).ToArray();
         var displayShots = displayPoints.Select(ToSampleTarget).ToArray();
         var method = request.InspectionMethod.Equals("FLYING", StringComparison.OrdinalIgnoreCase) ? "FLYING" : "P2P";

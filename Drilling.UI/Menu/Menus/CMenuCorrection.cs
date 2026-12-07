@@ -6471,7 +6471,20 @@ namespace Drilling.UI.Menu.Menus
             _shiftOffsetX = 0.0;
             _shiftOffsetY = 0.0;
             _measurementObservedAt.Clear();
-            var selection = CReviewRulePlanBuilder.Build(_source, new(EN_REVIEW_CORRECTION_RULE.Fine, EN_REVIEW_CORRECTION_SCOPE.HeadCell, SelectedBeam, "", EN_REVIEW_REFERENCE_LINE.First, LineCount)).ShotKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var rules = CReviewRulePlanBuilder.Build(_source, new(EN_REVIEW_CORRECTION_RULE.Fine, EN_REVIEW_CORRECTION_SCOPE.HeadCell, SelectedBeam, "", EN_REVIEW_REFERENCE_LINE.First, LineCount));
+            if (rules.ValidationMessage.Length > 0)
+            {
+                PlannedInspectionPoints = [];
+                Lines = [];
+                IsRunning = false;
+                RetryStartLineNo = null;
+                Status = rules.ValidationMessage;
+                RefreshOffsetEligibility();
+                Layout();
+                Notify();
+                return;
+            }
+            var selection = rules.ShotKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
             PlannedInspectionPoints = _source.Points
                 .Where(point => selection.Contains(point.ShotKey))
                 .ToArray();

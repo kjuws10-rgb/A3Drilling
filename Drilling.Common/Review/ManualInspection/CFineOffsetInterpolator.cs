@@ -2,7 +2,10 @@ namespace Drilling.Common.Review.ManualInspection;
 
 /// <summary>Fine 보간에 필요한 좌표와 이미 변환된 보정 편차입니다. 편차 단위는 호출자가 유지합니다.</summary>
 public readonly record struct ST_FINE_INTERPOLATION_POINT<T>(
-    T Value, int CellNo, double DesignX, double DesignY, double ErrorX, double ErrorY);
+    T Value, int CellNo, double DesignX, double DesignY, double ErrorX, double ErrorY)
+{
+    public int? MatrixColumn { get; init; }
+}
 
 /// <summary>Fine 보간 결과입니다. 입력 편차와 같은 단위를 사용합니다.</summary>
 public readonly record struct ST_FINE_INTERPOLATION_RESULT<T>(T Value, double X, double Y);
@@ -54,13 +57,15 @@ public static class CFineOffsetInterpolator
         return result;
     }
 
-    private static (int Cell, double X) ColumnKey<T>(ST_FINE_INTERPOLATION_POINT<T> point)
-        => (point.CellNo, Math.Round(point.DesignX, 6));
+    private static (int Cell, int? MatrixColumn, double X) ColumnKey<T>(ST_FINE_INTERPOLATION_POINT<T> point)
+        => (point.CellNo, point.MatrixColumn, point.MatrixColumn.HasValue ? 0 : Math.Round(point.DesignX, 6));
 
     private static double Interpolate<T>(ST_FINE_INTERPOLATION_POINT<T>[] anchors, double[] values, double y)
     {
-        if (anchors.Length == 1)
+        if (y <= anchors[0].DesignY)
             return values[0];
+        if (y >= anchors[^1].DesignY)
+            return values[^1];
         var origin = anchors[0].DesignY;
         var range = anchors[^1].DesignY - origin;
         var at = (y - origin) / range;

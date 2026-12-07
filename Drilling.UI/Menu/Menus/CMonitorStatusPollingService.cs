@@ -202,7 +202,9 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
 
     private void PollLaser(int laserNumber, CancellationToken cancellationToken)
     {
-        var talonStatus = interfaceManager.RefreshTalonLaserStatus(laserNumber, cancellationToken, suppressCommandLog: true);
+        var talonStatus = interfaceManager.IsConnect(EN_EQP_MODULE.TalonLaser, laserNumber)
+            ? interfaceManager.RefreshTalonLaserStatus(laserNumber, cancellationToken, suppressCommandLog: true)
+            : ST_TALON_STATUS.Empty with { StatusMessage = "OFFLINE", LastError = EN_TALON_ERROR.Timeout };
         var laserStatus = new ST_LASER_STATUS(talonStatus.LaserOn, talonStatus.ShutterOpen, talonStatus.GateOpen, talonStatus.OutputPower);
         global::Drilling.UI.Menu.Menus.ST_MONITOR_STATUS_SNAPSHOT SelectValue(global::Drilling.UI.Menu.Menus.ST_MONITOR_STATUS_SNAPSHOT snapshot)
         {
@@ -238,7 +240,9 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
 
     private void PollBet(int betNumber, CancellationToken cancellationToken)
     {
-        var bet = interfaceManager.RefreshBETStatus(betNumber, cancellationToken, suppressCommandLog: true);
+        var bet = interfaceManager.IsConnect(EN_EQP_MODULE.Bet, betNumber)
+            ? interfaceManager.RefreshBETStatus(betNumber, cancellationToken, suppressCommandLog: true)
+            : interfaceManager.GetCachedBetStatus(betNumber) with { CommOk = false, MagHomeCompleted = false, DivHomeCompleted = false, LastError = EN_BET_ERROR.Timeout };
         global::Drilling.UI.Menu.Menus.ST_MONITOR_STATUS_SNAPSHOT SelectValue(global::Drilling.UI.Menu.Menus.ST_MONITOR_STATUS_SNAPSHOT snapshot)
         {
             return snapshot with

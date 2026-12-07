@@ -79,6 +79,7 @@ public sealed class CMenuSetting : CMenuBase
         }
 
         ConnectInterfaceCommand = new CButtonCommand(ConnectInterfaceCallback, IsCanOperateSelectedInterface);
+        ConnectAllInterfacesCommand = new CButtonCommand(async _ => await ConnectAllInterfaces());
         async void DisconnectInterfaceCallback(object? arg0)
         {
             await DisconnectInterface();
@@ -136,6 +137,7 @@ public sealed class CMenuSetting : CMenuBase
     public CButtonCommand SelectGroupCommand { get; }
     public CButtonCommand SelectHeadCommand { get; }
     public CButtonCommand ConnectInterfaceCommand { get; }
+    public CButtonCommand ConnectAllInterfacesCommand { get; }
     public CButtonCommand DisconnectInterfaceCommand { get; }
     public CButtonCommand SaveCommand { get; }
     public CButtonCommand CancelCommand { get; }
@@ -397,6 +399,23 @@ public sealed class CMenuSetting : CMenuBase
             return;
         }
 
+        await _refreshCurrentScreen();
+    }
+
+    private async Task ConnectAllInterfaces()
+    {
+        if (!IsInterfaceTab) return;
+        var owner = System.Windows.Application.Current?.MainWindow;
+        if (AllInterfaceRows.Any(row => row.IsModified))
+        {
+            CRecipeConfirmDialog.ShowWarning("ALL CONNECT", "변경된 인터페이스 설정을 먼저 저장해 주세요.", owner);
+            return;
+        }
+
+        var dialog = new CInterfaceConnectProgressDialog(_settingManager.ConnectOfflineInterfaces) { Owner = owner };
+        dialog.ShowDialog();
+        _setStatusMessage(dialog.Outcome);
+        _refreshShellStatus();
         await _refreshCurrentScreen();
     }
 

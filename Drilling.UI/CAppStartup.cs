@@ -11,9 +11,10 @@ using Drilling.File.Script;
 namespace Drilling.UI;
 public static class CAppStartup
 {
-    public static CRootView CreateMainViewModel()
+    private const string EnvironmentRootVariable = "A3_LD_ENV_ROOT";
+
+    internal static CRootView CreateMainViewModel(string configRoot)
     {
-        var configRoot = GetConfigRoot();
         var settingFile = new CSettingFile(configRoot);
         var automationScriptFile = new CAutomation1ScriptFile(GetScriptDirectory(configRoot, settingFile));
         var manager = new CManager(
@@ -118,8 +119,26 @@ public static class CAppStartup
         return status.StartupSteps.Count == 0 ? afterOrder : status.StartupSteps.Max(SelectOrder2);
     }
 
-    private static string GetConfigRoot()
+    internal static string GetConfigRoot()
     {
+        var configuredRoot = Environment.GetEnvironmentVariable(EnvironmentRootVariable)?.Trim();
+        if (!string.IsNullOrEmpty(configuredRoot))
+        {
+            if (!Path.IsPathFullyQualified(configuredRoot))
+            {
+                throw new InvalidOperationException($"{EnvironmentRootVariable} must be an absolute path: {configuredRoot}");
+            }
+
+            var configRoot = Path.Combine(Path.GetFullPath(configuredRoot), "Config");
+            var settingFile = Path.Combine(configRoot, "JHMI_SETTING.csv");
+            if (!System.IO.File.Exists(settingFile))
+            {
+                throw new FileNotFoundException($"{EnvironmentRootVariable}: required configuration file was not found: {settingFile}", settingFile);
+            }
+
+            return configRoot;
+        }
+
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         while (directory is not null)
         {

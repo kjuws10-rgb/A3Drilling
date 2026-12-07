@@ -414,17 +414,17 @@
             EnsureDefinitionsRequested();
             ArgumentNullException.ThrowIfNull(readDeviceSnapshot);
             var temperatures = new CScannerTemperatureAlarmMonitor(this, settings, automation);
-            StartMonitoring([token =>
+            StartMonitoringChecks([token =>
             {
                 token.ThrowIfCancellationRequested();
                 temperatures.Check();
+                return null;
             }, token =>
             {
                 token.ThrowIfCancellationRequested();
                 var status = readDeviceSnapshot();
                 Build(status, interLocks.Evaluate(status));
-                if (!string.IsNullOrEmpty(status.SnapshotError))
-                    throw new IOException(status.SnapshotError);
+                return status.SnapshotError;
             }], reportError, TimeSpan.FromSeconds(1));
         }
 
@@ -432,6 +432,15 @@
         internal void StartMonitoring(Action<CancellationToken>[] checks, Action<Exception>? reportError, TimeSpan interval)
         {
             ArgumentNullException.ThrowIfNull(checks);
+            StartMonitoringChecks(checks.Select<Action<CancellationToken>, Func<CancellationToken, string?>>(check => token =>
+            {
+                check(token);
+                return null;
+            }).ToArray(), reportError, interval);
+        }
+
+        internal void StartMonitoringChecks(Func<CancellationToken, string?>[] checks, Action<Exception>? reportError, TimeSpan interval)
+        {
             EnsureDefinitionsRequested();
             if (interval <= TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(interval));
@@ -470,7 +479,7 @@
             }
         }
 
-        private async Task Monitor(Action<CancellationToken>[] checks, Action<Exception>? reportError, TimeSpan interval, CancellationToken token)
+        private async Task Monitor(Func<CancellationToken, string?>[] checks, Action<Exception>? reportError, TimeSpan interval, CancellationToken token)
         {
             using var timer = new PeriodicTimer(interval);
             var previousErrors = new string[checks.Length];
@@ -504,10 +513,11 @@
                     for (var index = 0; index < checks.Length; index++)
                     {
                         token.ThrowIfCancellationRequested();
+                        string? detail;
+                        Exception? checkError = null;
                         try
                         {
-                            checks[index](token);
-                            previousErrors[index] = "";
+                            detail = checks[index](token);
                         }
                         catch (OperationCanceledException)when (token.IsCancellationRequested)
                         {
@@ -515,20 +525,27 @@
                         }
                         catch (Exception exception)
                         {
-                            var message = $"Alarm check {index + 1}: {exception.Message}";
-                            errors.Add(message);
-                            if (previousErrors[index] != message)
-                            {
-                                previousErrors[index] = message;
-                                try
-                                {
-                                    reportError?.Invoke(exception);
-                                }
-                                catch (Exception reportException)
-                                {
-                                    System.Diagnostics.Debug.WriteLine(reportException);
-                                }
-                            }
+                            detail = exception.Message;
+                            checkError = exception;
+                        }
+
+                        if (string.IsNullOrEmpty(detail) && checkError is null)
+                        {
+                            previousErrors[index] = "";
+                            continue;
+                        }
+
+                        var message = $"Alarm check {index + 1}: {detail}";
+                        errors.Add(message);
+                        if (previousErrors[index] == message) continue;
+                        previousErrors[index] = message;
+                        try
+                        {
+                            reportError?.Invoke(checkError ?? new IOException(detail));
+                        }
+                        catch (Exception reportException)
+                        {
+                            System.Diagnostics.Debug.WriteLine(reportException);
                         }
                     }
 

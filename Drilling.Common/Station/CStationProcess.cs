@@ -131,7 +131,7 @@
             CProductManager? productManager = null, 
             CLogManager? logManager = null, 
             string stationName = "PROCESS", 
-            string? scriptDirectory = null, 
+            string? dataDirectory = null,
             CRecipeManager? recipeManager = null, 
             CReviewManager? zeroLineReview = null,
             Action<ST_PROTECT_WINDOW_RETRY_EXHAUSTED>? protectWindowRetryExhausted = null
@@ -150,7 +150,7 @@
             _automationScriptFile = automationScriptFile;
             _automationManager = automationManager;
             _logManager = logManager;
-            _manualMofCompletionPath = ResolveManualMofCompletionPath(scriptDirectory);
+            _manualMofCompletionPath = ResolveManualMofCompletionPath(dataDirectory);
             _snapshot = CreateSnapshot(null, [], EN_SCRIPT_STATUS.NotCreated, EN_PROCESS_STEP.Idle, null);
             _stationStatus = new ST_STATION_STATUS(EN_STATION_ID.Process, stationName, EN_STATION_STATE.Idle, EN_PROCESS_STEP.Idle, EN_SCRIPT_STATUS.NotCreated, "Station idle.", DateTimeOffset.Now);
             StageRequests = CreateStageRequestSequence();
@@ -2561,7 +2561,7 @@
 
             public static CScannerStatusLogger Create(CStationProcess owner, string recipeId, bool bufferedRun, IReadOnlyDictionary<string, string> parameters, IReadOnlyList<ST_HEAD_SCRIPT_RESULT> headScripts)
             {
-                var targets = CreateTargets(bufferedRun, parameters, headScripts);
+                var targets = CreateTargets(bufferedRun, parameters, headScripts, owner._logManager?.LogDirectory);
                 return new CScannerStatusLogger(owner, recipeId, targets);
             }
 
@@ -2609,10 +2609,10 @@
                 _cancellation.Dispose();
             }
 
-            private static IReadOnlyList<ST_SCANNER_STATUS_LOG_AXIS_TARGET> CreateTargets(bool bufferedRun, IReadOnlyDictionary<string, string> parameters, IReadOnlyList<ST_HEAD_SCRIPT_RESULT> headScripts)
+            private static IReadOnlyList<ST_SCANNER_STATUS_LOG_AXIS_TARGET> CreateTargets(bool bufferedRun, IReadOnlyDictionary<string, string> parameters, IReadOnlyList<ST_HEAD_SCRIPT_RESULT> headScripts, string? logDirectory)
             {
                 var targets = new List<ST_SCANNER_STATUS_LOG_AXIS_TARGET>();
-                var rootDirectory = ResolveRootDirectory(headScripts);
+                var rootDirectory = logDirectory is null ? ResolveRootDirectory(headScripts) : Path.Combine(logDirectory, ScannerStatusLogDirectoryName);
                 var dateDirectory = DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
                 var modeDirectory = bufferedRun ? "Buffered" : "Standard";
                 foreach (var script in headScripts)
@@ -3124,7 +3124,7 @@
 
             public static CQueueCountLogger Create(CStationProcess owner, string recipeId, bool bufferedRun, IReadOnlyList<ST_HEAD_SCRIPT_RESULT> headScripts)
             {
-                var targets = CreateTargets(bufferedRun, headScripts);
+                var targets = CreateTargets(bufferedRun, headScripts, owner._logManager?.LogDirectory);
                 return new CQueueCountLogger(owner, recipeId, targets);
             }
 
@@ -3167,10 +3167,10 @@
                 _cancellation.Dispose();
             }
 
-            private static IReadOnlyList<ST_QUEUE_COUNT_LOG_TARGET> CreateTargets(bool bufferedRun, IReadOnlyList<ST_HEAD_SCRIPT_RESULT> headScripts)
+            private static IReadOnlyList<ST_QUEUE_COUNT_LOG_TARGET> CreateTargets(bool bufferedRun, IReadOnlyList<ST_HEAD_SCRIPT_RESULT> headScripts, string? logDirectory)
             {
                 var targets = new List<ST_QUEUE_COUNT_LOG_TARGET>();
-                var rootDirectory = ResolveRootDirectory(headScripts);
+                var rootDirectory = logDirectory is null ? ResolveRootDirectory(headScripts) : Path.Combine(logDirectory, QueueCountLogDirectoryName);
                 var dateDirectory = DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
                 var modeDirectory = bufferedRun ? "Buffered" : "Standard";
                 foreach (var script in headScripts)
@@ -3725,13 +3725,11 @@
             return value;
         }
 
-        private static string? ResolveManualMofCompletionPath(string? scriptDirectory)
+        private static string? ResolveManualMofCompletionPath(string? dataDirectory)
         {
-            if (string.IsNullOrWhiteSpace(scriptDirectory))
+            if (string.IsNullOrWhiteSpace(dataDirectory))
                 return null;
-            var fullScriptDirectory = Path.GetFullPath(scriptDirectory);
-            var dataDirectory = Directory.GetParent(fullScriptDirectory)?.FullName ?? fullScriptDirectory;
-            return Path.Combine(dataDirectory, "ManualMof", "LastSuccessfulMof.json");
+            return Path.Combine(Path.GetFullPath(dataDirectory), "ManualMof", "LastSuccessfulMof.json");
         }
 
         private static ST_MANUAL_MOF_COMPLETION? LoadManualMofCompletion(string? path)
@@ -4580,7 +4578,6 @@
                         try
                         {
                             await CheckCompletion(selectedRecipe, token).ConfigureAwait(false);
-                            MonitoringError = "";
                         }
                         catch (OperationCanceledException)when (token.IsCancellationRequested)
                         {
@@ -4639,14 +4636,27 @@
         {
             // @통신 [보호윈도우] 완료엣지 - Request ON 상태에서 새 Complete ON만 한 번 처리해 같은 Tray Count의 중복 반영을 막는다.
             await _gate.WaitAsync(token).ConfigureAwait(false);
+            string? offlineDetail = null;
+            var failed = false;
             try
             {
                 var values = interfaces.Melsec.GetCachedSnapshot([RequestId, CompleteId, CountId, HandoverCountId], out var map);
+                var devices = interfaces.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec);
+                bool DeferOffline(string id)
+                {
+                    var route = map.FirstOrDefault(row => row.Use && row.Id.Equals(id, StringComparison.OrdinalIgnoreCase) && row.Address != "UNASSIGNED");
+                    if (route is null || !devices.Any(device => device.Number == route.DeviceNo && !device.IsSimulation && device.ConnectionState == EN_COMM_STATE.Offline))
+                        return false;
+                    offlineDetail = $"MELSEC_{route.DeviceNo} OFFLINE · {id}";
+                    return true;
+                }
+
+                if (DeferOffline(RequestId) || DeferOffline(CompleteId)) return;
                 bool? Signal(string id) => Matches(values.GetValueOrDefault(id), 0) ? false : Matches(values.GetValueOrDefault(id), 1) ? true : null;
                 var request = Signal(RequestId);
                 var complete = Signal(CompleteId);
                 var completionRow = map.FirstOrDefault(row => row.Use && row.Id == CompleteId && row.Direction == Drilling.Common.Interface.EN_MELSEC_DIRECTION.In);
-                if (completionRow is null || !interfaces.GetInterfaceCommunicationList(Drilling.Common.Interface.EN_EQP_MODULE.Melsec).Any(device => device.Number == completionRow.DeviceNo && (device.IsSimulation || device.ConnectionState == Drilling.Common.Interface.EN_COMM_STATE.Online)))
+                if (completionRow is null || !devices.Any(device => device.Number == completionRow.DeviceNo && (device.IsSimulation || device.ConnectionState == EN_COMM_STATE.Online)))
                     complete = null;
                 var signalTrace = $"Request={request?.ToString() ?? "INVALID"}; Complete={complete?.ToString() ?? "INVALID"}";
                 if (_lastSignalTrace != signalTrace)
@@ -4705,6 +4715,8 @@
                     _lastCompletion = complete;
                 if (complete != true || !_completionArmed)
                     return;
+                if (DeferOffline(CountId) || (_committedHandoverCount is null && DeferOffline(HandoverCountId)))
+                    return;
                 // Section completion precedes TPM. Preserve Stage's official count instead of
                 // assuming that every shift/exchange starts a completely unused section at zero.
                 EnsureConnectedRoute(RequestId, map);
@@ -4755,8 +4767,19 @@
                     WriteLog($"Stage replacement complete: Recipe={completedRecipe}; Stage Tray Count={completedCount}; usage persisted/reported; request OFF. TPM remains separate.");
                 }
             }
+            catch
+            {
+                failed = true;
+                throw;
+            }
             finally
             {
+                if (!failed)
+                {
+                    if (offlineDetail is not null && MonitoringError != offlineDetail)
+                        WriteLog($"EXCHANGE_PAUSED {offlineDetail}");
+                    MonitoringError = offlineDetail ?? "";
+                }
                 _gate.Release();
             }
         }

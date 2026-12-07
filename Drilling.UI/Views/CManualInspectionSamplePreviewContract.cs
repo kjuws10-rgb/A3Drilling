@@ -75,6 +75,7 @@ public sealed record CSampleInspectionPreview(
     public IReadOnlyList<CSampleInspectionTarget> Targets { get; init; } = [];
     public IReadOnlyList<CSampleInspectionTarget> DisplayShots { get; init; } = [];
     public IReadOnlyList<CSampleInspectionTarget> SelectableShots { get; init; } = [];
+    public string? ValidationMessage { get; init; }
     public static CSampleInspectionPreview Empty(string summary) => new(null, null, [], summary);
 }
 

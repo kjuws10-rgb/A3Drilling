@@ -229,24 +229,18 @@
                 CScannerAxisTransform.ReadStageDirection(frozen));
             var masking = CRecipeShotMaskingPlan.Build(frozen);
             var shots = CShotCoordinatePlanBuilder.Build(frozen).Shots;
-            var all = shots.Select(shot => new ST_REVIEW_PLAN_POINT(
-                shot.SequenceNo, 
-                shot.ShotKey, 
-                shot.HeadNo, 
-                shot.CellNo, 
-                shot.CellShotNo, 
-                shot.GroupCountX, 
-                shot.GroupCountY, 
-                shot.HeadNo > 0 && !masking.EvaluateShot(shot).ShouldSkipLaser, 
-                shot.DesignX, 
-                shot.DesignY, 
-                0, 
-                0, 
-                0, 
-                0, 
-                EN_REVIEW_POINT_STATE.Ready, 
-                "WAIT"
-            ) { BeamNo = ST_AUTO_REVIEW_OPTIONS.BeamNo }).ToArray();
+            var all = shots.Select(shot =>
+            {
+                var exclusion = masking.EvaluateShot(shot);
+                return new ST_REVIEW_PLAN_POINT(
+                    shot.SequenceNo, shot.ShotKey, shot.HeadNo, shot.CellNo, shot.CellShotNo,
+                    shot.GroupCountX, shot.GroupCountY, shot.HeadNo > 0 && !exclusion.ShouldSkipLaser,
+                    shot.DesignX, shot.DesignY, 0, 0, 0, 0, EN_REVIEW_POINT_STATE.Ready, "WAIT")
+                {
+                    BeamNo = ST_AUTO_REVIEW_OPTIONS.BeamNo,
+                    ExclusionReason = exclusion.IsMasked ? "MASKING" : exclusion.IsChessSkipped ? "CHESS" : ""
+                };
+            }).ToArray();
             var targets = all.Where(point => point.Use).ToArray();
             if (targets.Length == 0)
                 throw new InvalidOperationException("AUTO Review 검사 대상 Shot이 없습니다.");
@@ -259,7 +253,12 @@
                 DateTimeOffset.Now, 
                 all
             );
-            var selected = CReviewRulePlanBuilder.Build(source, new(EN_REVIEW_CORRECTION_RULE.Fine, EN_REVIEW_CORRECTION_SCOPE.HeadCell, ST_AUTO_REVIEW_OPTIONS.BeamNo, "", EN_REVIEW_REFERENCE_LINE.First, input.Options.LineCount)).ShotKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var selection = CReviewRulePlanBuilder.Build(source, new(EN_REVIEW_CORRECTION_RULE.Fine,
+                EN_REVIEW_CORRECTION_SCOPE.HeadCell, ST_AUTO_REVIEW_OPTIONS.BeamNo, "", EN_REVIEW_REFERENCE_LINE.First, input.Options.LineCount)
+                { IsZeroLineFollowUp = input.ZeroLineFollowUp });
+            if (selection.ValidationMessage.Length > 0)
+                throw new InvalidOperationException(selection.ValidationMessage);
+            var selected = selection.ShotKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
             var topCells = input.ZeroLineFollowUp ? FindTopmostCells(frozen) : null;
             var models = all.Select(point => point.CellNo).Distinct().ToDictionary(cell => cell, cell => CRecipeModelPixelCountReader.ReadCellModelType(parameters, cell));
             var modelCounts = models.Values.GroupBy(model => model).ToDictionary(group => group.Key, group => group.Count());

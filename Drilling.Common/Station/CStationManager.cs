@@ -40,7 +40,7 @@
             CReviewOffsetFileBase? reviewOffsetFile = null, 
             CProductManager? productManager = null, 
             CLogManager? logManager = null, 
-            string? scriptDirectory = null, 
+            string? dataDirectory = null,
             CRecipeManager? recipeManager = null, 
             Review.CReviewManager? zeroLineReview = null,
             Action<ST_PROTECT_WINDOW_RETRY_EXHAUSTED>? protectWindowRetryExhausted = null
@@ -56,7 +56,7 @@
                 reviewOffsetFile, 
                 productManager, 
                 logManager, 
-                scriptDirectory: scriptDirectory, 
+                dataDirectory: dataDirectory,
                 recipeManager: recipeManager, 
                 zeroLineReview: zeroLineReview,
                 protectWindowRetryExhausted: protectWindowRetryExhausted
