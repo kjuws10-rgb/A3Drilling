@@ -52,7 +52,20 @@
             var temp = path + ".tmp";
             try { System.IO.File.WriteAllText(temp, text.ToString(), new UTF8Encoding(true)); System.IO.File.Move(temp, path); }
             finally { if (System.IO.File.Exists(temp)) System.IO.File.Delete(temp); }
+            SaveEvidenceReport(path, report);
             return path;
+        }
+
+        private static void SaveEvidenceReport(string summaryPath, ST_POWER_MEASURE_REPORT report)
+        {
+            var path = Path.Combine(Path.GetDirectoryName(summaryPath)!, Path.GetFileNameWithoutExtension(summaryPath) + "_evidence.csv");
+            static string Csv(string value) => "\"" + value.Replace("\"", "\"\"") + "\"";
+            var text = new StringBuilder(string.Join(',', CPowerMeasureEvidence.CsvHeaders.Select(Csv)) + "\r\n");
+            foreach (var entry in report.Snapshot.Heads.SelectMany(head => head.Trace).OrderBy(entry => entry.Sequence))
+                text.AppendLine(string.Join(',', CPowerMeasureEvidence.CsvValues(entry, report.RecipeId, report.Simulation[entry.HeadNo]).Select(Csv)));
+            var temp = path + ".tmp";
+            try { System.IO.File.WriteAllText(temp, text.ToString(), new UTF8Encoding(true)); System.IO.File.Move(temp, path); }
+            finally { if (System.IO.File.Exists(temp)) System.IO.File.Delete(temp); }
         }
 
         public string GetPath(int headNo)
@@ -159,27 +172,30 @@
             try
             {
                 if (!System.IO.File.Exists(path))
-                    return new(null, "PowerTable 파일 없음");
+                    return new(null, "PowerTable 파일 없음") { SourcePath = path };
                 var points = LoadMeasurementPoints(path, token);
                 var exact = points.Where(p => p.Power == targetPower).ToArray();
                 if (exact.Length == 1)
-                    return new(exact[0].Angle, "PowerTable 실측값");
+                    return new(exact[0].Angle, "PowerTable 실측값")
+                    { Kind = "TABLE_EXACT", SourcePath = path, Reference1 = new(null, exact[0].Angle, exact[0].Power) };
                 if (exact.Length > 1)
-                    return new(null, "목표 W에 해당하는 ATT 각도가 여러 개임");
-                var candidates = new List<double>();
+                    return new(null, "목표 W에 해당하는 ATT 각도가 여러 개임") { SourcePath = path };
+                var candidates = new List<(double Angle, ST_POWER_MEASURE_REFERENCE First, ST_POWER_MEASURE_REFERENCE Second)>();
                 for (var i = 1; i < points.Count; i++)
                 {
                     var a = points[i - 1];
                     var b = points[i];
                     if (targetPower > Math.Min(a.Power, b.Power) && targetPower < Math.Max(a.Power, b.Power))
-                        candidates.Add(a.Angle + (targetPower - a.Power) * (b.Angle - a.Angle) / (b.Power - a.Power));
+                        candidates.Add((a.Angle + (targetPower - a.Power) * (b.Angle - a.Angle) / (b.Power - a.Power), new(null, a.Angle, a.Power), new(null, b.Angle, b.Power)));
                 }
 
-                return candidates.Count == 1 ? new(candidates[0], "PowerTable 선형 보간") : new(null, candidates.Count == 0 ? "목표 W를 포함하는 PowerTable 구간 없음" : "목표 W에 해당하는 PowerTable 구간이 여러 개임");
+                return candidates.Count == 1 ? new(candidates[0].Angle, "PowerTable 선형 보간")
+                { Kind = "TABLE_INTERPOLATED", SourcePath = path, Reference1 = candidates[0].First, Reference2 = candidates[0].Second }
+                : new(null, candidates.Count == 0 ? "목표 W를 포함하는 PowerTable 구간 없음" : "목표 W에 해당하는 PowerTable 구간이 여러 개임") { SourcePath = path };
             }
             catch (Exception error)when (error is InvalidDataException or IOException or UnauthorizedAccessException)
             {
-                return new(null, $"PowerTable 조회 불가: {error.Message}");
+                return new(null, $"PowerTable 조회 불가: {error.Message}") { SourcePath = path };
             }
         }
 

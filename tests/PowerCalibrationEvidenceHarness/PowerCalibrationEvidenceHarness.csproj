@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>12.7.1</Version>
+    <NuGetAudit>false</NuGetAudit>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="ServiceCases.cs" />
+    <Compile Include="TableCases.cs" />
+    <Compile Include="TraceCases.cs" />
+    <Compile Include="WriterCases.cs" />
+    <Compile Include="Contracts.cs" />
+    <Compile Include="LegacyPowerCorrection.g.cs" />
+    <Compile Include="../../Drilling.Common/Interface/CPowerMeasureService.cs" Link="Production/CPowerMeasureService.cs" />
+    <Compile Include="../../Drilling.Common/Interface/CPowerMeasureEvidence.cs" Link="Production/CPowerMeasureEvidence.cs" />
+    <Compile Include="../../Drilling.File/PowerTable/CPowerTableFile.cs" Link="Production/CPowerTableFile.cs" />
+    <Compile Include="../../Drilling.File/Parser/CCsvParser.cs" Link="Production/CCsvParser.cs" />
+  </ItemGroup>
+</Project>

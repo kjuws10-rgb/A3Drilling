@@ -14,9 +14,15 @@ public sealed class CPowerMeasureRun(CManager manager, ST_RECIPE_DEFINITION reci
 {
     private readonly CPowerMeasureDeviceSession _session = new(manager, recipe, targets);
     private readonly DateTimeOffset _started = DateTimeOffset.Now;
+    private readonly string _runId = Guid.NewGuid().ToString("N");
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _prepared, _measured, _saved, _reported, _released;
     private ST_POWER_MEASURE_SNAPSHOT? _result;
+    private CPowerMeasureEvidenceWriter? _evidenceWriter;
+    private CPowerMeasureEvidenceWriter EvidenceWriter => _evidenceWriter ??= new(LogEvidence, stateSink: WriteState);
+    public int LiveEvidenceDropped => _evidenceWriter?.DroppedCount ?? 0;
+    public int LiveEvidenceSinkFailures => _evidenceWriter?.SinkFailureCount ?? 0;
+    public bool LiveEvidenceDrainTimedOut => _evidenceWriter?.DrainTimedOut ?? false;
     public static IReadOnlyList<ST_POWER_MEASURE_TARGET> AutoTargets(CSettingManager settings) => Enumerable.Range(1, 8).Select(head =>
     {
         var toleranceKey = $"H{head:00}_TPM_TOLERANCE_W";
@@ -83,7 +89,9 @@ public sealed class CPowerMeasureRun(CManager manager, ST_RECIPE_DEFINITION reci
             var started = false;
             try
             {
-                var operation = manager.PowerMeasure.Start(targets, _session, this, guard.Token, automatic ? "AUTO TPM" : "MANUAL");
+                var evidenceWriter = EvidenceWriter;
+                var operation = manager.PowerMeasure.Start(targets, _session, this, guard.Token, automatic ? "AUTO TPM" : "MANUAL",
+                    trace: evidenceWriter.Enqueue, runId: _runId);
                 started = true;
                 await operation.ConfigureAwait(false);
             }
@@ -113,10 +121,14 @@ public sealed class CPowerMeasureRun(CManager manager, ST_RECIPE_DEFINITION reci
         {
             if (_saved) return;
             if (!_measured || _result is null) throw new InvalidOperationException("정상 완료된 파워 측정 결과가 없습니다.");
+            Log("RECIPE_SAVE_REQUEST", string.Join(" | ", _result.Heads.Select(head => FormattableString.Invariant(
+                $"Head={head.Target.HeadNo}; ActualAngle_deg={head.Angle:R}; SerializedRecipeAngle_deg={head.Angle?.ToString("0.####", CultureInfo.InvariantCulture)}"))));
             await manager.Recipe().SavePowerMeasureAngles(recipe.Id, _result.Heads.ToDictionary(h => h.Target.HeadNo, h => h.Angle!.Value), token).ConfigureAwait(false);
             _saved = true;
             Log("SAVED", $"Recipe ATT 각도 저장 완료: {recipe.Id}");
         }
+        catch (OperationCanceledException) { Log("RECIPE_SAVE_STOPPED", "Recipe 각도 저장 취소; Table/Report 저장 상태와 별도"); throw; }
+        catch (Exception error) { Log("RECIPE_SAVE_FAILED", error.Message); throw; }
         finally { _gate.Release(); }
     }
     public async Task Execute(CancellationToken token)
@@ -130,20 +142,44 @@ public sealed class CPowerMeasureRun(CManager manager, ST_RECIPE_DEFINITION reci
         try
         {
             if (_released) return;
-            await _session.DisposeAsync().ConfigureAwait(false);
+            Log("RELEASE_REQUEST", "출사 OFF와 Stage lease 해제 요청");
+            try { await _session.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error) { Log("RELEASE_FAILED", error.Message); throw; }
             _released = true;
+            Log("RELEASED", "출사 OFF 및 Stage lease 해제 완료");
             if (_result is not null && !_reported) Report();
         }
-        finally { _gate.Release(); }
+        finally
+        {
+            // No live evidence flush is awaited until device OFF/cleanup has been attempted.
+            try { if (_evidenceWriter is not null) await _evidenceWriter.CompleteAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+            finally { _gate.Release(); }
+        }
     }
     private void Report()
     {
         if (_reported || _result is null) return;
-        saveReport(new(recipe.Id, automatic ? "AUTO" : "MANUAL", _started, DateTimeOffset.Now, _result,
-            targets.ToDictionary(t => t.HeadNo, t => _session.IsSimulation(t.HeadNo))));
-        _reported = true;
+        Log("REPORT_SAVE_REQUEST", "측정 요약 및 상세 근거 CSV 저장 요청; Recipe 저장 이전 단계");
+        try
+        {
+            saveReport(new(recipe.Id, automatic ? "AUTO" : "MANUAL", _started, DateTimeOffset.Now, _result,
+                targets.ToDictionary(t => t.HeadNo, t => _session.IsSimulation(t.HeadNo))));
+            _reported = true;
+            Log("REPORT_SAVED", "측정 요약 및 상세 근거 CSV 저장 완료; Recipe 저장 완료를 뜻하지 않음");
+        }
+        catch (Exception error) { Log("REPORT_SAVE_FAILED", error.Message); throw; }
     }
-    private void Log(string state, string message) { try { manager.Log().WriteStationState("POWERMEASURE", state, "TPM", message); } catch { } }
+    private void Log(string state, string message)
+    {
+        try { EvidenceWriter.EnqueueState(state, $"RunId={_runId}; Recipe={recipe.Id}; Origin={(automatic ? "AUTO" : "MANUAL")}; {message}"); } catch { }
+    }
+    private void WriteState(string state, string message) => manager.Log().WriteStationState("POWERMEASURE", state, "TPM", message);
+    private void LogEvidence(ST_POWER_MEASURE_TRACE entry)
+    {
+        // Called only by the bounded writer. Its exception counter records live sink
+        // failures while the service snapshot/detailed report retains the full trace.
+        manager.Log().WriteStationState("POWERMEASURE", "EVIDENCE", "TPM", CPowerMeasureEvidence.Format(entry, recipe.Id, _session.IsSimulation(entry.HeadNo)));
+    }
     public ST_POWER_MEASURE_START FindStart(int headNo, double power, CancellationToken token) => tables(headNo, _session.IsSimulation(headNo)).FindStart(headNo, power, token);
     public void SaveMeasurement(int headNo, double angle, double measuredPower, CancellationToken token) => tables(headNo, _session.IsSimulation(headNo)).SaveMeasurement(headNo, angle, measuredPower, token);
 }
