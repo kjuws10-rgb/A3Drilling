@@ -3,46 +3,59 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Drilling.Common.Interface;
 using Drilling.File.PowerTable;
 
 internal static partial class Program
 {
-    // Independent RFC-style reader: unlike the application's line-oriented table
-    // parser, this verifies quoted log fields containing real CR/LF characters.
-    private static List<List<string>> ReadCsvRecords(string path)
+    // This is deliberately independent of the production formatter: fixed text
+    // header, one physical CRLF record, strict NVP grammar, JSON string decoder.
+    private static string[] ReadLogLines(string path)
     {
-        var text = File.ReadAllText(path, Encoding.UTF8).TrimStart('\uFEFF');
-        var rows = new List<List<string>>(); var row = new List<string>(); var cell = new StringBuilder(); var quoted = false;
-        for (var index = 0; index < text.Length; index++)
+        var text = new UTF8Encoding(false, true).GetString(File.ReadAllBytes(path));
+        Check(text.EndsWith("\r\n", StringComparison.Ordinal), "Text log must end with a complete CRLF record");
+        Check(!text.Replace("\r\n", "").Contains('\n') && !text.Replace("\r\n", "").Contains('\r'), "Raw line-break injection or non-CRLF output");
+        var lines = text.Split("\r\n", StringSplitOptions.None)[..^1];
+        Check(lines.Length > 0 && lines[0] == CPowerUnifiedLogFile.FormatHeader && lines.Count(line => line == CPowerUnifiedLogFile.FormatHeader) == 1, "Text format header missing or duplicated");
+        return lines;
+    }
+    private static Dictionary<string, string> ParseLogRecord(string line)
+    {
+        static void Require(bool value, string message) { if (!value) throw new InvalidDataException(message); }
+        var delimiter = line.IndexOf(" | ", StringComparison.Ordinal); Require(delimiter > 0, "Readable prefix/NVP delimiter missing");
+        var prefix = line[..delimiter];
+        Require(Regex.IsMatch(prefix, @"^\[[^\]]+\] \[(수동|자동시퀀스|Monitor|실행)\](?: \[Recipe=[^\]]*\])? \[(H\d{2}|RUN)\] \[[^\]]*[가-힣][^\]]*\] .+$"), "Readable timestamp/mode/head/Korean event prefix malformed");
+        Require(!prefix.Any(char.IsControl), "Unescaped control in readable prefix");
+        var body = line[(delimiter + 3)..]; var offset = 0; var previous = -1;
+        var values = CPowerUnifiedLogFile.FieldNames.ToDictionary(name => name, _ => "", StringComparer.Ordinal);
+        var present = new HashSet<string>(StringComparer.Ordinal);
+        while (offset < body.Length)
         {
-            var value = text[index];
-            if (value == '"')
+            var keyStart = offset;
+            while (offset < body.Length && (char.IsAsciiLetterOrDigit(body[offset]) || body[offset] == '_')) offset++;
+            var key = body[keyStart..offset]; Require(key.Length > 0 && offset < body.Length && body[offset++] == '=', "Invalid NVP key/equal separator");
+            Require(offset < body.Length && body[offset] == '"', "NVP value must be a JSON string");
+            var stringStart = offset++; var closed = false;
+            while (offset < body.Length)
             {
-                if (quoted && index + 1 < text.Length && text[index + 1] == '"') { cell.Append('"'); index++; }
-                else quoted = !quoted;
+                if (body[offset] == '\\') { offset += 2; continue; }
+                if (body[offset++] == '"') { closed = true; break; }
             }
-            else if (!quoted && value == ',') { row.Add(cell.ToString()); cell.Clear(); }
-            else if (!quoted && value is '\r' or '\n')
-            {
-                if (value == '\r' && index + 1 < text.Length && text[index + 1] == '\n') index++;
-                row.Add(cell.ToString()); cell.Clear(); rows.Add(row); row = [];
-            }
-            else cell.Append(value);
+            Require(closed && offset <= body.Length, "Unterminated NVP JSON string");
+            string value;
+            try { value = JsonSerializer.Deserialize<string>(body[stringStart..offset]) ?? throw new InvalidDataException("Null NVP value"); }
+            catch (JsonException error) { throw new InvalidDataException("Invalid NVP JSON string", error); }
+            Require(values.ContainsKey(key) && present.Add(key), "Unknown or duplicate NVP key: " + key);
+            var position = CPowerUnifiedLogFile.FieldNames.ToList().IndexOf(key); Require(position > previous, "NVP field order changed"); previous = position;
+            Require(value.Length > 0, "Empty NVP fields must be omitted"); values[key] = value;
+            if (offset < body.Length) Require(body[offset++] == ' ' && offset < body.Length && body[offset] != ' ', "NVP separation must be one space");
         }
-        Check(!quoted, "Unified CSV ended in an unterminated quote");
-        if (cell.Length > 0 || row.Count > 0) { row.Add(cell.ToString()); rows.Add(row); }
-        return rows;
+        Require(values["RunId"].Length > 0 && values["RecordKind"].Length > 0 && values["Event"].Length > 0, "Required NVP identity missing");
+        return values;
     }
-    private static List<Dictionary<string, string>> ReadUnified(string path)
-    {
-        var records = ReadCsvRecords(path); Check(records.Count > 0 && records[0].SequenceEqual(CPowerUnifiedLogFile.CsvHeaders), "Unified CSV header/order mismatch");
-        return records.Skip(1).Select(record =>
-        {
-            Check(record.Count == records[0].Count, "Unified CSV field count corruption");
-            return records[0].Select((name, index) => (name, value: record[index])).ToDictionary(item => item.name, item => item.value, StringComparer.Ordinal);
-        }).ToList();
-    }
+    private static List<Dictionary<string, string>> ReadUnified(string path) => ReadLogLines(path).Skip(1).Select(ParseLogRecord).ToList();
     private static ST_POWER_MEASURE_REPORT LogReport(string runId, string recipe = "SYNTHETIC_RECIPE", string mode = "MANUAL", string trigger = "MANUAL_BUTTON",
         DateTimeOffset? started = null, string detail = "synthetic detail", bool simulation = true)
     {
@@ -65,19 +78,20 @@ internal static partial class Program
     {
         await Run("manual AUTO recipes dates and simulation labels share one canonical file/header", () => Sync(() =>
         {
-            var config = FixtureConfig("one-file"); var expected = Path.Combine(Path.GetDirectoryName(config)!, "Log", "PowerMeasure", "PowerCorrection.csv");
+            var config = FixtureConfig("one-file"); var expected = Path.Combine(Path.GetDirectoryName(config)!, "Log", "PowerMeasure", "PowerCorrection.log");
             for (var index = 0; index < 4; index++)
             {
                 var report = LogReport("SHARED-" + index, "SYNTHETIC_RECIPE_" + index, index % 2 == 0 ? "MANUAL" : "AUTO", index % 2 == 0 ? "MANUAL_BUTTON" : "SEQUENCE",
                     new DateTimeOffset(2025 + index, 1, 1, 0, 0, 0, TimeSpan.Zero), simulation: index % 2 == 0);
                 Check(CPowerTableFile.SaveReport(config, report) == expected && CPowerUnifiedLogFile.GetPath(config) == expected, "Recipe/date/mode changed canonical path");
             }
-            var records = ReadCsvRecords(expected); var rows = ReadUnified(expected);
-            Check(records.Count == 13 && rows.Count == 12 && rows.Count(row => row["RecordKind"] == "RESULT") == 4, "Append lost rows or repeated header");
+            var records = ReadLogLines(expected); var rows = ReadUnified(expected);
+            Check(records.Length == 13 && rows.Count == 12 && rows.Count(row => row["RecordKind"] == "RESULT") == 4, "Append lost rows or repeated header");
             Check(rows.Where(row => row["RecordKind"] == "LIFECYCLE").All(row => row["Simulation"] == ""), "Lifecycle simulation must remain unspecified");
             Check(rows.Select(row => row["Recipe"]).Distinct().Count() == 4 && rows.Select(row => row["ExecutionMode"]).Distinct().Count() == 2, "Recipe/mode metadata crossed");
             Check(!Directory.Exists(Path.Combine(Path.GetDirectoryName(config)!, "Data", "PowerMeasure")), "Legacy per-run report folder was created");
-            Check(Directory.EnumerateFiles(Path.GetDirectoryName(expected)!, "*.csv", SearchOption.AllDirectories).SequenceEqual([expected]), "More than one log file created");
+            Check(Directory.EnumerateFiles(Path.GetDirectoryName(expected)!, "*.log", SearchOption.AllDirectories).SequenceEqual([expected])
+                && !Directory.EnumerateFiles(Path.GetDirectoryName(expected)!, "*.csv", SearchOption.AllDirectories).Any(), "Extra log or CSV log created");
         }));
         await Run("incremental lifecycle appends do not repeat evidence or Head results", () => Sync(() =>
         {
@@ -90,13 +104,14 @@ internal static partial class Program
             var result = rows.Single(row => row["RecordKind"] == "RESULT");
             Check(result["Event"] == "HEAD_RESULT" && result["HeadState"] == "OK" && result["ToleranceMode"] == "FINE", "Head result metadata wrong");
         }));
-        await Run("CSV escaping preserves comma quote CRLF and Unicode without row injection", () => Sync(() =>
+        await Run("text JSON quoting preserves controls Unicode and forged events as one record", () => Sync(() =>
         {
-            var config = FixtureConfig("escaping"); const string text = "가상, detail \"quoted\"\r\nsecond line\nthird line";
-            var report = LogReport("ESCAPING", recipe: "SYNTHETIC,\"RECIPE\"\r\nline", detail: text);
+            var config = FixtureConfig("escaping"); const string text = "가상, detail \"quoted\"\r\n[FAKE] [Monitor] [H08] [성공] injected\n | RunId=\"FORGED\" Event=\"HEAD_OK\"\ttab\\path";
+            var report = LogReport("ESCAPING", recipe: "가상레시피,\"RECIPE\"\r\nline | name", detail: text);
             var rows = ReadUnified(CPowerUnifiedLogFile.Append(config, report));
-            Check(rows.Count == 3 && rows.All(row => row["Recipe"] == report.RecipeId), "CSV quoted recipe split into records");
-            Check(rows.Where(row => row["RecordKind"] is "EVIDENCE" or "LIFECYCLE").All(row => row["Detail"] == text), "CSV detail escaping changed evidence");
+            Check(rows.Count == 3 && rows.All(row => row["Recipe"] == report.RecipeId && row["RunId"] == "ESCAPING"), "Quoted metadata/event injection changed records");
+            Check(rows.Where(row => row["RecordKind"] is "EVIDENCE" or "LIFECYCLE").All(row => row["Detail"] == text), "JSON-string escaping changed detail");
+            var physical = File.ReadAllText(CPowerUnifiedLogFile.GetPath(config)); Check(physical.Contains("가상레시피") && physical.Contains("\\r\\n") && physical.Contains("\\t"), "UTF8 Korean or visible control escaping absent");
         }));
         await Run("blank RunId is rejected before any log creation or append", () => Sync(() =>
         {
@@ -158,6 +173,42 @@ internal static partial class Program
             Check(rows.All(row => row["Source"] == "MONITOR_POWER_TUNE" && row["Trigger"] == "MONITOR_START"), "Monitor source/trigger metadata lost");
             Check(rows.Where(row => row["RecordKind"] is "EVIDENCE" or "RESULT").All(row => row["Actual_ATT_deg"] == ""), "Missing real readback replaced with requested angle");
             Check(rows.Single(row => row["RecordKind"] == "EVIDENCE")["ReferenceAngleBasis"] == "REQUESTED_SETPOINT", "Monitor reference basis lost");
+        }));
+        await Run("independent NVP decoder rejects duplicate unknown and malformed JSON values", () => Sync(() =>
+        {
+            var config = FixtureConfig("parser-rejection"); var path = CPowerUnifiedLogFile.Append(config, LogReport("PARSE")); var line = ReadLogLines(path)[1];
+            Check(ParseLogRecord(line)["RunId"] == "PARSE", "Valid NVP fixture failed");
+            Throws<InvalidDataException>(() => ParseLogRecord(line + " RunId=\"FORGED\""));
+            Throws<InvalidDataException>(() => ParseLogRecord(line + " Unknown=\"x\""));
+            Throws<InvalidDataException>(() => ParseLogRecord(line.Replace("RunId=\"PARSE\"", "RunId=\"\\q\"", StringComparison.Ordinal)));
+            Throws<InvalidDataException>(() => ParseLogRecord(line[..^1]));
+        }));
+        await Run("existing historical CSV remains untouched while new writes use text log only", () => Sync(() =>
+        {
+            var config = FixtureConfig("legacy-preserved"); var path = CPowerUnifiedLogFile.GetPath(config); Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var legacy = Path.ChangeExtension(path, ".csv"); var before = Encoding.UTF8.GetBytes("LEGACY_SYNTHETIC,DO_NOT_CHANGE\r\n1,2\r\n"); File.WriteAllBytes(legacy, before);
+            CPowerUnifiedLogFile.Append(config, LogReport("NEW_TEXT"));
+            Check(Path.GetExtension(path) == ".log" && File.ReadAllBytes(legacy).SequenceEqual(before) && ReadUnified(path).Count == 3, "New text write converted/deleted old CSV");
+        }));
+        await Run("interrupted non-newline text tail is rejected without changing original bytes", () => Sync(() =>
+        {
+            var config = FixtureConfig("interrupted-tail"); var path = CPowerUnifiedLogFile.GetPath(config); Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, CPowerUnifiedLogFile.FormatHeader + "\r\ninterrupted record", new UTF8Encoding(false)); var before = File.ReadAllBytes(path);
+            Throws<InvalidDataException>(() => CPowerUnifiedLogFile.Append(config, LogReport("NO_REPAIR")));
+            Check(File.ReadAllBytes(path).SequenceEqual(before), "Interrupted log was repaired/appended silently");
+        }));
+        await Run("readable correction summaries expose one-degree evidence and next angle before NVP", () => Sync(() =>
+        {
+            var path = CPowerUnifiedLogFile.GetPath(SharedLogConfig!);
+            var lines = ReadLogLines(path).Skip(1).Select(line => (Line: line, Fields: ParseLogRecord(line))).Where(item => item.Fields["Event"] == "CORRECTION_DECISION").ToArray();
+            Check(lines.Any(item => item.Fields["Method"] == "SECANT") && lines.Any(item => item.Fields["Method"] == "PROBE"), "Readable correction fixtures missing");
+            foreach (var item in lines)
+            {
+                var summary = item.Line[..item.Line.IndexOf(" | ", StringComparison.Ordinal)];
+                Check(summary.Contains("근거1") && summary.Contains("1°당") && summary.Contains("목표") && summary.Contains("선택각") && summary.Contains("요구회전"), "Readable correction arithmetic appears only in machine fields");
+                Check(summary.Contains(item.Fields["Next_ATT_deg"] + "°", StringComparison.Ordinal), "Readable next angle differs from exact NVP");
+                if (item.Fields["Method"] == "PROBE") Check(summary.Contains("계산하지 않음", StringComparison.Ordinal), "Probe observation presented as slope-derived angle");
+            }
         }));
     }
 }

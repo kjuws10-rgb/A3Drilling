@@ -72,10 +72,11 @@ internal static partial class Program
         }));
         await Run("no native-library import was attempted", () => Sync(() => Check(_nativeLoadAttempts == 0, "Native import attempted")));
         var failed = Results.Count(x => !JsonSerializer.SerializeToElement(x).GetProperty("passed").GetBoolean());
-        var report = new { schemaVersion = "a3-power-unified-log-harness/1", workVersion = "12.9.1", passed = failed == 0, testsRun = Results.Count, failed, assertions = _assertions,
-            syntheticOnly = true, evidenceCsvColumns = CPowerMeasureEvidence.CsvHeaders.Count, unifiedCsvColumns = CPowerUnifiedLogFile.CsvHeaders.Count, legacyParityHistories = 131,
+        var report = new { schemaVersion = "a3-power-text-log-harness/1", workVersion = "12.9.2", passed = failed == 0, testsRun = Results.Count, failed, assertions = _assertions,
+            syntheticOnly = true, format = "TextLog/1", textFormatHeader = CPowerUnifiedLogFile.FormatHeader,
+            fieldNames = CPowerUnifiedLogFile.FieldNames, evidenceFields = CPowerMeasureEvidence.FieldNames.Count, unifiedLogFields = CPowerUnifiedLogFile.FieldNames.Count, legacyParityHistories = 131,
             equipmentExecution = "not_run", networkCommunication = "not_run", vendorLoadAttempts = _nativeLoadAttempts,
-            scope = "Actual power service/evidence/report/unified writer/table/parser and Monitor observer linked; exact pure Monitor math/DTO projection matches baseline9864, common correction matches c8 on131 histories. Synthetic sessions/files/cached observations and managed append children only; no WPF or device Run factory, hardware accuracy or equipment acceptance claim.",
+            scope = "Actual power service/evidence/report/text-log writer/table/parser and Monitor observer linked; independent NVP+JSON-string decoding. Pure Monitor math/DTO projection matches baseline9864 and common correction matches c8 on131 histories. Synthetic sessions/files/cached observations and managed append children only; no WPF/device Run/hardware acceptance claim.",
             compiledSources = CompiledSources, results = Results };
         var jsonOptions = new JsonSerializerOptions { WriteIndented = true };
         File.WriteAllText(Path.Combine(Artifacts, "synthetic-measurements.json"), JsonSerializer.Serialize(Evidence, jsonOptions) + "\n");

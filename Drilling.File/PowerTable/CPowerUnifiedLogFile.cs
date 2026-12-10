@@ -2,25 +2,29 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using Drilling.Common.Interface;
 
 namespace Drilling.File.PowerTable;
 
-/// <summary>One append-only power-correction CSV for all execution modes and sources.</summary>
+/// <summary>One human-readable, append-only power-correction text log for every execution path.</summary>
 public static class CPowerUnifiedLogFile
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
+    private static readonly JsonSerializerOptions JsonOptions = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private static readonly TimeSpan DefaultLockTimeout = TimeSpan.FromSeconds(5);
-    private static readonly string[] AdditionalHeaders =
+    public const string FormatHeader = "# A3 Power Correction Log | TextLog/1";
+    private static readonly string[] AdditionalFields =
     [
         "RecordKind", "ExecutionMode", "Trigger", "RunStartedUtc", "BatchCapturedUtc", "HeadState",
         "Settle_ms", "MeasureCount", "Interval_ms", "MaxAttempts", "Cooling_ms", "Source", "ToleranceMode"
     ];
 
-    public static IReadOnlyList<string> CsvHeaders { get; } = Array.AsReadOnly(
-        CPowerMeasureEvidence.CsvHeaders.Concat(AdditionalHeaders).ToArray());
+    public static IReadOnlyList<string> FieldNames { get; } = Array.AsReadOnly(
+        CPowerMeasureEvidence.FieldNames.Concat(AdditionalFields).ToArray());
 
-    private static readonly IReadOnlyDictionary<string, int> Columns = CsvHeaders
+    private static readonly IReadOnlyDictionary<string, int> Columns = FieldNames
         .Select((name, index) => (name, index)).ToDictionary(item => item.name, item => item.index, StringComparer.Ordinal);
 
     public static string GetPath(string configRoot)
@@ -28,7 +32,7 @@ public static class CPowerUnifiedLogFile
         ArgumentException.ThrowIfNullOrWhiteSpace(configRoot);
         var directory = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(configRoot)))
             ?? throw new ArgumentException("Config 상위 폴더를 확인할 수 없습니다.", nameof(configRoot));
-        return Path.Combine(directory, "Log", "PowerMeasure", "PowerCorrection.csv");
+        return Path.Combine(directory, "Log", "PowerMeasure", "PowerCorrection.log");
     }
 
     /// <summary>
@@ -68,7 +72,7 @@ public static class CPowerUnifiedLogFile
             stream.Position = originalLength;
             try
             {
-                if (originalLength == 0) stream.Write(Utf8.GetBytes(CsvLine(CsvHeaders)));
+                if (originalLength == 0) stream.Write(Utf8.GetBytes(FormatHeader + "\r\n"));
                 stream.Write(payload);
                 stream.Flush(flushToDisk: true);
             }
@@ -105,7 +109,7 @@ public static class CPowerUnifiedLogFile
                     throw new InvalidDataException("파워 보정 Trace의 RunId/Head가 결과 Snapshot과 다릅니다.");
                 var values = EvidenceValues(item.trace, report, Simulation(report, item.head));
                 AddContext(values, report, "EVIDENCE", item.head);
-                text.Append(CsvLine(values));
+                text.Append(FormatRecord(values, item.trace.Decision));
             }
             foreach (var head in report.Snapshot.Heads)
             {
@@ -131,7 +135,7 @@ public static class CPowerUnifiedLogFile
                 if (reference is not null && Columns.TryGetValue("ReferenceAngleBasis", out var basis))
                     values[basis] = EvidenceValues(reference, report, Simulation(report, head))[basis];
                 AddContext(values, report, "RESULT", head);
-                text.Append(CsvLine(values));
+                text.Append(FormatRecord(values));
             }
         }
         foreach (var item in report.Lifecycle.OrderBy(item => item.Sequence))
@@ -142,14 +146,14 @@ public static class CPowerUnifiedLogFile
             Set(values, "Event", item.Event);
             Set(values, "Detail", item.Detail);
             AddContext(values, report, "LIFECYCLE", null); // No invented Head, sensor, Simulation or tolerance mode.
-            text.Append(CsvLine(values));
+            text.Append(FormatRecord(values));
         }
         return text.ToString();
     }
 
     private static string[] EmptyValues(ST_POWER_MEASURE_REPORT report)
     {
-        var values = Enumerable.Repeat("", CsvHeaders.Count).ToArray();
+        var values = Enumerable.Repeat("", FieldNames.Count).ToArray();
         Set(values, "SchemaVersion", CPowerMeasureEvidence.SchemaVersion);
         Set(values, "RunId", report.Snapshot.RunId);
         Set(values, "Recipe", report.RecipeId);
@@ -159,10 +163,10 @@ public static class CPowerUnifiedLogFile
 
     private static string[] EvidenceValues(ST_POWER_MEASURE_TRACE trace, ST_POWER_MEASURE_REPORT report, bool simulation)
     {
-        var source = CPowerMeasureEvidence.CsvValues(trace, report.RecipeId, simulation);
-        if (source.Count != CPowerMeasureEvidence.CsvHeaders.Count)
-            throw new InvalidDataException("파워 근거 CSV 헤더와 값의 개수가 다릅니다.");
-        var values = Enumerable.Repeat("", CsvHeaders.Count).ToArray();
+        var source = CPowerMeasureEvidence.FieldValues(trace, report.RecipeId, simulation);
+        if (source.Count != CPowerMeasureEvidence.FieldNames.Count)
+            throw new InvalidDataException("파워 근거 필드 이름과 값의 개수가 다릅니다.");
+        var values = Enumerable.Repeat("", FieldNames.Count).ToArray();
         for (var index = 0; index < source.Count; index++) values[index] = source[index];
         return values;
     }
@@ -198,8 +202,117 @@ public static class CPowerUnifiedLogFile
 
     private static string Number(double value) => value.ToString("R", CultureInfo.InvariantCulture);
     private static string Utc(DateTimeOffset value) => value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
-    private static string CsvLine(IEnumerable<string> values)
-        => string.Join(',', values.Select(value => "\"" + value.Replace("\"", "\"\"") + "\"")) + "\r\n";
+    private static string FormatRecord(string[] values, ST_POWER_CORRECTION_DECISION? decision = null)
+    {
+        string Get(string name) => values[Columns[name]];
+        var source = Get("Source");
+        var mode = Get("ExecutionMode");
+        if (mode.Length == 0) mode = Get("Origin");
+        var actor = source == "MONITOR_POWER_TUNE" ? "Monitor"
+            : mode is "AUTO" or "AUTO TPM" ? "자동시퀀스" : mode == "MANUAL" ? "수동" : "실행";
+        var head = int.TryParse(Get("Head"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
+            ? "H" + number.ToString("00", CultureInfo.InvariantCulture) : "RUN";
+        var kind = Get("RecordKind");
+        var category = kind == "RESULT" ? "결과" : Get("Event") == "CORRECTION_DECISION" ? "보정계산"
+            : Get("Event") == "MEASURED" ? "측정" : "상태";
+        var time = Get("TimestampUtc");
+        if (time.Length == 0) time = Get("BatchCapturedUtc");
+        var summary = Summary(values, decision);
+        var recipe = Get("Recipe").Length == 0 ? "미지정" : Get("Recipe");
+        var context = Get("Trigger").Length == 0 ? "" : "; 시작=" + Get("Trigger");
+        var recipeLabel = OneLine(recipe).Replace('[', '［').Replace(']', '］');
+        var text = new StringBuilder($"[{OneLine(time)}] [{actor}] [Recipe={recipeLabel}] [{head}] [{category}] {OneLine(summary + context)} | ");
+        var first = true;
+        for (var index = 0; index < FieldNames.Count; index++)
+        {
+            if (values[index].Length == 0) continue;
+            // Reject invalid UTF-16 rather than letting JSON replace an unpaired surrogate silently.
+            Utf8.GetByteCount(values[index]);
+            if (!first) text.Append(' ');
+            text.Append(FieldNames[index]).Append('=').Append(JsonSerializer.Serialize(values[index], JsonOptions));
+            first = false;
+        }
+        return text.Append("\r\n").ToString();
+    }
+
+    private static string Summary(string[] values, ST_POWER_CORRECTION_DECISION? decision)
+    {
+        string Get(string name) => values[Columns[name]];
+        string Value(string name, string missing = "미확인") => Get(name).Length == 0 ? missing : Get(name);
+        string Angle(string field) => Get(field).Length == 0 ? "미확인" : Get(field) + "°";
+        string SignedAngle(string field) => Get(field).Length == 0 ? "미산출" : Signed(Get(field)) + "°";
+        var name = Get("Event");
+        if (name == "CORRECTION_DECISION")
+        {
+            var method = Get("Method");
+            var basis = Get("ReferenceAngleBasis") switch
+            {
+                "REQUESTED_SETPOINT" => "요청각", "ACTUAL_READBACK" => "실측각", _ => "기준 미상 각도"
+            };
+            var slope = Get("Slope_W_per_deg").Length == 0 ? "1°당 변화 미산출(유효 두 점 부족/동일 각도)"
+                : $"1°당 변화 {Signed(Get("Slope_W_per_deg"))} W/deg({basis} 두 점의 관측 기울기)";
+            var current = decision is null ? Angle("Actual_ATT_deg") : Number(decision.CurrentAngle) + "°";
+            var reason = method switch
+            {
+                "BRACKET" => "목표 양쪽 관측점 사이 보간",
+                "SECANT" => "유효한 관측 두 점으로 목표 각도 추정",
+                "PROBE" => "주변 탐색: 실측 기울기로 각도를 계산하지 않음",
+                "NO_NEW_ANGLE" => "새 후보 없음: 최선 관측각 유지, 기울기로 각도 계산하지 않음",
+                "MONITOR_GUARDED_BRACKET" => "요청각 기준 Bracket의 구간 안쪽 보간 후 정규화/기방문 후보 검사",
+                "MONITOR_BOUNDARY_BISECTION" => Get("SlopeRole") == "REQUESTED_ANGLE_DIRECTION"
+                    ? "요청각 기울기는 방향 판단용; best와 선택 경계의 중간값을 기준으로 정규화·기방문 후보 대체 반영"
+                    : "기울기는 관측 참고(각도/방향 계산에 사용하지 않음); 출력 오차로 방향 선택 후 경계 중간값 기준으로 정규화·기방문 후보 대체 반영",
+                _ => "계산 근거와 방식 확인"
+            };
+            var references = $"근거1 {Angle("Ref1_ATT_deg")}/{Value("Ref1_W")} W";
+            if (Get("Ref2_ATT_deg").Length > 0) references += $", 근거2 {Angle("Ref2_ATT_deg")}/{Value("Ref2_W")} W";
+            var probe = Get("ProbeStep_deg").Length > 0 ? $"; 탐색간격 {SignedAngle("ProbeStep_deg")}" : "";
+            return $"{references} → {slope} → 현재 {basis} {current} → 목표 {Value("Target_W")} W의 선택각 {Angle("Next_ATT_deg")} "
+                + $"(요구회전 {SignedAngle("RequestedDelta_ATT_deg")}); {reason} ({method}){probe}";
+        }
+        if (Get("RecordKind") == "RESULT" || name == "MEASURED")
+        {
+            var state = Get("RecordKind") == "RESULT" ? Value("HeadState") : Value("Result");
+            return $"목표 {Value("Target_W")} W / 실측평균 {Value("Power_W")} W / 오차 {Signed(Get("Diff_W"))} W / 판정 {state}; "
+                + $"요청각 {Angle("Requested_ATT_deg")} / 관측각 {Angle("Actual_ATT_deg")}"
+                + (Get("Actual_ATT_deg").Length == 0 ? "(요청값으로 대체하지 않음)" : "")
+                + (Get("RecordKind") == "RESULT" ? "; " + Get("Detail") : "");
+        }
+        return name switch
+        {
+            "MOVE_REQUEST" => $"ATT 이동 요청 {Angle("Requested_ATT_deg")}; 실제 이동/도착 완료의 증거 아님",
+            "MOVE_CONFIRMED" => $"ATT 이동 후 관측: 요청 {Angle("Requested_ATT_deg")} / 관측 {Angle("Actual_ATT_deg")}; 측정 전 확인값",
+            "MOVE_COMMAND_ACCEPTED" => $"ATT 요청각 {Angle("Requested_ATT_deg")} 명령 응답 수신; 실제 도착 확인과 구분",
+            "START" when Get("Method") == "TABLE_INTERPOLATED" => $"Table 근거1 {Angle("Ref1_ATT_deg")}/{Value("Ref1_W")} W, "
+                + $"근거2 {Angle("Ref2_ATT_deg")}/{Value("Ref2_W")} W → 1°당 변화 {Signed(Get("Slope_W_per_deg"))} W/deg → "
+                + $"목표 {Value("Target_W")} W의 시작 요청각 {Angle("Requested_ATT_deg")}; Table 보간이며 현재 실측/이동 완료 아님",
+            "START" when Get("Method") == "TABLE_EXACT" => $"Table 일치점 {Angle("Ref1_ATT_deg")}/{Value("Ref1_W")} W → "
+                + $"목표 {Value("Target_W")} W의 시작 요청각 {Angle("Requested_ATT_deg")}; 1°당 변화 미산출(한 점 조회), 현재 실측/이동 완료 아님",
+            "START" when Get("Method") == "CURRENT_FALLBACK" => $"시작 추정각 없음 → 현재 관측각 {Angle("Actual_ATT_deg")}에서 첫 측정; "
+                + $"목표 {Value("Target_W")} W; 1°당 변화 미산출(측정 근거 필요); {Get("Detail")}",
+            "INITIAL_POSITION" => $"Monitor 현재 위치 기반 첫 요청각 {Angle("Requested_ATT_deg")}; 1°당 변화 미산출(측정 근거 필요)",
+            "START" => $"보정 시작; 목표 {Value("Target_W")} W; {Get("Detail")}",
+            _ => name + ": " + Get("Detail")
+        };
+    }
+
+    private static string Signed(string value)
+        => value.Length == 0 ? "미산출" : double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && number > 0
+            ? "+" + value : value;
+
+    private static string OneLine(string value)
+    {
+        var text = new StringBuilder(value.Length);
+        foreach (var character in value)
+            text.Append(character switch
+            {
+                '\r' => "\\r", '\n' => "\\n", '\t' => "\\t", '|' => "｜",
+                '\u2028' => "\\u2028", '\u2029' => "\\u2029",
+                _ when char.IsControl(character) => "\\u" + ((int)character).ToString("x4", CultureInfo.InvariantCulture),
+                _ => character.ToString()
+            });
+        return text.ToString();
+    }
 
     private static FileStream OpenForAppend(string path, TimeSpan timeout, Stopwatch clock)
     {
@@ -228,14 +341,12 @@ public static class CPowerUnifiedLogFile
         string header;
         try { header = Utf8.GetString(bytes.ToArray()).TrimStart('\uFEFF').TrimEnd('\r'); }
         catch (DecoderFallbackException error)
-        { throw new InvalidDataException($"기존 파워 보정 CSV 헤더가 유효한 UTF-8이 아닙니다. 덮어쓰지 않았습니다: {path}", error); }
-        var quoted = CsvLine(CsvHeaders).TrimEnd('\r', '\n');
-        var bare = string.Join(',', CsvHeaders);
-        if (!newline || (header != quoted && header != bare))
-            throw new InvalidDataException($"기존 파워 보정 CSV의 헤더가 현재 schema와 다릅니다. 덮어쓰지 않았습니다: {path}");
+        { throw new InvalidDataException($"기존 파워 보정 텍스트 로그 헤더가 유효한 UTF-8이 아닙니다. 덮어쓰지 않았습니다: {path}", error); }
+        if (!newline || header != FormatHeader)
+            throw new InvalidDataException($"기존 파워 보정 파일이 TextLog/1 형식과 다릅니다. 덮어쓰지 않았습니다: {path}");
         stream.Position = stream.Length - 1;
         if (stream.ReadByte() != '\n')
-            throw new InvalidDataException($"기존 파워 보정 CSV 끝이 완전한 줄이 아닙니다. 복구 후 다시 시도해 주세요: {path}");
+            throw new InvalidDataException($"기존 파워 보정 텍스트 로그 끝이 완전한 줄이 아닙니다. 복구 후 다시 시도해 주세요: {path}");
     }
 
     private static TimeSpan Remaining(TimeSpan timeout, Stopwatch clock)

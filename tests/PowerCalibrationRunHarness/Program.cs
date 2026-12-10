@@ -1,7 +1,7 @@
 using Drilling.Common.Interface;
 using Drilling.Common.Managers;
 using Drilling.File.PowerTable;
-using Drilling.File.Parser;
+using System.Text.RegularExpressions;
 
 var passed = 0;
 void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
@@ -90,16 +90,18 @@ await Case("operation cleanup and log failures retain all three original errors"
     Check(new[] { "synthetic preparation failure", "synthetic release failure", "synthetic log failure" }.All(errors.Contains), "An earlier operation error was masked by finally.");
     Check(manager.Scenario.OffAttempts == 1, "Cleanup not attempted before log failure.");
 });
-await Case("actual transaction service and writer persist one full-run CSV", async () =>
+await Case("actual transaction service and writer persist one readable full-run log", async () =>
 {
     var manager = new CManager(); var reports = new List<ST_POWER_MEASURE_REPORT>();
     await Create(manager, reports).Execute(default);
     var path = CPowerUnifiedLogFile.GetPath(manager.ConfigRoot);
-    var rows = CCsvParser.Read(path);
-    Check(rows.Count(row => CCsvParser.Get(row, "RecordKind") == "RESULT") == 1, "Persisted head duplicated or absent.");
-    Check(rows.Any(row => CCsvParser.Get(row, "Event") == "SAVED") && rows.Any(row => CCsvParser.Get(row, "Event") == "RELEASED"), "Persisted final lifecycle missing.");
-    Check(rows.Select(row => CCsvParser.Get(row, "RunId")).Distinct().Count() == 1, "Full-run identity split.");
-    Check(Directory.GetFiles(Path.GetDirectoryName(manager.ConfigRoot)!, "*.csv", SearchOption.AllDirectories).Length == 1, "More than one result log.");
+    var rows = File.ReadAllLines(path).Where(line => line.Length > 0 && !line.StartsWith('#')).ToArray();
+    Check(path.EndsWith("PowerCorrection.log") && rows.Count(row => row.Contains("RecordKind=\"RESULT\"")) == 1, "Persisted head duplicated or absent.");
+    Check(rows.Any(row => row.Contains("Event=\"SAVED\"")) && rows.Any(row => row.Contains("Event=\"RELEASED\"")), "Persisted final lifecycle missing.");
+    Check(rows.Select(row => Regex.Match(row, "RunId=\"([^\"]+)\"").Groups[1].Value).Distinct().Count() == 1, "Full-run identity split.");
+    Check(Directory.GetFiles(Path.GetDirectoryName(manager.ConfigRoot)!, "*.log", SearchOption.AllDirectories).Length == 1, "More than one result log.");
+    Check(Directory.GetFiles(Path.GetDirectoryName(manager.ConfigRoot)!, "*.csv", SearchOption.AllDirectories).Length == 0, "A result CSV was generated.");
+    Check(rows.Any(row => row.Contains("측정")), "Readable Korean measurement summary absent.");
 });
 Console.WriteLine($"PASS {passed}/{passed} exact transaction scenarios; managed device/recipe stand-ins; no equipment execution.");
 

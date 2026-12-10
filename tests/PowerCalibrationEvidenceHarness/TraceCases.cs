@@ -106,7 +106,7 @@ internal static partial class Program
             Check(ObservedRuns.Where(run => run.Name is "upper-clamp" or "lower-clamp").All(run => run.Snapshot.Heads.Single().Trace.Any(trace => trace.Decision?.WasClamped == true)), "Clamp evidence missing");
             Check(ObservedRuns.Single(run => run.Name == "flat").Snapshot.Heads.Single().Trace.Any(trace => trace.Decision is { SlopeWPerDegree: 0, SlopeRole: "OBSERVATION_ONLY" }), "Observed flat 0 W/degree was suppressed or used as angle estimate");
         }));
-        await Run("all actual synthetic service outcomes append evidence and results into one unified CSV", () => Sync(() =>
+        await Run("all actual synthetic service outcomes append evidence and results into one text log", () => Sync(() =>
         {
             var paths = new List<object>(); var config = FixtureConfig("all-controller-runs"); SharedLogConfig = config; string? unifiedPath = null;
             foreach (var run in ObservedRuns)
@@ -119,31 +119,31 @@ internal static partial class Program
                 var rows = current.Where(row => row["RecordKind"] == "EVIDENCE").ToArray();
                 Check(current.Count(row => row["RecordKind"] == "RESULT") == run.Snapshot.Heads.Count && current.Count(row => row["RecordKind"] == "LIFECYCLE") == 1, "Run results/lifecycle missing");
                 var expected = run.Snapshot.Heads.SelectMany(head => head.Trace).OrderBy(trace => trace.Sequence).ToArray();
-                Check(rows.Length == expected.Length, "Evidence CSV dropped/duplicated events");
+                Check(rows.Length == expected.Length, "Evidence log dropped/duplicated events");
                 for (var index = 0; index < rows.Length; index++)
                 {
                     var row = rows[index]; var trace = expected[index];
                     string Get(string key) => row[key];
                     double Number(string key) => double.Parse(Get(key), CultureInfo.InvariantCulture);
-                    Check(Get("SchemaVersion") == CPowerMeasureEvidence.SchemaVersion && Get("RunId") == trace.RunId && Get("Event") == trace.Event && Get("Simulation") == "true", "CSV event identity/synthetic flag mismatch");
+                    Check(Get("SchemaVersion") == CPowerMeasureEvidence.SchemaVersion && Get("RunId") == trace.RunId && Get("Event") == trace.Event && Get("Simulation") == "true", "log event identity/synthetic flag mismatch");
                     Check(Get("Source") == "POWER_MEASURE_RUN" && Get("ExecutionMode") == "MANUAL" && Get("Trigger") == "HARNESS_SERVICE" && Get("ReferenceAngleBasis") == trace.ReferenceAngleBasis, "Unified source/trigger/reference basis metadata mismatch");
-                    Near(Number("Head"), trace.HeadNo, "CSV Head"); Near(Number("Sensor"), trace.PowerMeterNo, "CSV sensor"); Near(Number("Sequence"), trace.Sequence, "CSV sequence");
+                    Near(Number("Head"), trace.HeadNo, "log Head"); Near(Number("Sensor"), trace.PowerMeterNo, "log sensor"); Near(Number("Sequence"), trace.Sequence, "log sequence");
                     if (trace.Measurement is { } measured)
                     {
-                        Near(Number("Power_W"), measured.Readings.Average(), "CSV raw-read mean"); Near(Number("Diff_W"), Number("Power_W") - Number("Target_W"), "CSV W difference");
-                        Check(Get("Readings_W").Split('|').Select(value => double.Parse(value, CultureInfo.InvariantCulture)).SequenceEqual(measured.Readings), "CSV raw readings changed");
-                        Check(DateTimeOffset.Parse(Get("LastReadCompletedUtc"), CultureInfo.InvariantCulture) == measured.MeasuredAtUtc, "CSV last-read completion UTC mismatch");
+                        Near(Number("Power_W"), measured.Readings.Average(), "log raw-read mean"); Near(Number("Diff_W"), Number("Power_W") - Number("Target_W"), "log W difference");
+                        Check(Get("Readings_W").Split('|').Select(value => double.Parse(value, CultureInfo.InvariantCulture)).SequenceEqual(measured.Readings), "log raw readings changed");
+                        Check(DateTimeOffset.Parse(Get("LastReadCompletedUtc"), CultureInfo.InvariantCulture) == measured.MeasuredAtUtc, "log last-read completion UTC mismatch");
                     }
                     var first = trace.Decision?.Reference1 ?? trace.Start?.Reference1; var second = trace.Decision?.Reference2 ?? trace.Start?.Reference2;
                     if (first is not null && second is not null)
                     {
-                        Near(Number("Ref_Delta_deg"), second.Angle - first.Angle, "CSV signed delta angle"); Near(Number("Ref_Delta_W"), second.Power - first.Power, "CSV signed delta W");
-                        if (second.Angle != first.Angle) Near(Number("Slope_W_per_deg"), (second.Power - first.Power) / (second.Angle - first.Angle), "CSV signed W/degree");
+                        Near(Number("Ref_Delta_deg"), second.Angle - first.Angle, "log signed delta angle"); Near(Number("Ref_Delta_W"), second.Power - first.Power, "log signed delta W");
+                        if (second.Angle != first.Angle) Near(Number("Slope_W_per_deg"), (second.Power - first.Power) / (second.Angle - first.Angle), "log signed W/degree");
                     }
                     if (trace.Decision is { } decision)
                     {
-                        Near(Number("Next_ATT_deg"), Math.Clamp(Number("RawNext_ATT_deg"), 0, 360), "CSV raw clamp"); Near(Number("RequestedDelta_ATT_deg"), Number("Next_ATT_deg") - decision.CurrentAngle, "CSV requested angular delta");
-                        Check(bool.Parse(Get("Clamped")) == decision.WasClamped, "CSV clamp flag");
+                        Near(Number("Next_ATT_deg"), Math.Clamp(Number("RawNext_ATT_deg"), 0, 360), "log raw clamp"); Near(Number("RequestedDelta_ATT_deg"), Number("Next_ATT_deg") - decision.CurrentAngle, "log requested angular delta");
+                        Check(bool.Parse(Get("Clamped")) == decision.WasClamped, "log clamp flag");
                         var role = decision.SlopeWPerDegree is null ? "UNAVAILABLE" : decision.Method is "BRACKET" or "SECANT" ? "ANGLE_ESTIMATE" : "OBSERVATION_ONLY";
                         Check(Get("SlopeRole") == role && decision.SlopeRole == role, "Observed slope misrepresented as angle-estimation coefficient");
                     }
@@ -151,12 +151,13 @@ internal static partial class Program
                     var station = CPowerMeasureEvidence.Format(trace, report.RecipeId, true);
                     Check(station.Contains("RunId=" + trace.RunId) && station.Contains("Event=" + trace.Event) && !station.Contains("Readings_W="), "Station summary identity/raw suppression mismatch");
                 }
-                paths.Add(new { caseName = run.Name, synthetic = true, unifiedCsv = path, runId = run.Snapshot.RunId, evidenceRows = rows.Length });
+                paths.Add(new { caseName = run.Name, synthetic = true, unifiedLog = path, runId = run.Snapshot.RunId, evidenceRows = rows.Length });
             }
             var finalRows = ReadUnified(unifiedPath!); var states = finalRows.Where(row => row["RecordKind"] == "RESULT").Select(row => row["HeadState"]).ToHashSet();
             Check(states.IsSupersetOf(new[] { "OK", "ERROR", "NG", "STOPPED" }), "Synthetic cancel/error/NG outcomes were omitted from unified log");
-            Check(Directory.EnumerateFiles(Path.GetDirectoryName(unifiedPath!)!, "*.csv", SearchOption.AllDirectories).SequenceEqual([unifiedPath!]), "Per-run evidence/summary files were created");
-            Evidence.Add(new { caseName = "all-unified-csv-outputs", synthetic = true, unifiedCsv = unifiedPath, outputs = paths, totalRows = finalRows.Count });
+            Check(Directory.EnumerateFiles(Path.GetDirectoryName(unifiedPath!)!, "*.log", SearchOption.AllDirectories).SequenceEqual([unifiedPath!])
+                && !Directory.EnumerateFiles(Path.GetDirectoryName(unifiedPath!)!, "*.csv", SearchOption.AllDirectories).Any(), "log/per-run files were created");
+            Evidence.Add(new { caseName = "all-unified-text-outputs", synthetic = true, unifiedLog = unifiedPath, outputs = paths, totalRows = finalRows.Count });
         }));
         await Run("legacy projection exact original SHA provenance is intact", () => Sync(() =>
         {

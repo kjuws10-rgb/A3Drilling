@@ -32,11 +32,11 @@ public sealed record ST_POWER_MEASURE_TRACE(
     public string ReferenceAngleBasis { get; init; } = "ACTUAL_READBACK";
 }
 
-/// <summary>One schema for the live station log and the detailed CSV; no device reads or commands.</summary>
+/// <summary>Shared field values for station diagnostics and the readable power log; no device reads or commands.</summary>
 public static class CPowerMeasureEvidence
 {
-    public const string SchemaVersion = "12.9.1";
-    public static IReadOnlyList<string> CsvHeaders { get; } = Array.AsReadOnly(new[]
+    public const string SchemaVersion = "12.9.2";
+    public static IReadOnlyList<string> FieldNames { get; } = Array.AsReadOnly(new[]
     {
         "SchemaVersion", "RunId", "Sequence", "TimestampUtc", "Elapsed_ms", "Recipe", "Origin", "Head", "Sensor", "Simulation",
         "Event", "Attempt", "Target_W", "Tolerance_W", "Requested_ATT_deg", "Actual_ATT_deg", "Power_W", "Diff_W", "Result", "Readings_W",
@@ -51,7 +51,12 @@ public static class CPowerMeasureEvidence
         return double.IsFinite(value) ? value : null;
     }
 
+    // Retain the old field-projection API for callers; neither alias writes a CSV file.
+    public static IReadOnlyList<string> CsvHeaders => FieldNames;
     public static IReadOnlyList<string> CsvValues(ST_POWER_MEASURE_TRACE trace, string recipeId, bool simulation)
+        => FieldValues(trace, recipeId, simulation);
+
+    public static IReadOnlyList<string> FieldValues(ST_POWER_MEASURE_TRACE trace, string recipeId, bool simulation)
     {
         var decision = trace.Decision;
         var first = decision?.Reference1 ?? trace.Start?.Reference1;
@@ -80,9 +85,9 @@ public static class CPowerMeasureEvidence
 
     public static string Format(ST_POWER_MEASURE_TRACE trace, string recipeId, bool simulation)
     {
-        var values = CsvValues(trace, recipeId, simulation);
-        // Raw readings remain in the CSV. Avoid a thousand-value station message for each average.
-        return string.Join("; ", CsvHeaders.Select((name, index) => (name, value: values[index]))
+        var values = FieldValues(trace, recipeId, simulation);
+        // Raw readings remain in the dedicated power log. Keep general station messages short.
+        return string.Join("; ", FieldNames.Select((name, index) => (name, value: values[index]))
             .Where(pair => pair.name != "Readings_W" && pair.value.Length > 0)
             .Select(pair => pair.name + "=" + pair.value.Replace("\r", "\\r").Replace("\n", "\\n")));
     }

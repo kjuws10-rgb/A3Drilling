@@ -54,7 +54,7 @@ internal static partial class Program
             Check(simulation.GetPath(1).Contains(Path.Combine("PowerTable", "Simulation")), "Simulation store routing incorrect");
             Evidence.Add(new { caseName = "simulation-isolation", synthetic = true, config, realSha256Unchanged = Convert.ToHexString(before).ToLowerInvariant(), simulationTable = simulation.GetPath(1) });
         }));
-        await Run("actual demonstration session produces isolated table and unified CSV records", async () =>
+        await Run("actual demonstration session produces isolated table and unified text records", async () =>
         {
             var config = FixtureConfig("actual-simulation-session"); var real = new CPowerTableFile(config); Seed(real, 1, (0, 0), (360, 3.12));
             var before = SHA256.HashData(File.ReadAllBytes(real.GetPath(1))); var simulation = new CPowerTableFile(config, true);
@@ -68,7 +68,7 @@ internal static partial class Program
             Check(rows.Count(row => row["RecordKind"] == "EVIDENCE" && row["Event"] == "MEASURED") == snapshot.Heads.Single().Samples.Count, "Measured evidence rows missing");
             var last = rows.Single(row => row["RecordKind"] == "RESULT"); Check(last["Simulation"].Equals("True", StringComparison.OrdinalIgnoreCase), "Report not labelled simulation");
             Near(double.Parse(last["Power_W"], System.Globalization.CultureInfo.InvariantCulture), snapshot.Heads.Single().Samples.Last().Power, "Report actual W mismatch");
-            Evidence.Add(new { caseName = "actual-demonstration-output", synthetic = true, reportCsv = path, simulationTable = simulation.GetPath(1), realSha256Unchanged = Convert.ToHexString(before).ToLowerInvariant() });
+            Evidence.Add(new { caseName = "actual-demonstration-output", synthetic = true, unifiedLog = path, simulationTable = simulation.GetPath(1), realSha256Unchanged = Convert.ToHexString(before).ToLowerInvariant() });
         });
         await Run("table rejects invalid Head and non-finite stored values", () => Sync(() =>
         {
