@@ -31,6 +31,7 @@ namespace Drilling.UI.Menu.Menus
         private static readonly object LivePropertyCacheLock = new();
         private static readonly Dictionary<string, PropertyInfo?> LivePropertyCache = new(StringComparer.Ordinal);
         private readonly CInterfaceManager _interfaceManager;
+        private readonly string _powerConfigRoot;
         private readonly CMotionManager _motionManager;
         private readonly CInterLockManager _interLockManager;
         private readonly CProductManager _productManager;
@@ -228,10 +229,12 @@ namespace Drilling.UI.Menu.Menus
             Action refreshShellStatus, 
             Func<Task> refreshCurrentScreen, 
             Func<bool> canExecuteMonitorWriteCommand, 
-            string? logDirectory = null
+            string? logDirectory = null,
+            string? powerConfigRoot = null
         )
         {
             LogViewer = new CMonitorLogViewerPanel(logDirectory ?? Path.Combine(AppContext.BaseDirectory, "Log"));
+            _powerConfigRoot = powerConfigRoot ?? Path.Combine(AppContext.BaseDirectory, "Config");
             _interfaceManager = interfaceManager;
             _motionManager = motionManager;
             _interLockManager = interLockManager;
@@ -1714,7 +1717,11 @@ namespace Drilling.UI.Menu.Menus
             public double InitialAttPosition { get; init; } = (AttMinimum + AttMaximum) / 2.0;
         }
 
-        private sealed record ST_POWER_METER_READ_RESULT(bool IsSuccess, double Power, string Message);
+        private sealed record ST_POWER_METER_READ_RESULT(bool IsSuccess, double Power, string Message)
+        {
+            public IReadOnlyList<double> Readings { get; init; } = Array.Empty<double>();
+            public DateTimeOffset? LastReadCompletedUtc { get; init; }
+        }
         private sealed record ST_POWER_METER_GRAPH_DATA(PointCollection Line, double TargetLineY, string MinText, string MaxText, string TargetText);
         private double ReadOperationField(string parameter, double defaultValue)
         {
@@ -5872,6 +5879,7 @@ namespace Drilling.UI.Menu.Menus
 
             var tuneAttenuatorNumber = _selectedAttenuatorNumber;
             var tunePowerMeterNumber = _selectedPowerMeterNumber;
+            var tuneRecipeId = _selectedRecipeIdProvider();
             ST_ATTENUATOR_STATUS ReadTuneAttenuatorStatus()
             {
                 return _interfaceManager.GetAttenuatorStatus(tuneAttenuatorNumber, CancellationToken.None);
@@ -5892,6 +5900,11 @@ namespace Drilling.UI.Menu.Menus
             SetPowerMeterTuneState("RUN", $"H{tuneAttenuatorNumber + 1:00} ATT / POWER METER {tunePowerMeterNumber + 1:00} target {settings.TargetPower.ToString("F4", CultureInfo.InvariantCulture)} W tune started.");
             RefreshPowerMeterTuneDisplay();
             var cancellationToken = tuneCts.Token;
+            var powerLog = new PowerTuneLog(tuneRecipeId, tuneAttenuatorNumber + 1, tunePowerMeterNumber,
+                _interfaceManager.IsSimul(EN_EQP_MODULE.Attenuator, tuneAttenuatorNumber)
+                    || _interfaceManager.IsSimul(EN_EQP_MODULE.PowerMeter, tunePowerMeterNumber), settings);
+            powerLog.Add("START", 0, "Monitor START; Table/Recipe save NOT_APPLICABLE; Recipe is the selected identifier.");
+            Exception? tuneError = null;
             try
             {
                 var bestAtt = settings.AttMinimum;
@@ -5901,8 +5914,10 @@ namespace Drilling.UI.Menu.Menus
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var targetAtt = SelectNextPowerMeterTuneAtt(settings, _powerMeterTuneSamples);
+                    powerLog.Decision(attempt, settings, _powerMeterTuneSamples, targetAtt);
                     SetPowerMeterTuneState("RUN", $"Attempt {attempt:00}: ATT {targetAtt.ToString("F4", CultureInfo.InvariantCulture)} DEG 측정 중.");
                     RefreshPowerMeterTuneDisplay();
+                    powerLog.Add("MOVE_REQUEST", attempt, "MoveAbs request; not proof of arrival.", targetAtt);
                     var moveResult = await _interfaceManager.ExecuteAttenuatorCommand(tuneAttenuatorNumber, EN_ATTENUATOR_COMMAND.MoveAbs, targetAtt, cancellationToken);
                     if (!moveResult.IsSuccess)
                     {
@@ -5912,7 +5927,9 @@ namespace Drilling.UI.Menu.Menus
                         return new ST_DEVICE_COMMAND_RESULT(false, _powerMeterTuneMessage);
                     }
 
+                    powerLog.Add("MOVE_COMMAND_ACCEPTED", attempt, moveResult.Message, targetAtt);
                     await DelayPowerMeterStep(settings.SettleTimeMs, cancellationToken);
+                    var attEvidence = _interfaceManager.AttenuatorSnapshots.GetSnapshot(tuneAttenuatorNumber);
                     var powerResult = await ReadPowerMeterAverage(tunePowerMeterNumber, settings.MeasureCount, settings.MeasureIntervalMs, cancellationToken);
                     if (!powerResult.IsSuccess)
                     {
@@ -5924,6 +5941,7 @@ namespace Drilling.UI.Menu.Menus
                     var error = powerResult.Power - settings.TargetPower;
                     var absError = Math.Abs(error);
                     var resultText = absError <= settings.ToleranceW ? "OK" : error < 0.0 ? "LOW" : "HIGH";
+                    powerLog.Measured(attempt, targetAtt, powerResult, resultText, attEvidence);
                     _powerMeterTuneSamples.Add(new ST_POWER_METER_TUNE_SAMPLE(attempt, targetAtt, powerResult.Power, error, resultText));
                     if (absError < bestError)
                     {
@@ -5951,8 +5969,30 @@ namespace Drilling.UI.Menu.Menus
                 RefreshPowerMeterTuneDisplay();
                 return new ST_DEVICE_COMMAND_RESULT(false, _powerMeterTuneMessage);
             }
+            catch (Exception error)
+            {
+                tuneError = error;
+                SetPowerMeterTuneState("ERROR", error.Message);
+                throw;
+            }
             finally
             {
+                var state = _powerMeterTuneState;
+                var message = _powerMeterTuneMessage;
+                try
+                {
+                    // Finish the tune before disk I/O; keep START locked while the background append drains.
+                    await Task.Run(() => Drilling.File.PowerTable.CPowerTableFile.SaveReport(_powerConfigRoot, powerLog.Report(state, message)));
+                }
+                catch (Exception error)
+                {
+                    SetPowerMeterTuneState("LOG_ERROR", $"측정 종료 상태={state}: {message} 통합 로그 저장에 실패했습니다. {error.Message}");
+                    _setStatusMessage(_powerMeterTuneMessage);
+                    throw new IOException(_powerMeterTuneMessage, tuneError is null ? error
+                        : new AggregateException("Monitor 파워 측정과 로그 저장 오류", tuneError, error));
+                }
+                finally
+                {
                 if (ReferenceEquals(_powerMeterTuneCts, tuneCts))
                 {
                     _powerMeterTuneCts.Dispose();
@@ -5965,6 +6005,7 @@ namespace Drilling.UI.Menu.Menus
                     }
 
                     RefreshPowerMeterTuneDisplay();
+                }
                 }
             }
         }
@@ -6008,6 +6049,7 @@ namespace Drilling.UI.Menu.Menus
         private async Task<ST_POWER_METER_READ_RESULT> ReadPowerMeterAverage(int powerMeterNumber, int measureCount, int measureIntervalMs, CancellationToken cancellationToken)
         {
             var samples = new List<double>(measureCount);
+            DateTimeOffset? lastReadCompletedUtc = null;
             for (var sampleIndex = 0; sampleIndex < measureCount; sampleIndex++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -6018,13 +6060,15 @@ namespace Drilling.UI.Menu.Menus
                 }
 
                 samples.Add(_interfaceManager.GetPowerMeterStatus(powerMeterNumber, cancellationToken).MeasuredPower);
+                lastReadCompletedUtc = DateTimeOffset.UtcNow;
                 if (sampleIndex + 1 < measureCount)
                 {
                     await DelayPowerMeterStep(measureIntervalMs, cancellationToken);
                 }
             }
 
-            return new ST_POWER_METER_READ_RESULT(true, samples.Average(), "");
+            return new ST_POWER_METER_READ_RESULT(true, samples.Average(), "")
+            { Readings = samples.AsReadOnly(), LastReadCompletedUtc = lastReadCompletedUtc };
         }
 
         private void RefreshPowerMeterTuneDisplay()

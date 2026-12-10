@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+    <NuGetAudit>false</NuGetAudit><Version>12.9.1</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Drilling.Common/Interface/CPowerMeasureService.cs" Link="Production/CPowerMeasureService.cs" />
+    <Compile Include="../../Drilling.Common/Interface/CPowerMeasureEvidence.cs" Link="Production/CPowerMeasureEvidence.cs" />
+    <Compile Include="../../Drilling.Common/Interface/CPowerMeasureReport.cs" Link="Production/CPowerMeasureReport.cs" />
+    <Compile Include="../../Drilling.File/PowerTable/CPowerTableFile.cs" Link="Production/CPowerTableFile.cs" />
+    <Compile Include="../../Drilling.File/PowerTable/CPowerUnifiedLogFile.cs" Link="Production/CPowerUnifiedLogFile.cs" />
+    <Compile Include="../../Drilling.File/Parser/CCsvParser.cs" Link="Production/CCsvParser.cs" />
+  </ItemGroup>
+</Project>

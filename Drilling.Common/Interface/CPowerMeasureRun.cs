@@ -5,18 +5,28 @@ using Drilling.Common.Station;
 
 namespace Drilling.Common.Interface;
 
-public sealed record ST_POWER_MEASURE_REPORT(string RecipeId, string Origin, DateTimeOffset StartedAt, DateTimeOffset FinishedAt, ST_POWER_MEASURE_SNAPSHOT Snapshot, IReadOnlyDictionary<int, bool> Simulation);
-
 /// <summary>Shared Manual/AUTO transaction. Prepare every route before emission; never moves Stage Y.</summary>
 public sealed class CPowerMeasureRun(CManager manager, ST_RECIPE_DEFINITION recipe,
     IReadOnlyList<ST_POWER_MEASURE_TARGET> targets, bool automatic,
-    Func<int, bool, IPowerMeasureTable> tables, Action<ST_POWER_MEASURE_REPORT> saveReport) : IAsyncDisposable, IPowerMeasureTable
+    Func<int, bool, IPowerMeasureTable> tables, Action<ST_POWER_MEASURE_REPORT> saveReport,
+    string? trigger = null) : IAsyncDisposable, IPowerMeasureTable
 {
     private readonly CPowerMeasureDeviceSession _session = new(manager, recipe, targets);
     private readonly DateTimeOffset _started = DateTimeOffset.Now;
+    private readonly string _runId = Guid.NewGuid().ToString("N");
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _prepared, _measured, _saved, _reported, _released;
     private ST_POWER_MEASURE_SNAPSHOT? _result;
+    private readonly List<ST_POWER_MEASURE_LIFECYCLE> _lifecycle = [];
+    private int _flushedLifecycle;
+    private bool _logRequiresRecovery;
+    private string ExecutionMode => automatic ? "AUTO" : "MANUAL";
+    private string Trigger => trigger ?? (automatic ? "STAGE_TPM" : "MANUAL_POWER_PANEL");
+    private CPowerMeasureEvidenceWriter? _evidenceWriter;
+    private CPowerMeasureEvidenceWriter EvidenceWriter => _evidenceWriter ??= new(LogEvidence, stateSink: WriteState);
+    public int LiveEvidenceDropped => _evidenceWriter?.DroppedCount ?? 0;
+    public int LiveEvidenceSinkFailures => _evidenceWriter?.SinkFailureCount ?? 0;
+    public bool LiveEvidenceDrainTimedOut => _evidenceWriter?.DrainTimedOut ?? false;
     public static IReadOnlyList<ST_POWER_MEASURE_TARGET> AutoTargets(CSettingManager settings) => Enumerable.Range(1, 8).Select(head =>
     {
         var toleranceKey = $"H{head:00}_TPM_TOLERANCE_W";
@@ -50,11 +60,13 @@ public sealed class CPowerMeasureRun(CManager manager, ST_RECIPE_DEFINITION reci
         try
         {
             if (_prepared || _released) throw new InvalidOperationException("이미 준비되었거나 종료된 PowerMeasure입니다.");
+            Log("PREPARE_REQUEST", "파워 보정 준비 요청");
             CPowerMeasureService.ValidateTargets(targets);
             await _session.PrepareAll(token).ConfigureAwait(false);
             _prepared = true;
             Log("PREPARED", $"Recipe={recipe.Id}; Heads={string.Join(',', targets.Select(t => t.HeadNo))}; Stage Y=0; CENTER(0,0)");
         }
+        catch (Exception error) { Log(error is OperationCanceledException ? "PREPARE_STOPPED" : "PREPARE_FAILED", error.Message); throw; }
         finally { _gate.Release(); }
     }
     public async Task Measure(CancellationToken token)
@@ -83,7 +95,9 @@ public sealed class CPowerMeasureRun(CManager manager, ST_RECIPE_DEFINITION reci
             var started = false;
             try
             {
-                var operation = manager.PowerMeasure.Start(targets, _session, this, guard.Token, automatic ? "AUTO TPM" : "MANUAL");
+                var evidenceWriter = EvidenceWriter;
+                var operation = manager.PowerMeasure.Start(targets, _session, this, guard.Token, automatic ? "AUTO TPM" : "MANUAL",
+                    trace: evidenceWriter.Enqueue, runId: _runId);
                 started = true;
                 await operation.ConfigureAwait(false);
             }
@@ -94,7 +108,12 @@ public sealed class CPowerMeasureRun(CManager manager, ST_RECIPE_DEFINITION reci
             finally
             {
                 guard.Cancel(); await Task.WhenAll(watching, refreshing).ConfigureAwait(false);
-                if (started) { _result = manager.PowerMeasure.GetSnapshot(); Report(); }
+                if (started)
+                {
+                    var snapshot = manager.PowerMeasure.GetSnapshot();
+                    // A rejected/busy Start must never attribute another run's snapshot to this recipe.
+                    if (snapshot.RunId == _runId) { _result = snapshot; Report(); }
+                }
             }
             if (stageError is not null) throw stageError;
             token.ThrowIfCancellationRequested();
@@ -103,7 +122,7 @@ public sealed class CPowerMeasureRun(CManager manager, ST_RECIPE_DEFINITION reci
             _measured = true;
             Log("MEASURED", $"{_result.Heads.Count} Heads OK");
         }
-        catch (Exception error) { if (error is not OperationCanceledException) Log("FAILED", error.Message); throw; }
+        catch (Exception error) { Log(error is OperationCanceledException ? "STOPPED" : "FAILED", error.Message); throw; }
         finally { _gate.Release(); }
     }
     public async Task Save(CancellationToken token)
@@ -113,37 +132,114 @@ public sealed class CPowerMeasureRun(CManager manager, ST_RECIPE_DEFINITION reci
         {
             if (_saved) return;
             if (!_measured || _result is null) throw new InvalidOperationException("정상 완료된 파워 측정 결과가 없습니다.");
-            await manager.Recipe().SavePowerMeasureAngles(recipe.Id, _result.Heads.ToDictionary(h => h.Target.HeadNo, h => h.Angle!.Value), token).ConfigureAwait(false);
-            _saved = true;
-            Log("SAVED", $"Recipe ATT 각도 저장 완료: {recipe.Id}");
+            Log("RECIPE_SAVE_REQUEST", string.Join(" | ", _result.Heads.Select(head => FormattableString.Invariant(
+                $"Head={head.Target.HeadNo}; ActualAngle_deg={head.Angle:R}; SerializedRecipeAngle_deg={head.Angle?.ToString("0.####", CultureInfo.InvariantCulture)}"))));
+            FlushReport();
+            try
+            {
+                await manager.Recipe().SavePowerMeasureAngles(recipe.Id, _result.Heads.ToDictionary(h => h.Target.HeadNo, h => h.Angle!.Value), token).ConfigureAwait(false);
+                _saved = true;
+                Log("SAVED", $"Recipe ATT 각도 저장 완료: {recipe.Id}");
+            }
+            catch (OperationCanceledException) { Log("RECIPE_SAVE_STOPPED", "Recipe 각도 저장 취소; Table 저장 상태와 별도"); throw; }
+            catch (Exception error) { Log("RECIPE_SAVE_FAILED", error.Message); throw; }
+            // This can fail after the recipe was saved. Do not label that case RECIPE_SAVE_FAILED.
+            FlushReport();
         }
         finally { _gate.Release(); }
     }
     public async Task Execute(CancellationToken token)
     {
+        Exception? operationError = null;
         try { await Prepare(token).ConfigureAwait(false); await Measure(token).ConfigureAwait(false); await Save(token).ConfigureAwait(false); }
-        finally { await DisposeAsync().ConfigureAwait(false); }
+        catch (Exception error) { operationError = error; throw; }
+        finally
+        {
+            try { await DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error) when (operationError is not null)
+            { throw new AggregateException("파워 보정 작업과 종료 처리 오류", operationError, error); }
+        }
     }
     public async ValueTask DisposeAsync()
     {
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_released) return;
-            await _session.DisposeAsync().ConfigureAwait(false);
-            _released = true;
-            if (_result is not null && !_reported) Report();
+            Exception? releaseError = null;
+            if (!_released)
+            {
+                Log("RELEASE_REQUEST", "출사 OFF와 Stage lease 해제 요청");
+                try
+                {
+                    await _session.DisposeAsync().ConfigureAwait(false);
+                    _released = true;
+                    Log("RELEASED", "출사 OFF 및 Stage lease 해제 완료");
+                }
+                catch (Exception error) { releaseError = error; Log("RELEASE_FAILED", error.Message); }
+            }
+            // Persist preparation failures/cancellation and the final recipe/release state too.
+            // No log file I/O can delay the first device-OFF/lease-cleanup attempt.
+            try { FlushReport(); }
+            catch (Exception error) when (releaseError is not null) { throw new AggregateException("파워 측정 해제와 통합 로그 저장 실패", releaseError, error); }
+            if (releaseError is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(releaseError).Throw();
         }
-        finally { _gate.Release(); }
+        finally
+        {
+            // No live evidence flush is awaited until device OFF/cleanup has been attempted.
+            try { if (_evidenceWriter is not null) await _evidenceWriter.CompleteAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+            finally { _gate.Release(); }
+        }
     }
     private void Report()
     {
         if (_reported || _result is null) return;
-        saveReport(new(recipe.Id, automatic ? "AUTO" : "MANUAL", _started, DateTimeOffset.Now, _result,
-            targets.ToDictionary(t => t.HeadNo, t => _session.IsSimulation(t.HeadNo))));
-        _reported = true;
+        Log("REPORT_SAVE_REQUEST", "통합 파워 로그에 결과 및 계산 근거 추가; Recipe 저장 이전 단계");
+        try
+        {
+            FlushReport();
+            Log("REPORT_SAVED", "통합 로그 결과 저장 완료; Recipe 저장 완료를 뜻하지 않음");
+        }
+        catch (Exception error) { Log("REPORT_SAVE_FAILED", error.Message); throw; }
     }
-    private void Log(string state, string message) { try { manager.Log().WriteStationState("POWERMEASURE", state, "TPM", message); } catch { } }
+    private void Log(string state, string message)
+    {
+        _lifecycle.Add(new(_lifecycle.Count + 1L, DateTimeOffset.UtcNow, state, message));
+        try { EvidenceWriter.EnqueueState(state, $"RunId={_runId}; Recipe={recipe.Id}; Origin={ExecutionMode}; Trigger={Trigger}; {message}"); } catch { }
+    }
+    private void FlushReport()
+    {
+        if (_logRequiresRecovery)
+            throw new IOException("통합 파워 로그의 부분 쓰기 복원이 실패했습니다. 파일을 확인하기 전에는 자동 재시도하지 않습니다.");
+        var includeHeads = _result is not null && !_reported;
+        var pending = _lifecycle.Skip(_flushedLifecycle).ToArray();
+        if (!includeHeads && pending.Length == 0) return;
+        var snapshot = _result ?? new ST_POWER_MEASURE_SNAPSHOT(false, [], "NOT_STARTED") { RunId = _runId, Origin = ExecutionMode };
+        var simulation = _result is null ? new Dictionary<int, bool>()
+            : targets.ToDictionary(t => t.HeadNo, t => _session.IsSimulation(t.HeadNo));
+        try
+        {
+            saveReport(new(recipe.Id, ExecutionMode, _started, DateTimeOffset.UtcNow, snapshot, simulation)
+            {
+                ExecutionMode = ExecutionMode, Trigger = Trigger,
+                IncludeHeadResults = includeHeads, Lifecycle = pending
+            });
+        }
+        catch (IOException error) when (error.Data["PowerLogRollbackFailed"] is true)
+        {
+            _logRequiresRecovery = true;
+            throw;
+        }
+        // Advance only after a complete batch append; a failed write remains retryable.
+        _flushedLifecycle += pending.Length;
+        if (includeHeads) _reported = true;
+    }
+    private void WriteState(string state, string message) => manager.Log().WriteStationState("POWERMEASURE", state, "TPM", message);
+    private void LogEvidence(ST_POWER_MEASURE_TRACE entry)
+    {
+        // Called only by the bounded writer. Its exception counter records live sink
+        // failures while the service snapshot/detailed report retains the full trace.
+        manager.Log().WriteStationState("POWERMEASURE", "EVIDENCE", "TPM", CPowerMeasureEvidence.Format(entry, recipe.Id, _session.IsSimulation(entry.HeadNo)));
+    }
     public ST_POWER_MEASURE_START FindStart(int headNo, double power, CancellationToken token) => tables(headNo, _session.IsSimulation(headNo)).FindStart(headNo, power, token);
     public void SaveMeasurement(int headNo, double angle, double measuredPower, CancellationToken token) => tables(headNo, _session.IsSimulation(headNo)).SaveMeasurement(headNo, angle, measuredPower, token);
 }

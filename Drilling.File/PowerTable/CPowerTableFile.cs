@@ -30,30 +30,13 @@
 
 #region 기본 처리
         public static CPowerMeasureRun CreateRun(Drilling.Common.Managers.CManager manager, Drilling.Common.Managers.ST_RECIPE_DEFINITION recipe, IReadOnlyList<ST_POWER_MEASURE_TARGET> targets, bool automatic)
-            => new(manager, recipe, targets, automatic, (_, simulation) => new CPowerTableFile(manager.ConfigRoot, simulation), report => SaveReport(manager.ConfigRoot, report));
+            => CreateRun(manager, recipe, targets, automatic, trigger: null);
+
+        public static CPowerMeasureRun CreateRun(Drilling.Common.Managers.CManager manager, Drilling.Common.Managers.ST_RECIPE_DEFINITION recipe, IReadOnlyList<ST_POWER_MEASURE_TARGET> targets, bool automatic, string? trigger = null)
+            => new(manager, recipe, targets, automatic, (_, simulation) => new CPowerTableFile(manager.ConfigRoot, simulation), report => SaveReport(manager.ConfigRoot, report), trigger);
 
         public static string SaveReport(string configRoot, ST_POWER_MEASURE_REPORT report)
-        {
-            var folder = new string(report.RecipeId.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c).ToArray());
-            if (folder is "" or "." or "..") throw new InvalidDataException("유효한 Recipe 이름이 필요합니다.");
-            var directory = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configRoot))!, "Data", "PowerMeasure", folder);
-            Directory.CreateDirectory(directory);
-            var path = Path.Combine(directory, $"{report.Origin}_{report.StartedAt:yyyyMMdd_HHmmss_fff}_{Guid.NewGuid():N}.csv");
-            var text = new StringBuilder("Recipe,Origin,StartedAt,FinishedAt,Head,Sensor,Simulation,Target_W,Settle_ms,MeasureCount,Interval_ms,Tolerance_W,MaxAttempts,State,Attempt,ATT_deg,Power_W,Diff_W,Result,Message\r\n");
-            foreach (var head in report.Snapshot.Heads)
-            {
-                var samples = head.Samples.Count > 0 ? head.Samples : new ST_POWER_MEASURE_SAMPLE[] { new(0, head.Angle ?? double.NaN, head.Power ?? double.NaN, double.NaN, head.State) };
-                foreach (var sample in samples)
-                {
-                    object?[] fields = [report.RecipeId, report.Origin, report.StartedAt.ToString("O"), report.FinishedAt.ToString("O"), head.Target.HeadNo, head.Target.PowerMeterNo, report.Simulation[head.Target.HeadNo], head.Target.TargetPower, head.Target.Options.SettleTimeMs, head.Target.Options.MeasureCount, head.Target.Options.MeasureIntervalMs, head.Target.Options.Tolerance, head.Target.Options.MaxAttempts, head.State, sample.Attempt, sample.Angle, sample.Power, sample.Error, sample.Result, head.Message];
-                    text.AppendLine(string.Join(',', fields.Select(value => "\"" + Convert.ToString(value, CultureInfo.InvariantCulture)?.Replace("\"", "\"\"") + "\"")));
-                }
-            }
-            var temp = path + ".tmp";
-            try { System.IO.File.WriteAllText(temp, text.ToString(), new UTF8Encoding(true)); System.IO.File.Move(temp, path); }
-            finally { if (System.IO.File.Exists(temp)) System.IO.File.Delete(temp); }
-            return path;
-        }
+            => CPowerUnifiedLogFile.Append(configRoot, report);
 
         public string GetPath(int headNo)
         {
@@ -159,27 +142,30 @@
             try
             {
                 if (!System.IO.File.Exists(path))
-                    return new(null, "PowerTable 파일 없음");
+                    return new(null, "PowerTable 파일 없음") { SourcePath = path };
                 var points = LoadMeasurementPoints(path, token);
                 var exact = points.Where(p => p.Power == targetPower).ToArray();
                 if (exact.Length == 1)
-                    return new(exact[0].Angle, "PowerTable 실측값");
+                    return new(exact[0].Angle, "PowerTable 실측값")
+                    { Kind = "TABLE_EXACT", SourcePath = path, Reference1 = new(null, exact[0].Angle, exact[0].Power) };
                 if (exact.Length > 1)
-                    return new(null, "목표 W에 해당하는 ATT 각도가 여러 개임");
-                var candidates = new List<double>();
+                    return new(null, "목표 W에 해당하는 ATT 각도가 여러 개임") { SourcePath = path };
+                var candidates = new List<(double Angle, ST_POWER_MEASURE_REFERENCE First, ST_POWER_MEASURE_REFERENCE Second)>();
                 for (var i = 1; i < points.Count; i++)
                 {
                     var a = points[i - 1];
                     var b = points[i];
                     if (targetPower > Math.Min(a.Power, b.Power) && targetPower < Math.Max(a.Power, b.Power))
-                        candidates.Add(a.Angle + (targetPower - a.Power) * (b.Angle - a.Angle) / (b.Power - a.Power));
+                        candidates.Add((a.Angle + (targetPower - a.Power) * (b.Angle - a.Angle) / (b.Power - a.Power), new(null, a.Angle, a.Power), new(null, b.Angle, b.Power)));
                 }
 
-                return candidates.Count == 1 ? new(candidates[0], "PowerTable 선형 보간") : new(null, candidates.Count == 0 ? "목표 W를 포함하는 PowerTable 구간 없음" : "목표 W에 해당하는 PowerTable 구간이 여러 개임");
+                return candidates.Count == 1 ? new(candidates[0].Angle, "PowerTable 선형 보간")
+                { Kind = "TABLE_INTERPOLATED", SourcePath = path, Reference1 = candidates[0].First, Reference2 = candidates[0].Second }
+                : new(null, candidates.Count == 0 ? "목표 W를 포함하는 PowerTable 구간 없음" : "목표 W에 해당하는 PowerTable 구간이 여러 개임") { SourcePath = path };
             }
             catch (Exception error)when (error is InvalidDataException or IOException or UnauthorizedAccessException)
             {
-                return new(null, $"PowerTable 조회 불가: {error.Message}");
+                return new(null, $"PowerTable 조회 불가: {error.Message}") { SourcePath = path };
             }
         }
 

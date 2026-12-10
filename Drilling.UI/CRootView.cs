@@ -2676,7 +2676,8 @@ namespace Drilling.UI
                 RefreshShellStatusItems, 
                 RefreshCurrentScreen, 
                 CanExecuteMonitorWriteCommand, 
-                _manager.Log().LogDirectory
+                _manager.Log().LogDirectory,
+                powerConfigRoot: _manager.ConfigRoot
             ), 
                 correctionMenu, 
                 new CMenuPm(interfaceManager, recipeManager, settingManager, _manager.Log(), SelectSelectedRecipeId, GetPMLockStatus)

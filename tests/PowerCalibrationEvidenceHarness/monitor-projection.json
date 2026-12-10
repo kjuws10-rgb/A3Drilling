@@ -1,0 +1,23 @@
+{
+  "baselineCommit": "9864b096b93ac57652014d5b64393d6f3bd50097",
+  "sourceFiles": [
+    {
+      "path": "Drilling.UI/Menu/Menus/CMenuMonitor.cs",
+      "sha256": "7c9f4377f72aa5fb8b6dbdea063585ec8bb27440f0d28d382ffe5432d9c00e24"
+    },
+    {
+      "path": "Drilling.Common/Interface/CInterfaceManager.cs",
+      "sha256": "c1f60cd260af6a2f7772501ed38f2ccb2f20bfa2207952e91dfb6defafd7bf8c"
+    },
+    {
+      "path": "Drilling.Common/Interface/Serial/CConex_AGP.cs",
+      "sha256": "045680b42136d9b770c33450031297751351d54ddbafad8efd8955080cb13c37"
+    }
+  ],
+  "calculationNormalizedSha256": "85b7f5c25c1fa9412c5c3e39b56579cb4143d6f120caf2055b50504c39862594",
+  "baselineCalculationNormalizedSha256": "85b7f5c25c1fa9412c5c3e39b56579cb4143d6f120caf2055b50504c39862594",
+  "calculationIdenticalToBaseline": true,
+  "projectionSha256": "932d7d46d33b9dc7232d0f005a138d86ab3e181b4ebbde3380a2d9ffa0ac504f",
+  "normalization": "UTF8 BOM removed; physical CRLF/CR -> LF; trailing SP/Tab trimmed. No member tokens/visibility changed.",
+  "scope": "Exact existing Monitor selection/bracket/direction/visited/normalization functions and settings/read-result/sample/ATT snapshot DTOs only. No WPF, interface transport, device query or control operation method projected."
+}
