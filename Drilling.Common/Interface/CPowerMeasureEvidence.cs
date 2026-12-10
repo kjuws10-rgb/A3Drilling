@@ -35,7 +35,7 @@ public sealed record ST_POWER_MEASURE_TRACE(
 /// <summary>Shared field values for station diagnostics and the readable power log; no device reads or commands.</summary>
 public static class CPowerMeasureEvidence
 {
-    public const string SchemaVersion = "12.9.2";
+    public const string SchemaVersion = "12.11.0";
     public static IReadOnlyList<string> FieldNames { get; } = Array.AsReadOnly(new[]
     {
         "SchemaVersion", "RunId", "Sequence", "TimestampUtc", "Elapsed_ms", "Recipe", "Origin", "Head", "Sensor", "Simulation",

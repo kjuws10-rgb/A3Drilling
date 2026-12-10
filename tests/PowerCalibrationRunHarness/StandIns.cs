@@ -16,12 +16,14 @@ namespace Drilling.Common.Managers
         public CPowerMeasureService PowerMeasure { get; } = new();
         public Scenario Scenario { get; } = new();
         public FakeRecipe Recipe() => new(Scenario);
-        public FakeLog Log() => new();
+        public FakeLog Log() => new(Scenario);
     }
     public sealed class Scenario
     {
         public bool FailPrepare, FailSave, CancelSave, FailRelease, CancelRead;
         public Action? OnRead;
+        public bool StageFaultAfterHeadOk;
+        public TaskCompletionSource<bool> StageFaultGate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int OffAttempts, Saves, HeadFinishes;
     }
     public sealed class FakeRecipe(Scenario state)
@@ -34,9 +36,13 @@ namespace Drilling.Common.Managers
             state.Saves++; return Task.CompletedTask;
         }
     }
-    public sealed class FakeLog
+    public sealed class FakeLog(Scenario scenario)
     {
-        public void WriteStationState(string station, string state, string group, string message) { }
+        public void WriteStationState(string station, string state, string group, string message)
+        {
+            if (scenario.StageFaultAfterHeadOk && state == "EVIDENCE" && message.Contains("Event=HEAD_OK"))
+                scenario.StageFaultGate.TrySetResult(true);
+        }
     }
 }
 namespace Drilling.Common.Interface
@@ -55,7 +61,12 @@ namespace Drilling.Common.Interface
         }
         public Task CheckStageReady(CancellationToken token) { token.ThrowIfCancellationRequested(); return Task.CompletedTask; }
         public void EnsureStageReady() { }
-        public Task MaintainStageFeedback(CancellationToken token) => Task.Delay(Timeout.Infinite, token);
+        public async Task MaintainStageFeedback(CancellationToken token)
+        {
+            if (!manager.Scenario.StageFaultAfterHeadOk) { await Task.Delay(Timeout.Infinite, token); return; }
+            await manager.Scenario.StageFaultGate.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            throw new IOException("synthetic Stage feedback failure after Head OK");
+        }
         public bool IsSimulation(int head) => true;
         public Task Prepare(ST_POWER_MEASURE_TARGET target, CancellationToken token) => Task.CompletedTask;
         public Task<double> GetAttenuatorPosition(ST_POWER_MEASURE_TARGET target, CancellationToken token) => Task.FromResult(90d);

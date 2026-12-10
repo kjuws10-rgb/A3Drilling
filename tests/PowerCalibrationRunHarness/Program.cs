@@ -1,7 +1,6 @@
 using Drilling.Common.Interface;
 using Drilling.Common.Managers;
 using Drilling.File.PowerTable;
-using System.Text.RegularExpressions;
 
 var passed = 0;
 void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
@@ -90,15 +89,30 @@ await Case("operation cleanup and log failures retain all three original errors"
     Check(new[] { "synthetic preparation failure", "synthetic release failure", "synthetic log failure" }.All(errors.Contains), "An earlier operation error was masked by finally.");
     Check(manager.Scenario.OffAttempts == 1, "Cleanup not attempted before log failure.");
 });
+await Case("Head OK followed by Stage failure is not a successful saved run", async () =>
+{
+    var manager = new CManager(); manager.Scenario.StageFaultAfterHeadOk = true;
+    var reports = new List<ST_POWER_MEASURE_REPORT>();
+    await ExpectFailure(() => Create(manager, reports).Execute(default));
+    Check(reports.Single(report => report.IncludeHeadResults).Snapshot.Heads.All(head => head.State == "OK"), "Fixture did not reach Head OK before Stage failure.");
+    Check(Events(reports).Contains("FAILED") && Events(reports).Contains("RELEASED"), "Run failure or cleanup outcome lost.");
+    Check(manager.Scenario.Saves == 0 && !Events(reports).Contains("SAVED"), "Head OK was mistaken for recipe save success.");
+    var text = File.ReadAllText(CPowerUnifiedLogFile.GetPath(manager.ConfigRoot));
+    Check(text.Contains("Stage feedback failure after Head OK") && text.Contains("FAILED") && text.Contains("RELEASED 정리 완료"), "Compact output hid Stage failure behind Head OK/cleanup.");
+    Check(!text.Contains("Recipe SAVED"), "Compact output invented recipe save success.");
+});
 await Case("actual transaction service and writer persist one readable full-run log", async () =>
 {
     var manager = new CManager(); var reports = new List<ST_POWER_MEASURE_REPORT>();
     await Create(manager, reports).Execute(default);
     var path = CPowerUnifiedLogFile.GetPath(manager.ConfigRoot);
     var rows = File.ReadAllLines(path).Where(line => line.Length > 0 && !line.StartsWith('#')).ToArray();
-    Check(path.EndsWith("PowerCorrection.log") && rows.Count(row => row.Contains("RecordKind=\"RESULT\"")) == 1, "Persisted head duplicated or absent.");
-    Check(rows.Any(row => row.Contains("Event=\"SAVED\"")) && rows.Any(row => row.Contains("Event=\"RELEASED\"")), "Persisted final lifecycle missing.");
-    Check(rows.Select(row => Regex.Match(row, "RunId=\"([^\"]+)\"").Groups[1].Value).Distinct().Count() == 1, "Full-run identity split.");
+    Check(path.EndsWith("PowerCorrection.log") && rows.Count(row => row.Contains("[결과]") && row.Contains("[H01]")) == 1, "Persisted head duplicated or absent.");
+    Check(rows.Any(row => row.Contains("Recipe SAVED")) && rows.Any(row => row.Contains("RELEASED 정리 완료")), "Persisted final lifecycle missing.");
+    var runId = reports[0].Snapshot.RunId;
+    var tag = "[#" + CPowerUnifiedLogFile.GetRunTag(runId) + "]";
+    Check(rows.All(row => row.Contains(tag)) && rows.Count(row => row.Contains(runId)) == 1, "Compact tag/full ID mapping absent or repeated.");
+    Check(rows.All(row => row.Length <= CPowerUnifiedLogFile.MaxLineLength) && rows.All(row => !row.Contains("Readings_W=") && !row.Contains("SchemaVersion=")), "Verbose fields or overlong lines remain.");
     Check(Directory.GetFiles(Path.GetDirectoryName(manager.ConfigRoot)!, "*.log", SearchOption.AllDirectories).Length == 1, "More than one result log.");
     Check(Directory.GetFiles(Path.GetDirectoryName(manager.ConfigRoot)!, "*.csv", SearchOption.AllDirectories).Length == 0, "A result CSV was generated.");
     Check(rows.Any(row => row.Contains("측정")), "Readable Korean measurement summary absent.");

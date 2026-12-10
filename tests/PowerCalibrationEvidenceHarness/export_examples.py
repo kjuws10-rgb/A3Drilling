@@ -1,44 +1,47 @@
-"""Export one current synthetic TextLog/1 and the separate calibration-data CSV."""
+"""Export a rounded compact summary and an independent same-report size comparison."""
 from pathlib import Path
 import collections,hashlib,json,os,re,shutil,sys
-HERE=Path(__file__).resolve().parent
-ARTIFACTS=HERE/'artifacts'
-VALIDATION=HERE.parent.parent.parent/'validation'
+HERE=Path(__file__).resolve().parent;ARTIFACTS=HERE/'artifacts';VALIDATION=HERE.parent.parent.parent/'validation'
 report_path=Path(sys.argv[1]) if len(sys.argv)>1 else VALIDATION/'harness-final.json'
 def physical(path):return Path('\\\\?\\'+str(path)) if os.name=='nt' else path
-report=json.loads(report_path.read_text(encoding='utf-8'))
-assert report['passed'] and report['workVersion']=='12.9.2' and report['format']=='TextLog/1'
+report=json.loads(report_path.read_text(encoding='utf-8'));assert report['passed'] and report['workVersion']=='12.11.0'
 evidence=json.loads((ARTIFACTS/'synthetic-measurements.json').read_text(encoding='utf-8'))
-shared=next(x for x in evidence if x['caseName']=='all-unified-text-outputs')
-monitor=next(x for x in evidence if x['caseName']=='actual-monitor-shared-output')
-source=Path(shared['unifiedLog']);assert str(source)==monitor['unifiedLog']
+shared=next(x for x in evidence if x['caseName']=='all-compact-outputs');source=Path(shared['compactLog'])
 assert source.is_relative_to((ARTIFACTS/'synthetic-fixtures').resolve())
-examples=ARTIFACTS/'examples';examples.mkdir(exist_ok=True)
-target=examples/'SyntheticPowerCorrection.log';shutil.copyfile(physical(source),physical(target))
-raw=physical(target).read_bytes();text=raw.decode('utf-8');assert text.endswith('\r\n')
-assert '\n' not in text.replace('\r\n','') and '\r' not in text.replace('\r\n','')
+examples=ARTIFACTS/'examples';examples.mkdir(exist_ok=True);target=examples/'PowerCorrection.summary.log'
+shutil.copyfile(physical(source),physical(target));raw=physical(target).read_bytes();text=raw.decode('utf-8')
+assert text.endswith('\r\n') and '\n' not in text.replace('\r\n','') and '\r' not in text.replace('\r\n','')
 lines=text.split('\r\n')[:-1];assert lines[0]==report['textFormatHeader'] and lines.count(lines[0])==1
-names=report['fieldNames'];assert len(names)==report['unifiedLogFields']
-decoder=json.JSONDecoder();rows=[]
-for line in lines[1:]:
-    prefix,body=line.split(' | ',1);assert prefix.startswith('[') and not any(ord(c)<32 for c in prefix)
-    values={};offset=0;previous=-1
-    while offset<len(body):
-        key_match=re.match(r'([A-Za-z_][A-Za-z_0-9]*)=',body[offset:]);assert key_match
-        key=key_match[1];offset+=len(key_match[0]);assert body[offset]=='"'
-        value,end=decoder.raw_decode(body,offset);assert isinstance(value,str) and value and key in names and key not in values
-        position=names.index(key);assert position>previous;previous=position;values[key]=value;offset=end
-        if offset<len(body):assert body[offset]==' ' and offset+1<len(body);offset+=1
-    assert values.get('RunId') and values.get('RecordKind') and values.get('Event')
-    rows.append(values)
-assert {'POWER_MEASURE_RUN','MONITOR_POWER_TUNE'}<=set(row['Source'] for row in rows)
-assert set(row['RecordKind'] for row in rows)=={'EVIDENCE','RESULT','LIFECYCLE'}
-items=[{'kind':'single_synthetic_power_text_log','path':target.relative_to(HERE).as_posix(),'format':'TextLog/1','valueFields':len(names),'dataLines':len(rows),'sha256':hashlib.sha256(raw).hexdigest(),'syntheticOnly':True}]
-simulation=next(x for x in evidence if x['caseName']=='actual-demonstration-output')
-table=Path(simulation['simulationTable']);assert table.is_relative_to((ARTIFACTS/'synthetic-fixtures').resolve())
-target=examples/'Simulation_HEAD01.csv';shutil.copyfile(physical(table),physical(target))
-items.append({'kind':'calibration_data_csv_not_a_log','path':target.relative_to(HERE).as_posix(),'sha256':hashlib.sha256(physical(target).read_bytes()).hexdigest(),'realFixtureTableSha256Unchanged':simulation['realSha256Unchanged'],'syntheticOnly':True})
-index={'workVersion':'12.9.2','passed':True,'testsRun':report['testsRun'],'assertions':report['assertions'],'vendorLoadAttempts':report['vendorLoadAttempts'],'format':'TextLog/1','valueFields':len(names),'singleApplicationLogRelativePath':'Log/PowerMeasure/PowerCorrection.log','exampleDataLines':len(rows),'exampleRunIds':len(set(row['RunId'] for row in rows)),'recordKinds':dict(collections.Counter(row['RecordKind'] for row in rows)),'sources':dict(collections.Counter(row['Source'] for row in rows)),'artifacts':items,'limitations':['Synthetic data/cached ATT objects only; no hardware control.','Actual Monitor observer uses exact pure-source projections, not a WPF operation.','Equipment Run transaction is verified by separate parent RunHarness.','Mid-write disk failure rollback has static review only; malformed header/tail and sharing-lock failures are injected here.']}
-VALIDATION.mkdir(exist_ok=True)
-(VALIDATION/'text-artifact-index.json').write_text(json.dumps(index,ensure_ascii=False,indent=2)+'\n',encoding='utf-8',newline='\n')
-print(json.dumps({key:index[key] for key in ['passed','testsRun','assertions','valueFields','exampleDataLines','exampleRunIds','recordKinds','sources']},ensure_ascii=True))
+pattern=re.compile(r'^(?P<time>\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}) \[(?P<mode>수동|자동|모니터|실행)\]\[#(?P<tag>[0-9a-f]{16})\]\[(?P<head>H\d{2}|RUN)\] \[(?P<label>[^\]]+)\] (?P<body>.*)$')
+def unescape(value):
+    result=[];offset=0
+    while offset<len(value):
+        char=value[offset];offset+=1
+        if char!='\\':result.append(char);continue
+        assert offset<len(value);code=value[offset];offset+=1
+        if code=='u':result.append(chr(int(value[offset:offset+4],16)));offset+=4
+        else:result.append({'\\':'\\','r':'\r','n':'\n','t':'\t'}[code])
+    return ''.join(result)
+rows=[];offset=1
+while offset<len(lines):
+    line=lines[offset];assert len(line.encode('utf-16-le'))//2<=160 and not any(ord(c)<32 for c in line)
+    match=pattern.fullmatch(line);assert match;data=match.groupdict();label=data['label'];body=data['body'];offset+=1
+    parts=re.fullmatch(r'(.+) (\d+)/(\d+)',label)
+    if parts:
+        assert int(parts[2])==1;label=parts[1]
+        for part in range(2,int(parts[3])+1):
+            more=pattern.fullmatch(lines[offset]);assert more and len(lines[offset].encode('utf-16-le'))//2<=160
+            assert all(more[k]==data[k] for k in ['time','mode','tag','head']) and more['label']==f'{label} {part}/{parts[3]}'
+            body+=more['body'];offset+=1
+    rows.append({**data,'label':label,'body':unescape(body)})
+ids=[row for row in rows if row['label']=='ID'];assert ids
+assert all(hashlib.sha256(row['body'].encode()).hexdigest()[:16]==row['tag'] for row in ids)
+comparison=next(x for x in evidence if x['caseName']=='same-report-size-comparison')
+items=[{'kind':'compact_rounded_summary','path':target.relative_to(HERE).as_posix(),'format':'CompactLog/1','physicalDataLines':len(lines)-1,'logicalMessages':len(rows),'sha256':hashlib.sha256(raw).hexdigest(),'syntheticOnly':True}]
+simulation=next(x for x in evidence if x['caseName']=='actual-demonstration-output');table=Path(simulation['simulationTable'])
+assert table.is_relative_to((ARTIFACTS/'synthetic-fixtures').resolve());target=examples/'Simulation_HEAD01.csv';shutil.copyfile(physical(table),physical(target))
+items.append({'kind':'calibration_data_not_a_log','path':target.relative_to(HERE).as_posix(),'sha256':hashlib.sha256(physical(target).read_bytes()).hexdigest(),'realFixtureTableSha256Unchanged':simulation['realSha256Unchanged'],'syntheticOnly':True})
+metrics={k:v for k,v in comparison.items() if k not in {'caseName','synthetic','compactLog','previousLog'}}
+index={'workVersion':'12.11.0','passed':True,'testsRun':report['testsRun'],'assertions':report['assertions'],'vendorLoadAttempts':report['vendorLoadAttempts'],'format':'CompactLog/1','maxNewPhysicalLineUtf16':160,'singleApplicationLogRelativePath':'Log/PowerMeasure/PowerCorrection.log','examplePhysicalDataLines':len(lines)-1,'exampleLogicalMessages':len(rows),'exampleRunContexts':len(ids),'exampleMaxUtf16':max(len(line.encode('utf-16-le'))//2 for line in lines),'labels':dict(collections.Counter(row['label'] for row in rows)),'modes':dict(collections.Counter(row['mode'] for row in rows)),'identicalReportComparison':metrics,'artifacts':items,'limitations':['Rounded summaries intentionally do not reconstruct full trace/raw readings.','SHA16 is a display correlation tag, not a global uniqueness guarantee; use full-ID context.','No equipment/UI control; actual Run transaction belongs to parent harness.','Mid-write disk failure rollback is statically reviewed, not disk-fault injected here.']}
+VALIDATION.mkdir(exist_ok=True);(VALIDATION/'compact-artifact-index.json').write_text(json.dumps(index,ensure_ascii=False,indent=2)+'\n',encoding='utf-8',newline='\n')
+print(json.dumps({k:index[k] for k in ['passed','testsRun','assertions','examplePhysicalDataLines','exampleRunContexts','exampleMaxUtf16','identicalReportComparison']},ensure_ascii=True))

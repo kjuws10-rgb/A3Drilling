@@ -1,0 +1,15 @@
+{
+  "baselineCommit": "0ff52cb6beab94db37831cbcda63920f88eb81ee",
+  "sourceFiles": [
+    {
+      "path": "Drilling.File/PowerTable/CPowerUnifiedLogFile.cs",
+      "sha256": "1ff0b3c759e95ef498de23b1c39313abcb013ec777e483f835eb8996d4b06016"
+    },
+    {
+      "path": "Drilling.Common/Interface/CPowerMeasureEvidence.cs",
+      "sha256": "a01b58f9289a45614539548205ad550ea73237e03c6db56892c340d68577c9ab"
+    }
+  ],
+  "projectionSha256": "61624fb3984d0381d633b7b68092c57e689218879ad1707caca575119280412a",
+  "scope": "Exact old writer+memory formatter class bodies; names changed to coexist, UTF8 BOM/EOL/trailing whitespace normalized. Old SchemaVersion preserved. Report DTOs shared; no equipment code loaded."
+}

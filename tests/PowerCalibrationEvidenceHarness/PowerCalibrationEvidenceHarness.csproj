@@ -4,7 +4,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>12.9.2</Version>
+    <Version>12.11.0</Version>
     <NuGetAudit>false</NuGetAudit>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
@@ -18,6 +18,7 @@
     <Compile Include="MonitorCases.cs" />
     <Compile Include="MonitorShim.cs" />
     <Compile Include="MonitorPureProjection.g.cs" />
+    <Compile Include="LegacyVerboseWriter.g.cs" />
     <Compile Include="Contracts.cs" />
     <Compile Include="LegacyPowerCorrection.g.cs" />
     <Compile Include="../../Drilling.Common/Interface/CPowerMeasureService.cs" Link="Production/CPowerMeasureService.cs" />

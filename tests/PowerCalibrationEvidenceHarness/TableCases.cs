@@ -63,11 +63,11 @@ internal static partial class Program
             Near(snapshot.Heads.Single().Samples.Last().Angle, 180, "Demo conversion at Head1 3.12 W full scale");
             Check(SHA256.HashData(File.ReadAllBytes(real.GetPath(1))).SequenceEqual(before), "Demo session changed real table");
             var report = new ST_POWER_MEASURE_REPORT("SYNTHETIC_ONLY", "HARNESS_SIMULATION", started, DateTimeOffset.UtcNow, snapshot, new Dictionary<int, bool> { [1] = true });
-            var path = CPowerTableFile.SaveReport(config, report); var rows = ReadUnified(path);
+            var path = CPowerTableFile.SaveReport(config, report); var rows = ReadCompact(path);
             Check(path == CPowerUnifiedLogFile.GetPath(config), "SaveReport did not delegate to canonical unified path");
-            Check(rows.Count(row => row["RecordKind"] == "EVIDENCE" && row["Event"] == "MEASURED") == snapshot.Heads.Single().Samples.Count, "Measured evidence rows missing");
-            var last = rows.Single(row => row["RecordKind"] == "RESULT"); Check(last["Simulation"].Equals("True", StringComparison.OrdinalIgnoreCase), "Report not labelled simulation");
-            Near(double.Parse(last["Power_W"], System.Globalization.CultureInfo.InvariantCulture), snapshot.Heads.Single().Samples.Last().Power, "Report actual W mismatch");
+            Check(rows.Count(row => row.Label == "측정") == snapshot.Heads.Single().Samples.Count, "Measured summaries missing");
+            var last = rows.Single(row => row.Label == "결과"); Check(rows.Any(row => row.Label == "시작" && row.Body.Contains("SIM=Y")), "Simulation label missing");
+            Check(last.Body.Contains("OK") && last.Body.Contains("1.56W") && last.Body.Contains("180°") && last.Body.Contains("Table=UPDATED"), "Actual demonstration summary/storage status wrong");
             Evidence.Add(new { caseName = "actual-demonstration-output", synthetic = true, unifiedLog = path, simulationTable = simulation.GetPath(1), realSha256Unchanged = Convert.ToHexString(before).ToLowerInvariant() });
         });
         await Run("table rejects invalid Head and non-finite stored values", () => Sync(() =>

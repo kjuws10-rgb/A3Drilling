@@ -2,30 +2,25 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Encodings.Web;
-using System.Text.Json;
 using Drilling.Common.Interface;
 
 namespace Drilling.File.PowerTable;
 
-/// <summary>One human-readable, append-only power-correction text log for every execution path.</summary>
+/// <summary>A bounded-line, intentionally abbreviated power log; never a lossless evidence export.</summary>
 public static class CPowerUnifiedLogFile
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
-    private static readonly JsonSerializerOptions JsonOptions = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private static readonly TimeSpan DefaultLockTimeout = TimeSpan.FromSeconds(5);
-    public const string FormatHeader = "# A3 Power Correction Log | TextLog/1";
-    private static readonly string[] AdditionalFields =
-    [
-        "RecordKind", "ExecutionMode", "Trigger", "RunStartedUtc", "BatchCapturedUtc", "HeadState",
-        "Settle_ms", "MeasureCount", "Interval_ms", "MaxAttempts", "Cooling_ms", "Source", "ToleranceMode"
-    ];
+    public const string FormatHeader = "# A3 Power Correction Log | CompactLog/1";
+    public const int MaxLineLength = 160;
+    private const string LegacyFormatHeader = "# A3 Power Correction Log | TextLog/1";
 
-    public static IReadOnlyList<string> FieldNames { get; } = Array.AsReadOnly(
-        CPowerMeasureEvidence.FieldNames.Concat(AdditionalFields).ToArray());
-
-    private static readonly IReadOnlyDictionary<string, int> Columns = FieldNames
-        .Select((name, index) => (name, index)).ToDictionary(item => item.name, item => item.index, StringComparer.Ordinal);
+    /// <summary>A short display tag of the entire ID, not a guarantee of collision-free identity.</summary>
+    public static string GetRunTag(string runId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        return Convert.ToHexString(SHA256.HashData(Utf8.GetBytes(runId)))[..16].ToLowerInvariant();
+    }
 
     public static string GetPath(string configRoot)
     {
@@ -99,219 +94,205 @@ public static class CPowerUnifiedLogFile
 
     private static string BuildBatch(ST_POWER_MEASURE_REPORT report)
     {
-        var text = new StringBuilder();
+        var lines = new CompactLines(report);
+        // The caller controls incremental batches. No cross-run or cross-process context cache is used.
+        if (report.IncludeHeadResults || report.Lifecycle.Any(item => item.Sequence == 1))
+        {
+            lines.Add(report.StartedAt, null, "기준", report.StartedAt.ToLocalTime().ToString("yyyy-MM-dd zzz", CultureInfo.InvariantCulture)
+                + $" v{CPowerMeasureEvidence.SchemaVersion} 반올림:G7·각도4자리");
+            lines.Add(report.StartedAt, null, "ID", report.Snapshot.RunId);
+            lines.Add(report.StartedAt, null, "모델", report.RecipeId.Length == 0 ? "(미지정)" : report.RecipeId);
+            lines.Add(report.StartedAt, null, "경로", report.Source + " / " + report.Trigger);
+        }
+        var causes = new HashSet<(int Head, string Event, string Detail)>();
+        var explained = new HashSet<(int Head, string Detail)>();
         if (report.IncludeHeadResults)
         {
+            foreach (var head in report.Snapshot.Heads)
+            {
+                if (!report.Simulation.TryGetValue(head.Target.HeadNo, out var simulation))
+                    throw new InvalidDataException($"HEAD {head.Target.HeadNo:00}의 Simulation 구분이 없습니다.");
+                var start = head.Trace.FirstOrDefault(item => item.Event == "START");
+                var monitor = report.Source == "MONITOR_POWER_TUNE";
+                var initial = head.InitialAngle ?? (monitor
+                    ? head.Trace.FirstOrDefault(item => item.Event == "INITIAL_POSITION")?.RequestedAngle
+                    : start?.Start?.Angle ?? start?.ActualAngle);
+                var basis = monitor || start?.Start?.Angle.HasValue == true ? "시작요청" : "시작확인";
+                var options = head.Target.Options;
+                lines.Add(start?.AtUtc ?? report.StartedAt, head.Target.HeadNo, "시작",
+                    $"센서{head.Target.PowerMeterNo} SIM={(simulation ? "Y" : "N")} 목표{N(head.Target.TargetPower)}W 허용±{N(options.Tolerance)}W "
+                    + $"{basis}{A(initial)} {options.Mode} 평균{options.MeasureCount}회");
+            }
             foreach (var item in report.Snapshot.Heads.SelectMany(head => head.Trace.Select(trace => (head, trace)))
                          .OrderBy(item => item.trace.Sequence))
             {
-                if (item.trace.RunId != report.Snapshot.RunId || item.trace.HeadNo != item.head.Target.HeadNo)
+                var trace = item.trace;
+                if (trace.RunId != report.Snapshot.RunId || trace.HeadNo != item.head.Target.HeadNo)
                     throw new InvalidDataException("파워 보정 Trace의 RunId/Head가 결과 Snapshot과 다릅니다.");
-                var values = EvidenceValues(item.trace, report, Simulation(report, item.head));
-                AddContext(values, report, "EVIDENCE", item.head);
-                text.Append(FormatRecord(values, item.trace.Decision));
+                if (trace.Event == "MEASURED" && trace.Measurement is { } sample)
+                {
+                    var requested = trace.RequestedAngle ?? sample.RequestedAngle;
+                    var position = trace.ReferenceAngleBasis == "REQUESTED_SETPOINT"
+                        ? $"요청{A(requested)} 관측{A(trace.ActualAngle)}"
+                        : requested.HasValue && requested != trace.ActualAngle
+                            ? $"요청{A(requested)} 확인{A(trace.ActualAngle)}" : "확인" + A(trace.ActualAngle);
+                    lines.Add(trace.AtUtc, trace.HeadNo, "측정",
+                        $"{sample.Attempt}회 목표{N(trace.TargetPower)}W 평균{N(sample.Power)}W Δ{S(sample.Error)}W {sample.Result} {position}");
+                }
+                else if (trace.Event == "CORRECTION_DECISION" && trace.Decision is { } decision)
+                    lines.Add(trace.AtUtc, trace.HeadNo, "계산", DecisionText(decision, trace.ReferenceAngleBasis));
+                else if (trace.Event is "HEAD_ERROR" or "HEAD_STOPPED" or "HEAD_NG")
+                {
+                    // Keep distinct sensor and later OFF/Finish failures, even when Head.Message was overwritten.
+                    if (causes.Add((trace.HeadNo, trace.Event, trace.Detail)))
+                        lines.Add(trace.AtUtc, trace.HeadNo, "오류", trace.Event + ": " + trace.Detail);
+                    explained.Add((trace.HeadNo, trace.Detail));
+                }
+                else if (!SuppressedTrace(trace.Event))
+                    lines.Add(trace.AtUtc, trace.HeadNo, "상태", trace.Event + ": " + trace.Detail);
             }
             foreach (var head in report.Snapshot.Heads)
             {
-                var sample = head.Samples.LastOrDefault();
-                var values = EmptyValues(report);
-                Set(values, "TimestampUtc", Utc(report.FinishedAt));
-                Set(values, "Head", head.Target.HeadNo);
-                Set(values, "Sensor", head.Target.PowerMeterNo);
-                Set(values, "Simulation", Simulation(report, head) ? "true" : "false");
-                Set(values, "Event", "HEAD_RESULT");
-                Set(values, "Attempt", sample?.Attempt ?? 0);
-                Set(values, "Target_W", head.Target.TargetPower);
-                Set(values, "Tolerance_W", head.Target.Options.Tolerance);
-                Set(values, "Requested_ATT_deg", sample?.RequestedAngle);
-                Set(values, "Actual_ATT_deg", head.Angle); // A requested setpoint must not become fabricated readback.
-                Set(values, "Power_W", head.Power);
-                Set(values, "Diff_W", head.Power.HasValue ? head.Power.Value - head.Target.TargetPower : null);
-                Set(values, "Result", head.State);
-                Set(values, "Detail", head.Message);
-                Set(values, "Readings_W", sample is null ? "" : string.Join('|', sample.Readings.Select(Number)));
-                Set(values, "LastReadCompletedUtc", sample?.MeasuredAtUtc is { } measuredAt ? Utc(measuredAt) : "");
-                var reference = head.Trace.LastOrDefault(trace => trace.Measurement is not null) ?? head.Trace.LastOrDefault();
-                if (reference is not null && Columns.TryGetValue("ReferenceAngleBasis", out var basis))
-                    values[basis] = EvidenceValues(reference, report, Simulation(report, head))[basis];
-                AddContext(values, report, "RESULT", head);
-                text.Append(FormatRecord(values));
+                var last = head.Samples.LastOrDefault();
+                var table = head.TableState switch { "NOT_APPLICABLE" => "N/A", "" => "미기록", _ => head.TableState };
+                var position = report.Source == "MONITOR_POWER_TUNE"
+                    ? $"요청{A(last?.RequestedAngle)} 관측{A(head.Angle)}"
+                    : last is null ? "최근확인" + A(head.Angle)
+                    : "측정확인" + A(last.Angle) + (head.Angle != last.Angle ? " 최근확인" + A(head.Angle) : "");
+                var result = last is null ? $"측정없음 상태={head.State} 목표판정불가 {position} Table={table}"
+                    : !double.IsFinite(last.Power) ? $"실측무효 상태={head.State} 목표판정불가 {position} Table={table}"
+                    : $"{head.State} 평균{N(last.Power)}W Δ{S(last.Error)}W {position} Table={table}";
+                lines.Add(report.FinishedAt, head.Target.HeadNo, "결과", result);
+                if (head.State != "OK" && head.Message.Length > 0 && !explained.Contains((head.Target.HeadNo, head.Message)))
+                    lines.Add(report.FinishedAt, head.Target.HeadNo, "오류", head.State + ": " + head.Message);
             }
         }
         foreach (var item in report.Lifecycle.OrderBy(item => item.Sequence))
         {
-            var values = EmptyValues(report);
-            Set(values, "Sequence", item.Sequence);
-            Set(values, "TimestampUtc", Utc(item.AtUtc));
-            Set(values, "Event", item.Event);
-            Set(values, "Detail", item.Detail);
-            AddContext(values, report, "LIFECYCLE", null); // No invented Head, sensor, Simulation or tolerance mode.
-            text.Append(FormatRecord(values));
-        }
-        return text.ToString();
-    }
-
-    private static string[] EmptyValues(ST_POWER_MEASURE_REPORT report)
-    {
-        var values = Enumerable.Repeat("", FieldNames.Count).ToArray();
-        Set(values, "SchemaVersion", CPowerMeasureEvidence.SchemaVersion);
-        Set(values, "RunId", report.Snapshot.RunId);
-        Set(values, "Recipe", report.RecipeId);
-        Set(values, "Origin", report.Origin);
-        return values;
-    }
-
-    private static string[] EvidenceValues(ST_POWER_MEASURE_TRACE trace, ST_POWER_MEASURE_REPORT report, bool simulation)
-    {
-        var source = CPowerMeasureEvidence.FieldValues(trace, report.RecipeId, simulation);
-        if (source.Count != CPowerMeasureEvidence.FieldNames.Count)
-            throw new InvalidDataException("파워 근거 필드 이름과 값의 개수가 다릅니다.");
-        var values = Enumerable.Repeat("", FieldNames.Count).ToArray();
-        for (var index = 0; index < source.Count; index++) values[index] = source[index];
-        return values;
-    }
-
-    private static bool Simulation(ST_POWER_MEASURE_REPORT report, ST_POWER_MEASURE_HEAD head)
-        => report.Simulation.TryGetValue(head.Target.HeadNo, out var value) ? value
-            : throw new InvalidDataException($"HEAD {head.Target.HeadNo:00}의 Simulation 구분이 없습니다.");
-
-    private static void AddContext(string[] values, ST_POWER_MEASURE_REPORT report, string kind, ST_POWER_MEASURE_HEAD? head)
-    {
-        Set(values, "RecordKind", kind);
-        Set(values, "ExecutionMode", report.ExecutionMode);
-        Set(values, "Trigger", report.Trigger);
-        Set(values, "RunStartedUtc", Utc(report.StartedAt));
-        Set(values, "BatchCapturedUtc", Utc(report.FinishedAt));
-        Set(values, "Source", report.Source);
-        if (head is null) return;
-        Set(values, "HeadState", head.State);
-        Set(values, "Settle_ms", head.Target.Options.SettleTimeMs);
-        Set(values, "MeasureCount", head.Target.Options.MeasureCount);
-        Set(values, "Interval_ms", head.Target.Options.MeasureIntervalMs);
-        Set(values, "MaxAttempts", head.Target.Options.MaxAttempts);
-        Set(values, "Cooling_ms", head.Target.Options.CoolingTimeMs);
-        Set(values, "ToleranceMode", head.Target.Options.Mode);
-    }
-
-    private static void Set(string[] values, string column, object? value)
-        => values[Columns[column]] = value switch
-        {
-            null => "", double number => Number(number),
-            _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? ""
-        };
-
-    private static string Number(double value) => value.ToString("R", CultureInfo.InvariantCulture);
-    private static string Utc(DateTimeOffset value) => value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
-    private static string FormatRecord(string[] values, ST_POWER_CORRECTION_DECISION? decision = null)
-    {
-        string Get(string name) => values[Columns[name]];
-        var source = Get("Source");
-        var mode = Get("ExecutionMode");
-        if (mode.Length == 0) mode = Get("Origin");
-        var actor = source == "MONITOR_POWER_TUNE" ? "Monitor"
-            : mode is "AUTO" or "AUTO TPM" ? "자동시퀀스" : mode == "MANUAL" ? "수동" : "실행";
-        var head = int.TryParse(Get("Head"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
-            ? "H" + number.ToString("00", CultureInfo.InvariantCulture) : "RUN";
-        var kind = Get("RecordKind");
-        var category = kind == "RESULT" ? "결과" : Get("Event") == "CORRECTION_DECISION" ? "보정계산"
-            : Get("Event") == "MEASURED" ? "측정" : "상태";
-        var time = Get("TimestampUtc");
-        if (time.Length == 0) time = Get("BatchCapturedUtc");
-        var summary = Summary(values, decision);
-        var recipe = Get("Recipe").Length == 0 ? "미지정" : Get("Recipe");
-        var context = Get("Trigger").Length == 0 ? "" : "; 시작=" + Get("Trigger");
-        var recipeLabel = OneLine(recipe).Replace('[', '［').Replace(']', '］');
-        var text = new StringBuilder($"[{OneLine(time)}] [{actor}] [Recipe={recipeLabel}] [{head}] [{category}] {OneLine(summary + context)} | ");
-        var first = true;
-        for (var index = 0; index < FieldNames.Count; index++)
-        {
-            if (values[index].Length == 0) continue;
-            // Reject invalid UTF-16 rather than letting JSON replace an unpaired surrogate silently.
-            Utf8.GetByteCount(values[index]);
-            if (!first) text.Append(' ');
-            text.Append(FieldNames[index]).Append('=').Append(JsonSerializer.Serialize(values[index], JsonOptions));
-            first = false;
-        }
-        return text.Append("\r\n").ToString();
-    }
-
-    private static string Summary(string[] values, ST_POWER_CORRECTION_DECISION? decision)
-    {
-        string Get(string name) => values[Columns[name]];
-        string Value(string name, string missing = "미확인") => Get(name).Length == 0 ? missing : Get(name);
-        string Angle(string field) => Get(field).Length == 0 ? "미확인" : Get(field) + "°";
-        string SignedAngle(string field) => Get(field).Length == 0 ? "미산출" : Signed(Get(field)) + "°";
-        var name = Get("Event");
-        if (name == "CORRECTION_DECISION")
-        {
-            var method = Get("Method");
-            var basis = Get("ReferenceAngleBasis") switch
+            if (SuppressedLifecycle(item.Event)) continue;
+            var message = item.Event switch
             {
-                "REQUESTED_SETPOINT" => "요청각", "ACTUAL_READBACK" => "실측각", _ => "기준 미상 각도"
+                "SAVED" => "Recipe SAVED",
+                "RELEASED" => "RELEASED 정리 완료",
+                _ => item.Event + ": " + item.Detail
             };
-            var slope = Get("Slope_W_per_deg").Length == 0 ? "1°당 변화 미산출(유효 두 점 부족/동일 각도)"
-                : $"1°당 변화 {Signed(Get("Slope_W_per_deg"))} W/deg({basis} 두 점의 관측 기울기)";
-            var current = decision is null ? Angle("Actual_ATT_deg") : Number(decision.CurrentAngle) + "°";
-            var reason = method switch
-            {
-                "BRACKET" => "목표 양쪽 관측점 사이 보간",
-                "SECANT" => "유효한 관측 두 점으로 목표 각도 추정",
-                "PROBE" => "주변 탐색: 실측 기울기로 각도를 계산하지 않음",
-                "NO_NEW_ANGLE" => "새 후보 없음: 최선 관측각 유지, 기울기로 각도 계산하지 않음",
-                "MONITOR_GUARDED_BRACKET" => "요청각 기준 Bracket의 구간 안쪽 보간 후 정규화/기방문 후보 검사",
-                "MONITOR_BOUNDARY_BISECTION" => Get("SlopeRole") == "REQUESTED_ANGLE_DIRECTION"
-                    ? "요청각 기울기는 방향 판단용; best와 선택 경계의 중간값을 기준으로 정규화·기방문 후보 대체 반영"
-                    : "기울기는 관측 참고(각도/방향 계산에 사용하지 않음); 출력 오차로 방향 선택 후 경계 중간값 기준으로 정규화·기방문 후보 대체 반영",
-                _ => "계산 근거와 방식 확인"
-            };
-            var references = $"근거1 {Angle("Ref1_ATT_deg")}/{Value("Ref1_W")} W";
-            if (Get("Ref2_ATT_deg").Length > 0) references += $", 근거2 {Angle("Ref2_ATT_deg")}/{Value("Ref2_W")} W";
-            var probe = Get("ProbeStep_deg").Length > 0 ? $"; 탐색간격 {SignedAngle("ProbeStep_deg")}" : "";
-            return $"{references} → {slope} → 현재 {basis} {current} → 목표 {Value("Target_W")} W의 선택각 {Angle("Next_ATT_deg")} "
-                + $"(요구회전 {SignedAngle("RequestedDelta_ATT_deg")}); {reason} ({method}){probe}";
+            lines.Add(item.AtUtc, null, item.Event.Contains("FAILED", StringComparison.Ordinal)
+                || item.Event.Contains("STOPPED", StringComparison.Ordinal) || item.Event == "FAILED" ? "오류" : "상태", message);
         }
-        if (Get("RecordKind") == "RESULT" || name == "MEASURED")
-        {
-            var state = Get("RecordKind") == "RESULT" ? Value("HeadState") : Value("Result");
-            return $"목표 {Value("Target_W")} W / 실측평균 {Value("Power_W")} W / 오차 {Signed(Get("Diff_W"))} W / 판정 {state}; "
-                + $"요청각 {Angle("Requested_ATT_deg")} / 관측각 {Angle("Actual_ATT_deg")}"
-                + (Get("Actual_ATT_deg").Length == 0 ? "(요청값으로 대체하지 않음)" : "")
-                + (Get("RecordKind") == "RESULT" ? "; " + Get("Detail") : "");
-        }
-        return name switch
-        {
-            "MOVE_REQUEST" => $"ATT 이동 요청 {Angle("Requested_ATT_deg")}; 실제 이동/도착 완료의 증거 아님",
-            "MOVE_CONFIRMED" => $"ATT 이동 후 관측: 요청 {Angle("Requested_ATT_deg")} / 관측 {Angle("Actual_ATT_deg")}; 측정 전 확인값",
-            "MOVE_COMMAND_ACCEPTED" => $"ATT 요청각 {Angle("Requested_ATT_deg")} 명령 응답 수신; 실제 도착 확인과 구분",
-            "START" when Get("Method") == "TABLE_INTERPOLATED" => $"Table 근거1 {Angle("Ref1_ATT_deg")}/{Value("Ref1_W")} W, "
-                + $"근거2 {Angle("Ref2_ATT_deg")}/{Value("Ref2_W")} W → 1°당 변화 {Signed(Get("Slope_W_per_deg"))} W/deg → "
-                + $"목표 {Value("Target_W")} W의 시작 요청각 {Angle("Requested_ATT_deg")}; Table 보간이며 현재 실측/이동 완료 아님",
-            "START" when Get("Method") == "TABLE_EXACT" => $"Table 일치점 {Angle("Ref1_ATT_deg")}/{Value("Ref1_W")} W → "
-                + $"목표 {Value("Target_W")} W의 시작 요청각 {Angle("Requested_ATT_deg")}; 1°당 변화 미산출(한 점 조회), 현재 실측/이동 완료 아님",
-            "START" when Get("Method") == "CURRENT_FALLBACK" => $"시작 추정각 없음 → 현재 관측각 {Angle("Actual_ATT_deg")}에서 첫 측정; "
-                + $"목표 {Value("Target_W")} W; 1°당 변화 미산출(측정 근거 필요); {Get("Detail")}",
-            "INITIAL_POSITION" => $"Monitor 현재 위치 기반 첫 요청각 {Angle("Requested_ATT_deg")}; 1°당 변화 미산출(측정 근거 필요)",
-            "START" => $"보정 시작; 목표 {Value("Target_W")} W; {Get("Detail")}",
-            _ => name + ": " + Get("Detail")
-        };
+        return lines.ToString();
     }
 
-    private static string Signed(string value)
-        => value.Length == 0 ? "미산출" : double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && number > 0
-            ? "+" + value : value;
+    private static bool SuppressedTrace(string name) => name is "START" or "INITIAL_POSITION" or "MOVE_REQUEST"
+        or "MOVE_CONFIRMED" or "MOVE_COMMAND_ACCEPTED" or "FINISH_REQUEST" or "FINISH_CONFIRMED"
+        or "TABLE_SAVE_REQUEST" or "TABLE_SAVED" or "HEAD_OK";
 
-    private static string OneLine(string value)
+    private static bool SuppressedLifecycle(string name) => name is "PREPARE_REQUEST" or "PREPARED" or "MEASURED"
+        or "REPORT_SAVE_REQUEST" or "REPORT_SAVED" or "RECIPE_SAVE_REQUEST" or "RELEASE_REQUEST";
+
+    private static string DecisionText(ST_POWER_CORRECTION_DECISION decision, string basis)
     {
-        var text = new StringBuilder(value.Length);
-        foreach (var character in value)
-            text.Append(character switch
+        var current = basis == "REQUESTED_SETPOINT" ? "현재요청" : "현재확인";
+        var method = decision.Method switch
+        {
+            "MONITOR_GUARDED_BRACKET" => "모니터보간",
+            "MONITOR_BOUNDARY_BISECTION" => "모니터반분",
+            "NO_NEW_ANGLE" => "최선각유지",
+            _ => decision.Method
+        };
+        var note = decision.Method switch
+        {
+            "PROBE" => " 기울기미사용 탐색" + SA(decision.ProbeStep),
+            "NO_NEW_ANGLE" => " 새후보없음·기울기미사용",
+            "MONITOR_BOUNDARY_BISECTION" => decision.SlopeRole == "REQUESTED_ANGLE_DIRECTION" ? " 기울기=방향용·경계반분" : " 기울기미사용·경계반분",
+            "MONITOR_GUARDED_BRACKET" => " 구간안쪽보간",
+            "BRACKET" => " 양쪽점보간",
+            "SECANT" => " 두점추정",
+            _ => ""
+        };
+        if (decision.WasClamped)
+            note += decision.Method.StartsWith("MONITOR_", StringComparison.Ordinal)
+                ? " 후처리(raw" + A(decision.RawNextAngle) + ")" : " 범위제한";
+        return $"{method} W/deg={S(decision.SlopeWPerDegree, "미산출")} {current}{A(decision.CurrentAngle)}→요청{A(decision.NextAngle)} "
+            + $"Δ{SA(decision.RequestedDeltaAngle)}{note}";
+    }
+
+    private static string N(double? value, string missing = "미확인") => value is null ? missing
+        : double.IsNaN(value.Value) ? "NaN" : double.IsPositiveInfinity(value.Value) ? "+∞"
+        : double.IsNegativeInfinity(value.Value) ? "-∞" : value.Value.ToString("G7", CultureInfo.InvariantCulture);
+    private static string S(double? value, string missing = "미확인") => value is > 0 && double.IsFinite(value.Value)
+        ? "+" + N(value, missing) : N(value, missing);
+    private static string A(double? value) => value is null ? "미확인" : !double.IsFinite(value.Value) ? N(value)
+        : value.Value.ToString("0.####", CultureInfo.InvariantCulture) + "°";
+    private static string SA(double? value) => value is null ? "미산출" : !double.IsFinite(value.Value) ? N(value)
+        : (value > 0 ? "+" : "") + A(value);
+
+    private sealed class CompactLines
+    {
+        private readonly StringBuilder _text = new();
+        private readonly string _actor;
+        private readonly string _tag;
+        public CompactLines(ST_POWER_MEASURE_REPORT report)
+        {
+            _tag = GetRunTag(report.Snapshot.RunId);
+            var mode = report.ExecutionMode.Length == 0 ? report.Origin : report.ExecutionMode;
+            _actor = report.Source == "MONITOR_POWER_TUNE" ? "모니터" : mode is "AUTO" or "AUTO TPM" ? "자동" : mode == "MANUAL" ? "수동" : "실행";
+        }
+
+        public void Add(DateTimeOffset time, int? head, string label, string message)
+        {
+            var position = head is null ? "RUN" : "H" + head.Value.ToString("00", CultureInfo.InvariantCulture);
+            var prefix = time.ToLocalTime().ToString("MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
+                + $" [{_actor}][#{_tag}][{position}]";
+            var body = EscapeText(message);
+            var lead = prefix + " [" + label + "] ";
+            if (lead.Length + body.Length <= MaxLineLength)
             {
-                '\r' => "\\r", '\n' => "\\n", '\t' => "\\t", '|' => "｜",
-                '\u2028' => "\\u2028", '\u2029' => "\\u2029",
-                _ when char.IsControl(character) => "\\u" + ((int)character).ToString("x4", CultureInfo.InvariantCulture),
-                _ => character.ToString()
-            });
-        return text.ToString();
+                _text.Append(lead).Append(body).Append("\r\n");
+                return;
+            }
+            var count = 2;
+            List<string> chunks;
+            while (true)
+            {
+                chunks = Split(body, index => MaxLineLength - (prefix + $" [{label} {index}/{count}] ").Length);
+                if (chunks.Count == count) break;
+                count = chunks.Count;
+            }
+            for (var index = 0; index < chunks.Count; index++)
+                _text.Append(prefix).Append($" [{label} {index + 1}/{chunks.Count}] ").Append(chunks[index]).Append("\r\n");
+        }
+
+        private static List<string> Split(string body, Func<int, int> capacity)
+        {
+            var result = new List<string>();
+            for (var offset = 0; offset < body.Length;)
+            {
+                var limit = capacity(result.Count + 1);
+                if (limit < 2) throw new InvalidDataException("컴팩트 로그의 고정 머리말이 너무 깁니다.");
+                var count = Math.Min(limit, body.Length - offset);
+                if (offset + count < body.Length && char.IsHighSurrogate(body[offset + count - 1]) && char.IsLowSurrogate(body[offset + count])) count--;
+                result.Add(body.Substring(offset, count));
+                offset += count;
+            }
+            return result;
+        }
+
+        // Reversible display escapes keep a message on physical lines; this is not a raw-data export.
+        private static string EscapeText(string value)
+        {
+            Utf8.GetByteCount(value); // Reject malformed UTF-16 before any file mutation.
+            var text = new StringBuilder(value.Length);
+            foreach (var character in value)
+                text.Append(character switch
+                {
+                    '\\' => "\\\\", '\r' => "\\r", '\n' => "\\n", '\t' => "\\t",
+                    '\u2028' => "\\u2028", '\u2029' => "\\u2029",
+                    _ when char.IsControl(character) => "\\u" + ((int)character).ToString("x4", CultureInfo.InvariantCulture),
+                    _ => character.ToString()
+                });
+            return text.ToString();
+        }
+        public override string ToString() => _text.ToString();
     }
 
     private static FileStream OpenForAppend(string path, TimeSpan timeout, Stopwatch clock)
@@ -342,8 +323,8 @@ public static class CPowerUnifiedLogFile
         try { header = Utf8.GetString(bytes.ToArray()).TrimStart('\uFEFF').TrimEnd('\r'); }
         catch (DecoderFallbackException error)
         { throw new InvalidDataException($"기존 파워 보정 텍스트 로그 헤더가 유효한 UTF-8이 아닙니다. 덮어쓰지 않았습니다: {path}", error); }
-        if (!newline || header != FormatHeader)
-            throw new InvalidDataException($"기존 파워 보정 파일이 TextLog/1 형식과 다릅니다. 덮어쓰지 않았습니다: {path}");
+        if (!newline || (header != FormatHeader && header != LegacyFormatHeader))
+            throw new InvalidDataException($"기존 파워 보정 파일이 CompactLog/1 또는 TextLog/1 형식과 다릅니다. 덮어쓰지 않았습니다: {path}");
         stream.Position = stream.Length - 1;
         if (stream.ReadByte() != '\n')
             throw new InvalidDataException($"기존 파워 보정 텍스트 로그 끝이 완전한 줄이 아닙니다. 복구 후 다시 시도해 주세요: {path}");

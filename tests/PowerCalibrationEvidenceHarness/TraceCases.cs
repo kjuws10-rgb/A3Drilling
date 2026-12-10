@@ -106,58 +106,22 @@ internal static partial class Program
             Check(ObservedRuns.Where(run => run.Name is "upper-clamp" or "lower-clamp").All(run => run.Snapshot.Heads.Single().Trace.Any(trace => trace.Decision?.WasClamped == true)), "Clamp evidence missing");
             Check(ObservedRuns.Single(run => run.Name == "flat").Snapshot.Heads.Single().Trace.Any(trace => trace.Decision is { SlopeWPerDegree: 0, SlopeRole: "OBSERVATION_ONLY" }), "Observed flat 0 W/degree was suppressed or used as angle estimate");
         }));
-        await Run("all actual synthetic service outcomes append evidence and results into one text log", () => Sync(() =>
+        await Run("actual service outcomes keep compact summaries while full memory evidence stays tested", () => Sync(() =>
         {
-            var paths = new List<object>(); var config = FixtureConfig("all-controller-runs"); SharedLogConfig = config; string? unifiedPath = null;
+            SharedLogConfig = FixtureConfig("all-controller-runs"); var outputs = new List<object>(); var index = 0;
             foreach (var run in ObservedRuns)
             {
-                var report = new ST_POWER_MEASURE_REPORT("SYNTHETIC_EVIDENCE_ONLY", "HARNESS_EVIDENCE", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow,
+                var allTrace = run.Snapshot.Heads.SelectMany(head => head.Trace).ToArray();
+                var started = allTrace.Length == 0 ? DateTimeOffset.UtcNow : allTrace.Min(trace => trace.AtUtc).AddMilliseconds(-1);
+                var report = new ST_POWER_MEASURE_REPORT("SYNTHETIC_" + run.Name, "HARNESS", started, DateTimeOffset.UtcNow,
                     run.Snapshot, run.Snapshot.Heads.ToDictionary(head => head.Target.HeadNo, _ => true))
-                { ExecutionMode = "MANUAL", Trigger = "HARNESS_SERVICE", Lifecycle = new[] { new ST_POWER_MEASURE_LIFECYCLE(1, DateTimeOffset.UtcNow, "SYNTHETIC_RUN_FINISHED", run.Name) } };
-                var path = CPowerTableFile.SaveReport(config, report); unifiedPath ??= path; Check(unifiedPath == path, "Service outcome selected a different log path");
-                var all = ReadUnified(path); var current = all.Where(row => row["RunId"] == run.Snapshot.RunId).ToArray();
-                var rows = current.Where(row => row["RecordKind"] == "EVIDENCE").ToArray();
-                Check(current.Count(row => row["RecordKind"] == "RESULT") == run.Snapshot.Heads.Count && current.Count(row => row["RecordKind"] == "LIFECYCLE") == 1, "Run results/lifecycle missing");
-                var expected = run.Snapshot.Heads.SelectMany(head => head.Trace).OrderBy(trace => trace.Sequence).ToArray();
-                Check(rows.Length == expected.Length, "Evidence log dropped/duplicated events");
-                for (var index = 0; index < rows.Length; index++)
-                {
-                    var row = rows[index]; var trace = expected[index];
-                    string Get(string key) => row[key];
-                    double Number(string key) => double.Parse(Get(key), CultureInfo.InvariantCulture);
-                    Check(Get("SchemaVersion") == CPowerMeasureEvidence.SchemaVersion && Get("RunId") == trace.RunId && Get("Event") == trace.Event && Get("Simulation") == "true", "log event identity/synthetic flag mismatch");
-                    Check(Get("Source") == "POWER_MEASURE_RUN" && Get("ExecutionMode") == "MANUAL" && Get("Trigger") == "HARNESS_SERVICE" && Get("ReferenceAngleBasis") == trace.ReferenceAngleBasis, "Unified source/trigger/reference basis metadata mismatch");
-                    Near(Number("Head"), trace.HeadNo, "log Head"); Near(Number("Sensor"), trace.PowerMeterNo, "log sensor"); Near(Number("Sequence"), trace.Sequence, "log sequence");
-                    if (trace.Measurement is { } measured)
-                    {
-                        Near(Number("Power_W"), measured.Readings.Average(), "log raw-read mean"); Near(Number("Diff_W"), Number("Power_W") - Number("Target_W"), "log W difference");
-                        Check(Get("Readings_W").Split('|').Select(value => double.Parse(value, CultureInfo.InvariantCulture)).SequenceEqual(measured.Readings), "log raw readings changed");
-                        Check(DateTimeOffset.Parse(Get("LastReadCompletedUtc"), CultureInfo.InvariantCulture) == measured.MeasuredAtUtc, "log last-read completion UTC mismatch");
-                    }
-                    var first = trace.Decision?.Reference1 ?? trace.Start?.Reference1; var second = trace.Decision?.Reference2 ?? trace.Start?.Reference2;
-                    if (first is not null && second is not null)
-                    {
-                        Near(Number("Ref_Delta_deg"), second.Angle - first.Angle, "log signed delta angle"); Near(Number("Ref_Delta_W"), second.Power - first.Power, "log signed delta W");
-                        if (second.Angle != first.Angle) Near(Number("Slope_W_per_deg"), (second.Power - first.Power) / (second.Angle - first.Angle), "log signed W/degree");
-                    }
-                    if (trace.Decision is { } decision)
-                    {
-                        Near(Number("Next_ATT_deg"), Math.Clamp(Number("RawNext_ATT_deg"), 0, 360), "log raw clamp"); Near(Number("RequestedDelta_ATT_deg"), Number("Next_ATT_deg") - decision.CurrentAngle, "log requested angular delta");
-                        Check(bool.Parse(Get("Clamped")) == decision.WasClamped, "log clamp flag");
-                        var role = decision.SlopeWPerDegree is null ? "UNAVAILABLE" : decision.Method is "BRACKET" or "SECANT" ? "ANGLE_ESTIMATE" : "OBSERVATION_ONLY";
-                        Check(Get("SlopeRole") == role && decision.SlopeRole == role, "Observed slope misrepresented as angle-estimation coefficient");
-                    }
-                    if (trace.Start is { } start) Check(Get("SlopeRole") == (start.SlopeWPerDegree.HasValue ? "TABLE_INTERPOLATION" : "UNAVAILABLE"), "Table start slope role incorrect");
-                    var station = CPowerMeasureEvidence.Format(trace, report.RecipeId, true);
-                    Check(station.Contains("RunId=" + trace.RunId) && station.Contains("Event=" + trace.Event) && !station.Contains("Readings_W="), "Station summary identity/raw suppression mismatch");
-                }
-                paths.Add(new { caseName = run.Name, synthetic = true, unifiedLog = path, runId = run.Snapshot.RunId, evidenceRows = rows.Length });
+                { ExecutionMode = index++ % 2 == 0 ? "MANUAL" : "AUTO", Trigger = "SYNTHETIC_CONTROL" };
+                var path = SaveShared(report); var tag = IndependentTag(run.Snapshot.RunId); var lines = ReadCompact(path).Where(line => line.Tag == tag).ToArray();
+                Check(lines.Any(line => line.Label == "ID" && line.Body == run.Snapshot.RunId), "Full RunId context missing");
+                Check(lines.Any(line => line.Label == "결과" || line.Label == "오류" || line.Label == "상태"), "Terminal head/stage outcome missing");
+                outputs.Add(new { caseName = run.Name, runId = run.Snapshot.RunId, tag, physicalLines = lines.Length });
             }
-            var finalRows = ReadUnified(unifiedPath!); var states = finalRows.Where(row => row["RecordKind"] == "RESULT").Select(row => row["HeadState"]).ToHashSet();
-            Check(states.IsSupersetOf(new[] { "OK", "ERROR", "NG", "STOPPED" }), "Synthetic cancel/error/NG outcomes were omitted from unified log");
-            Check(Directory.EnumerateFiles(Path.GetDirectoryName(unifiedPath!)!, "*.log", SearchOption.AllDirectories).SequenceEqual([unifiedPath!])
-                && !Directory.EnumerateFiles(Path.GetDirectoryName(unifiedPath!)!, "*.csv", SearchOption.AllDirectories).Any(), "log/per-run files were created");
-            Evidence.Add(new { caseName = "all-unified-text-outputs", synthetic = true, unifiedLog = unifiedPath, outputs = paths, totalRows = finalRows.Count });
+            Evidence.Add(new { caseName = "all-compact-outputs", synthetic = true, compactLog = CPowerUnifiedLogFile.GetPath(SharedLogConfig), outputs });
         }));
         await Run("legacy projection exact original SHA provenance is intact", () => Sync(() =>
         {

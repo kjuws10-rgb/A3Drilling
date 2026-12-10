@@ -1,9 +1,10 @@
-# Power correction text-log harness · 12.9.2
+# Power correction compact-log harness · 12.11.0
 
-The current frozen-input run passes **64/64 tests, 4,559 assertions** with zero
-vendor-library load attempts. It runs synthetic sessions, managed append child
-processes and fixture files only. No equipment program, real communication or WPF
-operation is executed.
+The frozen-input run passes **69/69 tests, 19,121 assertions**, with zero native
+library load attempts. It executes synthetic managed sessions, append child
+processes and fixture files. No equipment program, communication or WPF operation
+is executed. The production writer SHA256 is
+`0379af4c6c01f8c5916090bdc48e4baf7d6fdc088f880ad06d9bdbf4438550ad`.
 
 ## Reproduce
 
@@ -12,108 +13,126 @@ From this directory with Python and .NET 10:
 ```powershell
 python project_legacy.py
 python project_monitor.py
+python project_verbose_baseline.py
 dotnet run --project PowerCalibrationEvidenceHarness.csproj -c Release -- --report ../../../validation/harness-final.json
 python export_examples.py ../../../validation/harness-final.json
 python audit_sources.py ../../../validation/harness-final.json
 ```
 
-The projection scripts use read-only Git object queries; they never change refs,
-index or production source. NuGet.config clears remote package sources. Execution
-reports/logs live in `../../../validation/`, outside the repository; artifacts,
-bin and obj are ignored.
+Projection scripts use read-only Git object queries and do not change refs, index
+or production source. NuGet.config clears remote package sources. Reports and logs
+live in `../../../validation/`, outside the repository. `artifacts/`, `bin/` and
+`obj/` are ignored. A new run regenerates synthetic fixtures; its times and RunIds
+will differ from the recorded run.
 
-## Actual text format
+## Compact output contract
 
-The application's only new power-log file is:
+The application writes one UTF-8, CRLF log:
 
 `<Config parent>/Log/PowerMeasure/PowerCorrection.log`
 
-It is UTF-8 text, not a delimited table with a renamed extension. Its first line is
-exactly `# A3 Power Correction Log | TextLog/1`. Each record is one physical CRLF
-line: UTC, execution mode, safe Recipe label, Head/RUN and a Korean event category,
-then a readable explanation, then ` | ` and ordered `Name="JSON string"` values.
-All 53 possible value names are preserved; empty values are omitted. The structured
-values preserve the original Recipe/detail, including quote, comma, bar and control
-characters. Display text normalizes controls/bars/brackets so it cannot inject a new
-record or the NVP delimiter. Existing historical CSV logs are neither converted nor
-deleted. Head calibration tables remain CSV calibration data.
+A new file begins with `# A3 Power Correction Log | CompactLog/1`. New physical
+lines are limited to **160 UTF-16 code units**. Each line carries PC-local month,
+day and time, mode, a SHA256-based 16-hex display tag, Head/RUN and a Korean label.
+Context includes the year/time-zone offset, full RunId, Recipe and source/trigger.
+Context is emitted when IncludeHeadResults is true or lifecycle sequence 1 is
+present; later lifecycle-only batches omit Head/context output. Replaying a full
+Head batch is not claimed idempotent. Tags distinguish the tested full IDs sharing
+a GUID prefix; they do not guarantee global uniqueness. Full-ID context is the
+authoritative mapping.
 
-The independent C# decoder checks UTF-8, CRLF, the single text header, readable
-prefix, strict name/order/duplicate rules, JSON-string decoding and omitted empty
-fields. The separate Python exporter also decodes the final example independently.
-Tests inject fake event lines, fake RunId/Event pairs, quotes, CR/LF/tab, backslashes,
-Unicode and pipes. They reject malformed NVP/JSON, malformed header and interrupted
-non-newline tail without silently repairing the file.
+Long Recipe and error text uses numbered continuation lines. Independent C# and
+Python decoders concatenate and unescape them. Backslashes, CR/LF/tab, other
+controls and Unicode line separators are escaped; surrogate pairs are not split.
+Tests inject fake event lines and long Korean/emoji/control text. Existing
+TextLog/1 files retain their original bytes and accept new compact lines. Old CSV
+logs are not converted or deleted. Head calibration tables remain CSV data.
 
-RecordKind is EVIDENCE, RESULT or LIFECYCLE. IncludeHeadResults=false appends only
-lifecycle records, with no repeated Head evidence/results and no invented simulation
-flag. BatchCapturedUtc is a batch capture time, not equipment completion. Missing
-actual angle stays missing; a requested position never fills it. Mode/Source/Recipe/
-Trigger and actual/requested angle metadata survive exact NVP decoding.
+The file is intentionally a rounded summary: G7 power/slope values and up to four
+angle decimals. It contains no long NVP field block or raw sample arrays and cannot
+reconstruct full memory evidence. Summary tests check target/mean/error and
+LOW/HIGH/OK, signed W/degree, selected method and next angle, Probe slope-unused
+explanation, and Monitor requested-angle/direction/fallback explanations.
 
-The writer is also tested for one header/path across recipes, dates, manual/AUTO and
-simulation labels, exclusive file-lock timeout with old bytes unchanged, recovery
-after unlock, 24 concurrent thread batches and two separate managed processes with
-six batches each. A test-created legacy CSV sentinel remains byte-for-byte intact;
-the writer creates no new CSV log.
+State distinctions are tested explicitly:
 
-## Actual code, math and observer scope
+- An intermediate LOW is distinct from final Head NG; Head OK, Run failure,
+  Recipe skipped/failed/cancelled and RELEASED remain separate facts.
+- Requested and observed angles stay distinct, including missing observation.
+  After a later failed read at 20°, the last 0.2 W result remains paired with its
+  measured 10° angle; the latest confirmed 20° position is shown separately.
+- Sensor-read failure and later Finish failure both remain in memory and the
+  compact log; a later error cannot hide the earlier cause.
+- Head Table UPDATED/ERROR is distinct from subsequent Recipe outcome.
 
-The project links the actual service, common evidence/report contracts, text writer,
-power table/parser and Monitor PowerLogging observer. Compiler PDB SHA256 checks cover
-seven production files and two pure projections. Only equipment Run factory dependencies
-are blocked managed contracts; invoking that factory throws. The actual Run transaction
-is separately tested by the parent's PowerCalibrationRunHarness.
+Malformed headers/interrupted tails, blank RunIds, invalid UTF-16 and file-lock
+timeout fail without corrupting old bytes. Lock recovery, 24 concurrent thread
+batches and two independent managed processes with six batches each are tested.
+The writer creates no new CSV log. A pre-existing CSV sentinel remains unchanged.
+
+## Actual code and numerical scope
+
+Seven production files are linked directly: service, evidence/report contracts,
+compact writer, power table/parser and Monitor logging observer. Compiler PDB SHA256
+checks cover those seven files plus three pure projections. Equipment Run factory
+dependencies are blocked managed contracts; calling that factory throws. The actual
+Run transaction is separately tested by the parent's PowerCalibrationRunHarness.
 
 The exact c8 NextAngle projection agrees with current decisions on 131 synthetic
-histories. Increasing/decreasing signed W/degree, bracket/secant, first 10-degree
-probe, flat response, zero/360 boundaries, actual readback versus request, raw-read
-averages, cancellation/error/NG, cleanup/store failure, separate Heads/sensors,
-demonstration-session output and Simulation calibration-table isolation remain tested.
-Raw values, signed errors, references, slope roles, candidate/delta and UTC timing
-are recomputed independently. Readable correction summaries expose the two-point
-basis, 1-degree change, current/reference angle and selected next angle before NVP;
-Probe text explicitly says its angle was not calculated from the observed slope.
+histories. Increasing/decreasing signed W/degree, bracket/secant, first 10° Probe,
+flat response, zero/360° boundaries, actual readback, raw-read averages,
+cancellation/error/NG, cleanup/store failure, separate Heads/sensors and Simulation
+table isolation remain tested. Full raw values, signed errors, references, slope
+roles, candidates/deltas and UTC timing are independently recomputed **in memory**.
+The bounded evidence writer's blocked/throwing sinks, drops/counters, drain timeout
+and recovery, FIFO and original five-argument Start entry remain covered.
 
-The actual bounded evidence writer is checked for blocked sinks, capacity drops,
-exception counters, bounded drain timeout/recovery and trace/state FIFO. The original
-five-argument Start CLR method is reflected and called.
+Monitor calculation methods and their settings/read-result/sample/ATT snapshot
+DTOs are exact pure source projections; BOM/EOL/trailing whitespace normalization
+changes no calculation tokens. The calculation block matches baseline 9864, and 128
+observed histories agree. No view model, poller, transport or UI operation method is
+projected. The actual Monitor observer executes initial/boundary/guarded-bracket,
+signed requested reference, raw W, valid/stale/not-arrived cached status,
+cancel/NG/error and distinct Head/sensor cases. The raw 225° visited midpoint is
+replaced by 157.5°, and the compact summary retains the postprocessing explanation.
+A cached in-position observation is not asserted to be a move-arrival fence.
 
-Monitor selection/guard/bracket/direction/visited/normalization methods and their
-settings/read-result/sample/ATT snapshot DTOs are exact pure source projections.
-BOM/EOL and trailing SP/Tab normalization changes no member tokens or visibility.
-The normalized calculation block matches baseline9864; 128 observed candidate
-histories agree. No view model, poller, transport or UI operation method is projected.
-The actual Monitor helper executes initial/boundary/guarded-bracket, signed requested
-reference, raw W, cached-valid/stale/not-arrived, cancel/NG/error and Head/sensor cases.
-REQUESTED_SETPOINT is distinguished from ACTUAL_READBACK. A cached in-position
-observation is not asserted to be a commanded-move arrival fence.
+## Measured comparison and artifacts
 
-## Current artifacts and limits
+The same 34 synthetic report objects, including actual Service and Monitor observer
+output, were written by the current writer and the actual baseline 0ff52 TextLog/1
+writer/formatter projection. That projection only renames the two classes and
+normalizes BOM/EOL/trailing whitespace to coexist; provenance is recorded in
+`verbose-baseline-projection.json`. Shared report DTOs and old schema values are
+retained. This compares these fixtures, not every possible production workload.
 
-`../../../validation/harness-final.json` is the current result.
-`post-run-source-unchanged.json` checks PDB/projection input bytes;
-`harness-source-audit.json` checks the task-owned source files.
-`text-artifact-index.json` links a single ignored `artifacts/examples/SyntheticPowerCorrection.log`
-and a separate Simulation_HEAD01.csv calibration-data example, each with a SHA.
-The text example combines actual synthetic service and actual Monitor observer output:
-**29 RunIds / 278 data lines** (225 EVIDENCE, 31 RESULT, 22 LIFECYCLE), including
-increasing/decreasing/Probe and Monitor boundary/guarded intermediate decisions.
-The actual Monitor 45°/.4 W, 90°/.5 W, 225°/.2 W history also verifies raw
-midpoint225° versus visited-candidate fallback157.5°; the readable summary explicitly
-mentions normalization and replacement of visited candidates.
-All values and cached objects are synthetic; simulated results do not alter the
-synthetic real-table seed SHA.
+| Measure | Previous TextLog/1 | CompactLog/1 |
+| --- | ---: | ---: |
+| UTF-8 bytes, including header | 291,530 | 35,996 |
+| Physical data lines | 279 | 314 |
+| Mean physical data line, UTF-16 units | 962.51 | 90.04 |
+| Longest physical data line, UTF-16 units | 1,475 | 160 |
 
-The initial 62/63 report is preserved separately. Its sole failure was a copied
-legacy projection's physical EOL differing from its original generated SHA; read-only
-c8 re-extraction restored the audited bytes before the final passing run. Prior
-12.9.1 results and table-format logging are not current validation evidence. The
-intermediate63 result before the fallback-summary refinement is also preserved
-separately; the current64 result includes that actual observer/summary regression.
+Bytes decrease 87.7%; mean line length decreases 90.6%. Context and continuation
+lines increase the physical line count. The exported compact example contains 34
+Run contexts and 314 physical data lines. Its application output is solely the
+rounded summary; the separate ignored memory-evidence JSON remains a test artifact.
+
+Current evidence lives outside the repository:
+
+- `../../../validation/harness-final.json`: current 69-test result and compiled SHA.
+- `../../../validation/post-run-source-unchanged.json`: current source bytes versus
+  PDB and projection provenance; no rebuild.
+- `../../../validation/harness-source-audit.json`: owned source inventory/format.
+- `../../../validation/compact-artifact-index.json`: independent Python decode,
+  comparison statistics and example SHA values.
+
+Ignored examples are `artifacts/examples/PowerCorrection.summary.log` and
+`artifacts/examples/Simulation_HEAD01.csv` (calibration data). The successful
+initial 67-test run is separately preserved and is not counted as additional final
+tests. Earlier 12.9.x results describe old formats and are not current evidence.
 
 Hardware accuracy, physical OFF/arrival, sensor-internal clocks and equipment
-acceptance remain outside this harness. Mid-write disk-failure rollback is reviewed
-statically; malformed header/tail and sharing-lock failures are injected here.
-Full replay of IncludeHeadResults=true is not claimed idempotent; incremental callers
-must use the documented flag.
+acceptance are outside this harness. Mid-write disk-failure rollback is reviewed
+statically, not fault-injected; malformed-file and sharing-lock failures are
+injected here.

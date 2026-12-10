@@ -20,7 +20,7 @@ internal static partial class Program
             var log = new CMenuMonitor.SyntheticMonitorLog(); Near(log.SelectAndLog(2, new[] { new ST_POWER_METER_TUNE_SAMPLE(1, 55, .55, -.45, "LOW") }), 207.5, "Monitor boundary midpoint");
             var report = log.Finish("WARN"); var decision = report.Snapshot.Heads.Single().Trace.Single(trace => trace.Decision is not null).Decision!;
             Check(decision.Method == "MONITOR_BOUNDARY_BISECTION", "Monitor algorithm mislabeled"); Near(decision.RawNextAngle, 207.5, "Boundary raw midpoint");
-            CPowerUnifiedLogFile.Append(SharedLogConfig!, report);
+            SaveShared(report);
         }));
         await Run("actual Monitor direction uses signed requested-angle observations", () => Sync(() =>
         {
@@ -29,7 +29,7 @@ internal static partial class Program
             Near(chosen, 75, "Negative slope chooses lower boundary midpoint");
             var report = log.Finish("NG"); var decision = report.Snapshot.Heads.Single().Trace.Single(trace => trace.Decision is not null).Decision!;
             Near(decision.SlopeWPerDegree!.Value, -.01, "Monitor negative W/degree"); Check(decision.SlopeRole == "REQUESTED_ANGLE_DIRECTION", "Requested-angle slope role lost");
-            CPowerUnifiedLogFile.Append(SharedLogConfig!, report);
+            SaveShared(report);
         }));
         await Run("actual Monitor guarded bracket evidence matches existing guard and rounding", () => Sync(() =>
         {
@@ -37,7 +37,7 @@ internal static partial class Program
             Near(log.SelectAndLog(3, new[] { new ST_POWER_METER_TUNE_SAMPLE(1, 0, .9999, -.0001, "LOW"), new ST_POWER_METER_TUNE_SAMPLE(2, 100, 2, 1, "HIGH") }), 10, "Existing 10 percent bracket guard");
             var report = log.Finish("NG", "Synthetic decision-only fixture; target arrival not evaluated"); var decision = report.Snapshot.Heads.Single().Trace.Single(trace => trace.Decision is not null).Decision!;
             Check(decision.Method == "MONITOR_GUARDED_BRACKET" && decision.SlopeRole == "REQUESTED_ANGLE_ESTIMATE", "Monitor guarded estimate role lost"); Near(decision.RawNextAngle, 10, "Raw Monitor candidate is after existing bracket guard");
-            CPowerUnifiedLogFile.Append(SharedLogConfig!, report);
+            SaveShared(report);
         }));
         await Run("actual Monitor visited midpoint fallback is reflected in readable summary", () => Sync(() =>
         {
@@ -52,10 +52,9 @@ internal static partial class Program
             var report = log.Finish("NG", "Synthetic visited-midpoint fixture; target arrival not evaluated");
             var decision = report.Snapshot.Heads.Single().Trace.Single(trace => trace.Decision is not null).Decision!;
             Near(decision.RawNextAngle, 225, "Monitor raw boundary midpoint"); Near(decision.NextAngle, 157.5, "Selected fallback angle");
-            var path = CPowerUnifiedLogFile.Append(SharedLogConfig!, report);
-            var line = ReadLogLines(path).Skip(1).Single(value => { var fields = ParseLogRecord(value); return fields["RunId"] == report.Snapshot.RunId && fields["Event"] == "CORRECTION_DECISION"; });
-            var summary = line[..line.IndexOf(" | ", StringComparison.Ordinal)];
-            Check(summary.Contains("정규화") && summary.Contains("기방문") && summary.Contains("대체") && summary.Contains("157.5"), "Readable midpoint description omitted normalization/visited replacement");
+            var path = SaveShared(report);
+            var summary = ReadCompact(path).Single(message => message.Tag == IndependentTag(report.Snapshot.RunId) && message.Label == "계산").Body;
+            Check(summary.Contains("후처리") && summary.Contains("225") && summary.Contains("157.5"), "Compact midpoint description omitted raw/final postprocessing");
         }));
         await Run("actual Monitor keeps raw W requested reference and fresh cached actual separate", () => Sync(() =>
         {
@@ -77,18 +76,19 @@ internal static partial class Program
         }));
         await Run("actual Monitor cancel NG and error records join common log without head/sensor mixup", () => Sync(() =>
         {
-            var config = SharedLogConfig ?? throw new Exception("Shared actual service log fixture missing"); var path = CPowerUnifiedLogFile.Append(config, LogReport("COMMON_WITH_MONITOR"));
+            var config = SharedLogConfig ?? throw new Exception("Shared actual service log fixture missing"); var path = SaveShared(LogReport("COMMON_WITH_MONITOR"));
             var states = new[] { "STOPPED", "WARN", "ERROR" }; var runIds = new HashSet<string>();
             for (var index = 0; index < states.Length; index++)
             {
                 var log = new CMenuMonitor.SyntheticMonitorLog(head: index + 2, sensor: 7 - index);
                 log.SelectAndLog(1, []); log.Record(1, 55, .6, new[] { .5, .7 }, CMenuMonitor.SyntheticSnapshot(inPosition: false));
                 var report = log.Finish(states[index]); runIds.Add(report.Snapshot.RunId);
-                Check(CPowerTableFile.SaveReport(config, report) == path, "Monitor selected separate file");
+                Check(SaveShared(report) == path, "Monitor selected separate file");
             }
-            var rows = ReadUnified(path); var results = rows.Where(row => row["RecordKind"] == "RESULT" && row["Source"] == "MONITOR_POWER_TUNE" && runIds.Contains(row["RunId"])).ToArray();
-            Check(results.Length == 3 && results.Select(row => row["HeadState"]).ToHashSet().SetEquals(["STOPPED", "NG", "ERROR"]), "Monitor terminal outcomes omitted/misclassified");
-            foreach (var row in results) { Check(row["Actual_ATT_deg"] == "" && row["Requested_ATT_deg"] == "55", "Monitor requested value filled missing actual"); Check(int.Parse(row["Head"], CultureInfo.InvariantCulture) + int.Parse(row["Sensor"], CultureInfo.InvariantCulture) == 9, "Monitor Head/sensor identities crossed"); }
+            var rows = ReadCompact(path); var results = rows.Where(row => row.Label == "결과" && runIds.Select(IndependentTag).Contains(row.Tag)).ToArray();
+            Check(results.Length == 3 && new[] { "STOPPED", "NG", "ERROR" }.All(state => results.Any(row => row.Body.StartsWith(state, StringComparison.Ordinal))), "Monitor terminal outcomes omitted/misclassified");
+            foreach (var row in results) Check(row.Body.Contains("요청55°") && row.Body.Contains("관측미확인") && !row.Body.Contains("관측55"), "Monitor request filled missing observation");
+            foreach (var id in runIds) Check(rows.Any(row => row.Tag == IndependentTag(id) && row.Label == "경로" && row.Body.Contains("MONITOR_POWER_TUNE")), "Monitor route context missing");
             Evidence.Add(new { caseName = "actual-monitor-shared-output", synthetic = true, unifiedLog = path });
         }));
         await Run("Monitor observer next candidates equal projected control on 128 histories", () => Sync(() =>

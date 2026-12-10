@@ -109,6 +109,21 @@ internal static partial class Program
             var head = (await Measure("cleanup-failure", [Target()], session, table)).Heads.Single();
             Check(head.State == "ERROR" && table.Saved.IsEmpty && head.Message.Contains("종료"), "Cleanup failure still saved/passed");
         });
+        await Run("actual service retains distinct sensor and later Finish error traces", async () =>
+        {
+            var session = new SyntheticSession((head, angle) => 0) { FailFinish = true, ReadOverride = (target, token) => throw new IOException("SENSOR_FIRST_CAUSE") };
+            var table = new RecordingTable(); var head = (await Measure("sensor-and-finish-failure", [Target()], session, table)).Heads.Single();
+            var causes = head.Trace.Where(trace => trace.Event == "HEAD_ERROR").Select(trace => trace.Detail).ToArray();
+            Check(head.State == "ERROR" && table.Saved.IsEmpty && causes.Any(cause => cause.Contains("SENSOR_FIRST_CAUSE")) && causes.Any(cause => cause.Contains("synthetic cleanup failure")), "Service lost distinct error boundary evidence");
+        });
+        await Run("actual service separates last measured angle from later position before read failure", async () =>
+        {
+            var reads = 0; var session = new SyntheticSession((head, angle) => angle * .02, 10)
+            { ReadOverride = (target, token) => ++reads == 1 ? Task.FromResult(.2) : throw new IOException("SECOND_SENSOR_READ_FAILED") };
+            var table = new RecordingTable(); var head = (await Measure("moved-then-read-failure", [Target()], session, table)).Heads.Single();
+            Check(head.State == "ERROR" && head.Samples.Count == 1 && table.Saved.IsEmpty, "Read-after-move failure fixture wrong");
+            Near(head.Samples[0].Angle, 10, "Last measured angle"); Near(head.Samples[0].Power, .2, "Last measured W"); Near(head.Angle!.Value, 20, "Latest position after failed next read");
+        });
         await Run("table write failure is separate from target reach", async () =>
         {
             var session = new SyntheticSession((head, angle) => 1); var table = new RecordingTable() { FailSave = true };

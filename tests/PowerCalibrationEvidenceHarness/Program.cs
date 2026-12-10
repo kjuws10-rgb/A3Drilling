@@ -16,6 +16,11 @@ internal static partial class Program
     private static int _assertions;
     private static int _nativeLoadAttempts;
     private static string? SharedLogConfig;
+    private static readonly List<ST_POWER_MEASURE_REPORT> SharedReports = [];
+    private static string SaveShared(ST_POWER_MEASURE_REPORT report)
+    {
+        SharedReports.Add(report); return CPowerTableFile.SaveReport(SharedLogConfig ?? throw new Exception("Shared fixture missing"), report);
+    }
     internal static string DirectoryPath([CallerFilePath] string file = "") => Path.GetDirectoryName(file)!;
     internal static string Artifacts => Path.Combine(DirectoryPath(), "artifacts");
     internal static void Check(bool value, string message) { Interlocked.Increment(ref _assertions); if (!value) throw new Exception(message); }
@@ -55,9 +60,10 @@ internal static partial class Program
         await TraceCases();
         await UnifiedLogCases();
         await MonitorCases();
+        await ComparisonCases();
         await Run("compiler PDB matches linked production source SHA256", () => Sync(() =>
         {
-            var expected = new HashSet<string>(["CPowerMeasureService.cs", "CPowerMeasureEvidence.cs", "CPowerMeasureReport.cs", "CPowerTableFile.cs", "CPowerUnifiedLogFile.cs", "CCsvParser.cs", "LegacyPowerCorrection.g.cs", "CMenuMonitor.PowerLogging.cs", "MonitorPureProjection.g.cs"]);
+            var expected = new HashSet<string>(["CPowerMeasureService.cs", "CPowerMeasureEvidence.cs", "CPowerMeasureReport.cs", "CPowerTableFile.cs", "CPowerUnifiedLogFile.cs", "CCsvParser.cs", "LegacyPowerCorrection.g.cs", "CMenuMonitor.PowerLogging.cs", "MonitorPureProjection.g.cs", "LegacyVerboseWriter.g.cs"]);
             using var stream = File.OpenRead(Path.ChangeExtension(typeof(Program).Assembly.Location, ".pdb"));
             using var provider = MetadataReaderProvider.FromPortablePdbStream(stream); var reader = provider.GetMetadataReader();
             foreach (var handle in reader.Documents)
@@ -72,11 +78,11 @@ internal static partial class Program
         }));
         await Run("no native-library import was attempted", () => Sync(() => Check(_nativeLoadAttempts == 0, "Native import attempted")));
         var failed = Results.Count(x => !JsonSerializer.SerializeToElement(x).GetProperty("passed").GetBoolean());
-        var report = new { schemaVersion = "a3-power-text-log-harness/1", workVersion = "12.9.2", passed = failed == 0, testsRun = Results.Count, failed, assertions = _assertions,
-            syntheticOnly = true, format = "TextLog/1", textFormatHeader = CPowerUnifiedLogFile.FormatHeader,
-            fieldNames = CPowerUnifiedLogFile.FieldNames, evidenceFields = CPowerMeasureEvidence.FieldNames.Count, unifiedLogFields = CPowerUnifiedLogFile.FieldNames.Count, legacyParityHistories = 131,
+        var report = new { schemaVersion = "a3-power-compact-log-harness/1", workVersion = "12.11.0", passed = failed == 0, testsRun = Results.Count, failed, assertions = _assertions,
+            syntheticOnly = true, format = "CompactLog/1", textFormatHeader = CPowerUnifiedLogFile.FormatHeader,
+            maxNewLineUtf16 = CPowerUnifiedLogFile.MaxLineLength, memoryEvidenceFields = CPowerMeasureEvidence.FieldNames.Count, legacyParityHistories = 131,
             equipmentExecution = "not_run", networkCommunication = "not_run", vendorLoadAttempts = _nativeLoadAttempts,
-            scope = "Actual power service/evidence/report/text-log writer/table/parser and Monitor observer linked; independent NVP+JSON-string decoding. Pure Monitor math/DTO projection matches baseline9864 and common correction matches c8 on131 histories. Synthetic sessions/files/cached observations and managed append children only; no WPF/device Run/hardware acceptance claim.",
+            scope = "Actual service/memory evidence/report/compact writer/table/parser and Monitor observer linked. Compact output is a rounded summary, not raw/NVP reconstruction. Common math131 and Monitor math128 histories preserved. Synthetic sessions/files/cached observations/append children; no WPF/device Run/hardware acceptance claim.",
             compiledSources = CompiledSources, results = Results };
         var jsonOptions = new JsonSerializerOptions { WriteIndented = true };
         File.WriteAllText(Path.Combine(Artifacts, "synthetic-measurements.json"), JsonSerializer.Serialize(Evidence, jsonOptions) + "\n");
