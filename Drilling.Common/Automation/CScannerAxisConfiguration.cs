@@ -5,6 +5,29 @@ namespace Drilling.Common.Automation;
 // One configuration mapping for background alarm checks and all scanner status displays.
 public static class CScannerAxisConfiguration
 {
+    public static string ControllerAxisMismatchTitle(int automationNo) =>
+        $"컨트롤러 {automationNo + 1}: A1Studio와 Setting 내 축 이름 불일치";
+
+    internal static string? GetControllerAxisMismatch(IReadOnlyList<ST_SYSTEM_PARAMETER> settings,
+        int automationNo, IReadOnlyList<string> controllerAxes)
+    {
+        var actual = controllerAxes.ToHashSet(StringComparer.Ordinal);
+        var mismatches = BuildEnabledHeadNumbers(settings)
+            .SelectMany(headNo => BuildAxisDefinitions(settings, headNo))
+            .Where(axis => axis.IsUsed && axis.AutomationNo == automationNo)
+            .Where(axis => axis.ConfigurationError.Length != 0 || !actual.Contains(axis.AxisReference))
+            .Select(axis => axis.ConfigurationError.Length != 0
+                ? axis.ConfigurationError
+                : $"H{axis.HeadNo:00} {axis.AxisName}: {axis.AxisReference}")
+            .ToArray();
+        if (mismatches.Length == 0)
+            return null;
+
+        var actualNames = actual.Count == 0 ? "없음" : string.Join(", ", actual.Order(StringComparer.Ordinal));
+        return $"{ControllerAxisMismatchTitle(automationNo)}\n\n"
+            + $"Setting 축 확인:\n{string.Join("\n", mismatches)}\n\nA1Studio 축 목록: {actualNames}";
+    }
+
     public static IReadOnlyList<ST_SCANNER_AXIS_SETTING> BuildAxisDefinitions(IReadOnlyList<ST_SYSTEM_PARAMETER> settings, int headNo)
     {
         var normalizedHeadNo = NormalizeHeadNo(headNo);

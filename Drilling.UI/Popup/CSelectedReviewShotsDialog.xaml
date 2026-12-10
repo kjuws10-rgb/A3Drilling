@@ -17,7 +17,7 @@
                 <RowDefinition Height="*" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
-            <TextBlock Text="Cur Selected Shot" FontSize="24" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding Title, RelativeSource={RelativeSource AncestorType=Window}}" FontSize="24" FontWeight="SemiBold" />
             <TextBlock x:Name="SummaryText" Grid.Row="1" Margin="0,6,0,16"
                        FontSize="14" Foreground="{DynamicResource TextMutedBrush}" />
             <Grid Grid.Row="2">
@@ -81,7 +81,7 @@
                     </DataGrid.GroupStyle>
                     <DataGrid.Columns>
                         <DataGridTextColumn Header="Head" Binding="{Binding Head}" Width="*" ElementStyle="{StaticResource CellText}" />
-                        <DataGridTextColumn Header="Cell" Binding="{Binding Cell}" Width="*" ElementStyle="{StaticResource CellText}" />
+                        <DataGridTextColumn x:Name="CellColumn" Header="Cell" Binding="{Binding Cell}" Width="*" ElementStyle="{StaticResource CellText}" />
                         <DataGridTextColumn Header="Shot" Binding="{Binding ShotName}" Width="1.5*" ElementStyle="{StaticResource CellText}" />
                     </DataGrid.Columns>
                 </DataGrid>

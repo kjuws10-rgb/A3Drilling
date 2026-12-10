@@ -9,6 +9,7 @@ internal sealed class CSocketServerComm(ST_INTERFACE_DATA data, ST_INTERFACE_CON
 {
     private const int MaxMessageLength = 8192;
     private readonly ConcurrentDictionary<int, TcpClient> _clients = new();
+    internal bool HasConnectedClient => !_clients.IsEmpty;
     private readonly ConcurrentDictionary<int, Task> _clientTasks = new();
     private readonly SemaphoreSlim _serverLock = new(1, 1);
     private TcpListener? _listener;

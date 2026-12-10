@@ -171,9 +171,10 @@ namespace Drilling.Common.Managers
             await interfaceManager.Reload(interfaces, reconnect: true, cancellationToken);
         }
 
-        public Task ConnectInterface(EN_EQP_MODULE module, int number, CancellationToken cancellationToken = default)
+        public async Task<ST_INTERFACE_COMM_STATUS> ConnectInterface(EN_EQP_MODULE module, int number, CancellationToken cancellationToken = default)
         {
-            return interfaceManager.Connect(module, number, cancellationToken: cancellationToken);
+            await interfaceManager.Connect(module, number, cancellationToken: cancellationToken);
+            return interfaceManager.GetInterfaceCommunicationList(module).Single(status => status.Number == number);
         }
 
         public Task<ST_INTERFACE_CONNECT_RESULT> ConnectOfflineInterfaces(IProgress<ST_INTERFACE_CONNECT_PROGRESS> progress, CancellationToken stopAfterCurrent)

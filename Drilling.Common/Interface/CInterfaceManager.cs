@@ -21,6 +21,7 @@
         private Func<IReadOnlyList<ST_SYSTEM_PARAMETER>>? _attenuatorLimitSettings;
         private Func<int>? _visionLineCapacity;
         private Action<CVisionLineCountExceededException>? _visionCountLimitAlarm;
+        private Func<int, IReadOnlyList<string>, string?>? _automationAxisValidator;
         private readonly ConcurrentDictionary<string, CInterfaceDevice> _devices = new(StringComparer.OrdinalIgnoreCase);
         private readonly CLogManager? _logManager;
         private readonly CBETFileBase? _betFile;
@@ -94,6 +95,13 @@
             _visionCountLimitAlarm = reportCountAlarm;
             foreach (var device in _devices.Values)
                 device.ConfigureVisionLineProtocol(capacity);
+        }
+
+        internal void ConfigureAutomationAxisValidation(Func<int, IReadOnlyList<string>, string?> validator)
+        {
+            _automationAxisValidator = validator;
+            foreach (var device in _devices.Values)
+                device.ConfigureAutomationAxisValidation(validator);
         }
 
         public bool IsSimulation
@@ -172,6 +180,8 @@
             var device = new CInterfaceDevice(data, _simulationMode ?? data.IsSimulation);
             if (_visionLineCapacity is not null)
                 device.ConfigureVisionLineProtocol(_visionLineCapacity);
+            if (_automationAxisValidator is not null)
+                device.ConfigureAutomationAxisValidation(_automationAxisValidator);
             if (data.Device == EN_EQP_MODULE.Melsec)
             {
                 device.EnableExternalCommunication();
@@ -2989,7 +2999,7 @@
         DateTimeOffset? LastChangedAt
     )
     {
-        /// <summary>Vision server peer state; null for simulation and other transports.</summary>
+        /// <summary>TCP server peer state; null for simulation and other transports.</summary>
         public bool? IsClientConnected { get; init; }
         public string ConnectionText => ConnectionState switch
         {
@@ -3085,6 +3095,12 @@
                 vision.LineCapacityProvider = capacity;
         }
 
+        internal void ConfigureAutomationAxisValidation(Func<int, IReadOnlyList<string>, string?> validator)
+        {
+            if (_comm is CAutomation1Comm automation)
+                automation.AxisValidator = validator;
+        }
+
         public EN_COMM_STATE ConnectionState
         {
             get
@@ -3136,7 +3152,12 @@
                 _simulationMode ? _simulationLastChangedAt : _comm.LastChangedAt
             )
             {
-                IsClientConnected = !_simulationMode && _comm is CVisionComm vision ? vision.HasConnectedClient : null
+                IsClientConnected = _simulationMode ? null : _comm switch
+                {
+                    CVisionComm vision => vision.HasConnectedClient,
+                    CSocketServerComm server => server.HasConnectedClient,
+                    _ => null
+                }
             };
         }
 

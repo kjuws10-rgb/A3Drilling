@@ -34,7 +34,7 @@ public sealed partial class CMenuReview
     public Task<IReadOnlyDictionary<CSampleReviewPointId, CManualInspectionUiOffset>> CalculateSampleOffsetPreviewAsync(
         CSampleReviewResultFrame frame, ENSampleOffsetMethod method, CancellationToken token)
     {
-        if (method != ENSampleOffsetMethod.Direct && method != frame.NativeOffsetMethod)
+        if (method != frame.NativeOffsetMethod)
             throw new InvalidOperationException("이 검사 결과에서 사용할 수 없는 계산 방식입니다.");
         if (_lastAllPlan is not { } plan || !frame.RecipeId.Equals(plan.RecipeId, StringComparison.OrdinalIgnoreCase)
             || !frame.RecipeId.Equals(_selectedRecipeIdProvider(), StringComparison.OrdinalIgnoreCase))
@@ -54,7 +54,7 @@ public sealed partial class CMenuReview
             }
 
             if (method == ENSampleOffsetMethod.Fine && measured.Count != frame.Shots.Count)
-                throw new InvalidOperationException("FINE 보간은 유효한 OK 결과만 있을 때 가능합니다. 결과를 수정하거나 1:1을 선택해 주세요.");
+                throw new InvalidOperationException("FINE 보간은 유효한 OK 결과만 있을 때 가능합니다. 검사 결과를 확인하고 수정하거나 재검사해 주세요.");
             if (measured.Count == 0) throw new InvalidOperationException("Offset을 계산할 OK SHOT이 없습니다.");
 
             IEnumerable<ST_FINE_OFFSET_DELTA> deltas;
@@ -70,7 +70,7 @@ public sealed partial class CMenuReview
                 };
                 if (measured.GroupBy(point => (point.HeadNo, scope == EN_REVIEW_CORRECTION_SCOPE.HeadCell ? point.CellNo : 0))
                     .Any(group => group.Count() > 1))
-                    throw new InvalidDataException("ROUGH 적용 범위에 기준 SHOT이 여러 개 있습니다. 1:1을 선택해 주세요.");
+                    throw new InvalidDataException("ROUGH 적용 범위에 기준 SHOT이 여러 개 있습니다. 검사 결과와 HEAD/CELL 기준을 확인해 주세요.");
                 var rough = plan with { CorrectionPlan = new(EN_REVIEW_CORRECTION_RULE.Rough, scope, targets) };
                 deltas = CReviewManager.ProjectCorrectionRows(rough, measured)
                     .Select(point => new ST_FINE_OFFSET_DELTA(point, point.ErrorX, point.ErrorY));
@@ -91,6 +91,7 @@ public sealed partial class CMenuReview
         if (points.Count == 0)
             throw new ArgumentException("결과값을 수정할 SHOT을 선택해 주세요.", nameof(points));
         var (source, rows, loaded) = await ReadSampleResult(frame.FilePath, frame.RecipeId, frame.RunId);
+        RequireDirectlyInspectedShots(loaded, points);
         var parameters = SampleResultCoordinateParameters(_lastRecipe!);
         var stageY = yMm * CScannerAxisTransform.ReadStageDirection(parameters);
         var updates = points.Distinct().Select(point =>
@@ -112,6 +113,7 @@ public sealed partial class CMenuReview
             throw new ArgumentException("OK 또는 NG를 선택해 주세요.", nameof(judge));
         var (source, rows, loaded) = await ReadSampleResult(frame.FilePath, frame.RecipeId, frame.RunId);
         var updates = new List<ST_REVIEW_RESULT_JUDGE_UPDATE>();
+        RequireDirectlyInspectedShots(loaded, points);
         foreach (var point in points.Distinct())
         {
             if (!rows.TryGetValue(point, out var row))
@@ -134,6 +136,7 @@ public sealed partial class CMenuReview
         if (!Enum.IsDefined(axes))
             throw new ArgumentOutOfRangeException(nameof(axes));
         var (source, rows, loaded) = await ReadSampleResult(frame.FilePath, frame.RecipeId, frame.RunId);
+        RequireDirectlyInspectedShots(loaded, targets.Append(reference));
         if (!rows.TryGetValue(reference, out var referenceRow)
             || loaded.Shots.GetValueOrDefault(reference) is not { XUm: double x, YUm: double y }
             || !double.IsFinite(x) || !double.IsFinite(y))
@@ -145,11 +148,11 @@ public sealed partial class CMenuReview
             var measurement = loaded.Shots.GetValueOrDefault(target);
             if (axes == ENSampleResultCopyAxes.X && !CManualInspectionUiPoint.Finite(measurement?.YUm)
                 || axes == ENSampleResultCopyAxes.Y && !CManualInspectionUiPoint.Finite(measurement?.XUm))
-                throw new InvalidOperationException("유지할 축의 값이 없는 SHOT에는 X/Y값 복사를 사용해 주세요.");
+                throw new InvalidOperationException("유지할 축의 값이 없는 SHOT에는 X/Y/결과값 복사를 사용해 주세요.");
             return new ST_REVIEW_RESULT_EDIT_UPDATE(row.CellNo, row.ShotKey, row.ShotName, loaded.GetShotBeam(target),
                 axes == ENSampleResultCopyAxes.Y ? row.ErrorX : referenceRow.ErrorX,
                 axes == ENSampleResultCopyAxes.X ? row.ErrorY : referenceRow.ErrorY,
-                row.Judge);
+                axes == ENSampleResultCopyAxes.XY ? referenceRow.Judge : row.Judge);
         }).ToArray();
         if (updates.Length == 0)
             throw new InvalidOperationException("기준 SHOT 외에 복사할 SHOT을 선택해 주세요.");
@@ -165,11 +168,23 @@ public sealed partial class CMenuReview
         CSampleReviewResultFrame frame, IReadOnlyCollection<CSampleReviewPointId> points)
         => RunSampleResultMotionAsync(frame, points, moveOnly: false);
 
-    private async Task<CSampleReviewResultFrame?> RunSampleResultMotionAsync(
+    public Task<CSampleReviewResultFrame?> FindSampleResultMarkAsync(CSampleReviewResultFrame frame, CSampleReviewPointId point)
+        => RunSampleResultInspectionAsync(frame, [point], EN_ONE_SHOT_ACTION.Inspection);
+
+    private Task<CSampleReviewResultFrame?> RunSampleResultMotionAsync(
         CSampleReviewResultFrame frame, IReadOnlyCollection<CSampleReviewPointId> points, bool moveOnly,
+        Func<bool, string, int, int?>? showBeamChoice = null)
+        => RunSampleResultInspectionAsync(frame, points,
+            moveOnly ? EN_ONE_SHOT_ACTION.Move : EN_ONE_SHOT_ACTION.MoveAndInspection, showBeamChoice);
+
+    private async Task<CSampleReviewResultFrame?> RunSampleResultInspectionAsync(
+        CSampleReviewResultFrame frame, IReadOnlyCollection<CSampleReviewPointId> points, EN_ONE_SHOT_ACTION action,
         Func<bool, string, int, int?>? showBeamChoice = null)
     {
         if (points.Count == 0) return null;
+        RequireDirectlyInspectedShots(frame, points);
+        var moveOnly = action == EN_ONE_SHOT_ACTION.Move;
+        var findMark = action == EN_ONE_SHOT_ACTION.Inspection;
         if (moveOnly && points.Count != 1)
             throw new InvalidOperationException("이동만 하려면 SHOT 하나를 선택해 주세요.");
         if (!CanStartSampleReview()) return null;
@@ -177,20 +192,25 @@ public sealed partial class CMenuReview
         if (currentRecipe is null || !frame.RecipeId.Equals(currentRecipe.Id, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("현재 Recipe를 먼저 불러와 주세요.");
         var maxBeamNo = GetSampleResultMaxBeam(currentRecipe);
-        var originalBeams = string.Join(", ", points.Select(frame.GetShotBeam).Distinct().Order());
-        var message = moveOnly
-            ? $"선택한 SHOT으로 이동합니다. Beam {originalBeams} 기준이며 검사 결과는 바뀌지 않습니다."
-            : $"선택한 {points.Count:N0}개 SHOT을 PtoP로 재검사합니다. 기존 Beam: {originalBeams}\n원본은 보존하고 재검사한 SHOT만 새 결과에 반영합니다.";
-        showBeamChoice ??= (move, text, maximum) => move
-            ? CRecipeConfirmDialog.ShowConfirmation("이동만", text, "이동") ? 0 : null
-            : CRecipeConfirmDialog.ShowReinspectionBeamChoice(text, maximum);
-        if (showBeamChoice(moveOnly, message, maxBeamNo) is not int selectedBeam) return null;
-        if (!CanStartSampleReview()) return null;
+        var selectedBeam = 0;
+        if (!findMark)
+        {
+            var originalBeams = string.Join(", ", points.Select(frame.GetShotBeam).Distinct().Order());
+            var message = moveOnly
+                ? $"선택한 SHOT으로 이동합니다. Beam {originalBeams} 기준이며 검사 결과는 바뀌지 않습니다."
+                : $"선택한 {points.Count:N0}개 SHOT을 PtoP로 재검사합니다. 기존 Beam: {originalBeams}\n원본은 보존하고 재검사한 SHOT만 새 결과에 반영합니다.";
+            showBeamChoice ??= (move, text, maximum) => move
+                ? CRecipeConfirmDialog.ShowConfirmation("이동만", text, "이동") ? 0 : null
+                : CRecipeConfirmDialog.ShowReinspectionBeamChoice(text, maximum);
+            if (showBeamChoice(moveOnly, message, maxBeamNo) is not int beam || !CanStartSampleReview()) return null;
+            selectedBeam = beam;
+        }
+        var operation = findMark ? "Find Mark" : moveOnly ? "이동만" : "이동 후 검사";
 
         using var cancellation = new CancellationTokenSource();
         _sampleReviewCancellation = cancellation;
         var token = cancellation.Token;
-        var progress = new CSampleResultMotionProgress(moveOnly ? "이동만" : "이동 후 검사", "준비 중",
+        var progress = new CSampleResultMotionProgress(operation, "준비 중",
             points.Select(point => new CSampleInspectionShot(point.CellNo, point.ShotNo)).Distinct().ToArray());
         Volatile.Write(ref _sampleResultMotion, progress);
         try
@@ -198,6 +218,7 @@ public sealed partial class CMenuReview
             NotifySampleReviewStateChanged();
             await Dispatcher.Yield(DispatcherPriority.Background);
             var (source, rows, loaded) = await ReadSampleResult(frame.FilePath, frame.RecipeId, frame.RunId, token);
+            RequireDirectlyInspectedShots(loaded, points);
             var store = SampleResultFile!;
             var modes = _reviewManager.ReadReviewSimulationModes();
 
@@ -228,26 +249,29 @@ public sealed partial class CMenuReview
             }, token);
             if (!frame.RecipeId.Equals(_selectedRecipeIdProvider(), StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Recipe가 변경되었습니다.");
-            if (!CheckOperationAlarm(moveOnly ? "SAMPLE MOVE" : "SAMPLE REINSPECTION")) return null;
+            if (!CheckOperationAlarm(findMark ? "FIND MARK SINGLE" : moveOnly ? "SAMPLE MOVE" : "SAMPLE REINSPECTION")) return null;
 
             var updates = new List<ST_REVIEW_REINSPECTION_UPDATE>(targets.Length);
+            var liveShots = new Dictionary<CSampleReviewPointId, CSampleReviewMeasurement?>(loaded.Shots);
+            var displayParameters = SampleResultCoordinateParameters(recipe);
             _sampleReviewPreviousPlan = _reviewManager.CurrentPlan;
-            _sampleReviewSubmitted = true;
+            // Inspection-only can be cancelled without issuing a Stage STOP.
+            _sampleReviewSubmitted = !findMark;
             foreach (var (plan, point, row, sourceBeam) in targets)
             {
                 token.ThrowIfCancellationRequested();
                 if (!frame.RecipeId.Equals(_selectedRecipeIdProvider(), StringComparison.OrdinalIgnoreCase)
                     || _reviewManager.ReadReviewSimulationModes() != modes)
                     throw new InvalidOperationException("이동·검사 중 Recipe 또는 장치 모드가 변경되었습니다.");
-                var shotProgress = progress with
+                var shotProgress = (SampleResultMotion ?? progress) with
                 {
-                    Step = "이동 중",
+                    Step = findMark ? "Vision 응답 대기 중" : "이동 중",
                     ActiveShot = new(point.CellNo, point.ShotNo),
                     BeamNo = point.BeamNo
                 };
                 Volatile.Write(ref _sampleResultMotion, shotProgress);
                 var measured = await Task.Run(() => _reviewManager.ExecuteOneShot(plan with { Points = [point] },
-                    point, moveOnly ? EN_ONE_SHOT_ACTION.Move : EN_ONE_SHOT_ACTION.MoveAndInspection,
+                    point, action,
                     EN_ONE_SHOT_METHOD.MarkFindSingle,
                     step => Volatile.Write(ref _sampleResultMotion, shotProgress with { Step = step }),
                     token, saveResult: false), token);
@@ -268,18 +292,57 @@ public sealed partial class CMenuReview
                     IsStageSimulation = measured.IsStageSimulation,
                     IsVisionSimulation = measured.IsVisionSimulation
                 });
+                // Reject a single-shot NG before it can reach the live map or interpolation.
+                if (findMark && !string.Equals(result.Judge, "OK", StringComparison.OrdinalIgnoreCase))
+                    break;
+
+                double? x = null, y = null;
+                if (HasReviewLevelResult(result))
+                {
+                    var offset = CManualInspectionCoordinateBridge.FromStage(
+                        converted.X, converted.Y, displayParameters, point.HeadNo);
+                    if (offset.IsFinite) { x = offset.XUm; y = offset.YUm; }
+                }
+                liveShots[new(point.CellNo, point.ShotNo, point.HeadNo)] = new(result.Judge, x, y)
+                {
+                    BeamNo = point.BeamNo,
+                    IsDirectlyInspected = true
+                };
+                Volatile.Write(ref _sampleResultMotion, (SampleResultMotion ?? shotProgress) with
+                {
+                    DisplayResult = loaded with { Shots = new Dictionary<CSampleReviewPointId, CSampleReviewMeasurement?>(liveShots) }
+                });
+                SampleReviewResultsChanged?.Invoke(this, EventArgs.Empty);
+                await Dispatcher.Yield(DispatcherPriority.Background);
             }
             token.ThrowIfCancellationRequested();
             _sampleReviewFinishing = true;
+            var rejected = updates.Where(update => !string.Equals(update.Judge, "OK", StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (rejected.Length > 0)
+            {
+                var shotList = string.Join("\n", rejected.Select(update =>
+                    $"CELL {update.CellNo:00} / {update.ShotName} / BEAM {update.BeamNo:00} · {update.Judge}"));
+                throw new InvalidOperationException(
+                    $"재검사 결과 중 NG 또는 비정상 판정이 {rejected.Length}개 있습니다.\n\n{shotList}\n\n이번 재검사 결과 전체를 반영하지 않습니다.\n정상 SHOT을 포함한 모든 검사 결과와 OFFSET은 재검사 전 상태로 유지됩니다.");
+            }
             Volatile.Write(ref _sampleResultMotion, (SampleResultMotion ?? progress) with { Step = "결과 저장 중" });
             NotifySampleReviewStateChanged();
             var path = await Task.Run(() => store.SaveReinspectionRevision(source, updates, DateTimeOffset.Now));
-            _statusReporter($"SAMPLE 재검사 결과 저장: {path}");
-            return await OpenSampleResultAsync(path, frame.RecipeId, frame.RunId);
+            CSampleReviewResultFrame revised;
+            try
+            {
+                revised = await OpenSampleResultAsync(path, frame.RecipeId, frame.RunId);
+            }
+            catch (Exception error)
+            {
+                throw new CSampleReinspectionReloadException(path, error);
+            }
+            _statusReporter($"SAMPLE {operation} 결과 저장: {path}");
+            return revised;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            _statusReporter(moveOnly ? "SAMPLE 이동을 중지했습니다." : "SAMPLE 재검사를 중지했습니다.");
+            _statusReporter($"SAMPLE {operation} 작업을 중지했습니다.");
             return null;
         }
         finally
@@ -288,9 +351,17 @@ public sealed partial class CMenuReview
             _sampleReviewFinishing = false;
             _sampleReviewPreviousPlan = null;
             _sampleReviewCancellation = null;
+            var hadDisplayResult = SampleResultMotion?.DisplayResult is not null;
             Volatile.Write(ref _sampleResultMotion, null);
             NotifySampleReviewStateChanged();
+            if (hadDisplayResult) SampleReviewResultsChanged?.Invoke(this, EventArgs.Empty);
         }
+    }
+
+    private static void RequireDirectlyInspectedShots(CSampleReviewResultFrame frame, IEnumerable<CSampleReviewPointId> points)
+    {
+        if (points.Any(point => frame.Shots.GetValueOrDefault(point) is not { IsDirectlyInspected: true }))
+            throw new InvalidOperationException("직접 검사한 SHOT만 결과 작업을 수행할 수 있습니다. 계산으로 산출된 SHOT은 작업할 수 없습니다.");
     }
 
     private static int GetSampleResultMaxBeam(ST_RECIPE_DEFINITION recipe)
@@ -339,7 +410,12 @@ public sealed partial class CMenuReview
                 var id = new CSampleReviewPointId(point.CellNo, point.ShotNo, point.HeadNo);
                 if (!rows.TryAdd(id, row))
                     throw new InvalidDataException($"CELL {row.CellNo} / {row.ShotName} 결과가 중복됩니다. 같은 SHOT의 여러 Beam 결과는 INSPECTION에서 확인해 주세요.");
-                values.Add(id, new(row.Judge, x, y) { BeamNo = row.BeamNo > 0 ? row.BeamNo : source.BeamNo });
+                values.Add(id, new(row.Judge, x, y)
+                {
+                    BeamNo = row.BeamNo > 0 ? row.BeamNo : source.BeamNo,
+                    // Legacy result files have no source column; calculated/retained rows are not new inspections.
+                    IsDirectlyInspected = row.ResultSource is "" or "MEASURED" or "EDITED" or "MANUAL" or "ERROR"
+                });
             }
             if (values.Count == 0) throw new InvalidDataException("표시할 검사 결과가 없습니다.");
             var beams = values.Values.OfType<CSampleReviewMeasurement>().Select(value => value.BeamNo).Distinct().Order().ToArray();

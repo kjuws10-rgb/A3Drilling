@@ -100,6 +100,8 @@ public sealed class CManager
             $"Initialized {simulatedScanners} simulated scanner(s): Laser ON / Shutter OPEN / Gate ON.");
         _interfaceManager.ConfigureVisionLineProtocol(_settingManager.GetVisionMaxHoleCountPerLine,
             _ => _alarmManager.SetAlarm("VISION_LINE_HOLE_COUNT_EXCEEDED"));
+        _interfaceManager.ConfigureAutomationAxisValidation((number, axes) =>
+            CScannerAxisConfiguration.GetControllerAxisMismatch(_settingManager.LoadSection(EN_SETTING_TAB.Option), number, axes));
         _interfaceManager.ConfigureAttenuatorSoftwareLimits(() => _settingManager.LoadSection(EN_SETTING_TAB.Option));
         AddStartupStep("Load Setting Cache", EN_MANAGER_STARTUP_RESULT.Ready, "Setting sections loaded to memory cache.");
         _automationManager = new CAutomationManager(_interfaceManager, _settingManager, GetProjectRoot(), GetScriptDirectory());

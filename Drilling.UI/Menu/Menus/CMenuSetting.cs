@@ -5,6 +5,7 @@ using Drilling.Common.Managers;
 using Drilling.Common.Interface;
 using Drilling.Common.Motion;
 using Drilling.Common.Alarm;
+using Drilling.Common.Automation;
 using Drilling.Common.InterLock;
 using Drilling.Common.Station;
 using Drilling.Common.Review;
@@ -346,14 +347,27 @@ public sealed class CMenuSetting : CMenuBase
 
         try
         {
-            await _settingManager.ConnectInterface(
+            var status = await _settingManager.ConnectInterface(
                 ParseDevice(row.Device),
                 ReadInt(row.Number, row.NickName, "NUMBER"));
+            if (status.Module == EN_EQP_MODULE.Automation1 && status.ConnectionState == EN_COMM_STATE.Offline)
+            {
+                var mismatchTitle = CScannerAxisConfiguration.ControllerAxisMismatchTitle(status.Number);
+                var title = status.LastError.StartsWith(mismatchTitle + "\n", StringComparison.Ordinal)
+                    ? mismatchTitle : $"컨트롤러 {status.Number + 1}: Automation1 연결 실패";
+                var detail = title == mismatchTitle ? status.LastError[title.Length..].TrimStart() : status.LastError;
+                _setStatusMessage(title);
+                _refreshShellStatus();
+                CRecipeConfirmDialog.ShowWarning(title, string.IsNullOrWhiteSpace(detail) ? "Automation1이 연결되어 있지 않습니다." : detail);
+                return;
+            }
+
             _setStatusMessage($"{InterfaceRowLabel(row)} connect command sent.");
         }
-        catch (Exception exception)when (exception is InvalidOperationException or InvalidDataException or KeyNotFoundException or IOException)
+        catch (Exception exception)when (exception is InvalidOperationException or InvalidDataException or KeyNotFoundException or IOException or TimeoutException)
         {
             _setStatusMessage($"Connect blocked. {exception.Message}");
+            CRecipeConfirmDialog.ShowWarning("인터페이스 연결 실패", exception.Message);
             return;
         }
 

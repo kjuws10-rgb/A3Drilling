@@ -73,7 +73,7 @@ public partial class CManualInspectionSampleView : UserControl
     private bool _updating;
     private bool _resultDispersion;
     private bool _offsetDispersion;
-    private bool _offsetCollapsed;
+    private bool _offsetCollapsed = true;
     private string _levelLegendSignature = "";
     private IReadOnlyList<CManualInspectionUiPoint>? _offsetScatterSource;
     private IReadOnlyList<CManualInspectionUiPoint> _offsetScatterPoints = [];
@@ -103,6 +103,7 @@ public partial class CManualInspectionSampleView : UserControl
     private InspectionProjection? _resultPointProjection;
     private CManualInspectionUiPoint[] _filteredResultPointCache = [];
     private IReadOnlyList<CManualInspectionUiPoint> _renderedResultPoints = [];
+    private IReadOnlyList<CManualInspectionUiPoint> _resultLayoutPoints = [];
     private IReadOnlyList<CManualInspectionUiPoint> _renderedOffsetPoints = [];
     private CManualInspectionReviewViewerWindow? _reviewViewerWindow;
     private bool _sampleStartClickInProgress;
@@ -126,10 +127,12 @@ public partial class CManualInspectionSampleView : UserControl
         ResultLevelSelector.ItemsSource = new[] { "L1", "L2", "L3", "L4" };
         ResultLevelSelector.SelectedIndex = 0;
         ResultMap.SelectionRequested += ResultMap_SelectionRequested;
+        ResultMap.CellRequested += ResultMap_CellRequested;
         ResultMap.OperationMenuFactory = BuildSampleResultOperationMenu;
         ResultScatter.SelectionRequested += ResultMap_SelectionRequested;
         IsVisibleChanged += (_, _) => { if (IsLoaded && IsVisible) Refresh(); };
         UpdateInspectionOptions();
+        UpdateOffsetCollapse();
     }
 
     private static void InspectionPreviewProviderChanged(DependencyObject target, DependencyPropertyChangedEventArgs e)
@@ -143,6 +146,7 @@ public partial class CManualInspectionSampleView : UserControl
                 next.SampleReviewResultsChanged += view.SampleReviewResultsChanged;
         }
         view.InvalidateInspectionPreviewCache();
+        view.ClearSampleOffsetPreview();
         view.Refresh();
         if (view.IsLoaded) _ = view.PrepareInspectionPreviewAsync();
     }
@@ -330,6 +334,17 @@ public partial class CManualInspectionSampleView : UserControl
         Refresh();
     }
 
+    private void ResultMap_CellRequested(object? sender, int cellNo)
+    {
+        if (!ResultMap.NavigateCellHeadersOnClick || cellNo <= 0 || !_snapshot.Points.Any(point => point.CellNo == cellNo)) return;
+        _viewBasis = "CELL";
+        _selectedCell = cellNo;
+        _viewChoiceSignature = "";
+        ClearTransientMapSelection();
+        _focusKey = null;
+        Refresh();
+    }
+
     private void CellBasisMode_Click(object sender, RoutedEventArgs e) => SetViewBasis("CELL");
     private void HeadBasisMode_Click(object sender, RoutedEventArgs e) => SetViewBasis("HEAD");
     private void InspectionBasisMode_Click(object sender, RoutedEventArgs e)
@@ -349,8 +364,7 @@ public partial class CManualInspectionSampleView : UserControl
     private bool ResultEditOnlyNg => _inspectionMode == ResultEditMode && OnlyNgBasisMode.IsChecked == true;
     private int ResultEditLevel => _inspectionMode == ResultEditMode && ResultLevelBasisMode.IsChecked == true
         ? ResultLevelSelector.SelectedIndex : -1;
-    private bool HasResultViewFilter => CurrentSampleOffsetPreview() is null
-        && (_inspectionFilterEnabled || ResultEditOnlyNg || ResultEditLevel >= 0);
+    private bool HasResultScopeFilter => _inspectionFilterEnabled || ResultEditOnlyNg;
 
     private void ResultEditViewFilter_Click(object sender, RoutedEventArgs e) => RefreshResultEditViewFilters();
 
@@ -397,6 +411,8 @@ public partial class CManualInspectionSampleView : UserControl
             _focusKey = null;
         }
         _inspectionMode = mode;
+        if (previousMode != mode && mode == "FINE")
+            FlyingMethod.IsChecked = true;
         if (mode == ResultEditMode || previousMode == ResultEditMode)
         {
             ResetResultEditViewFilters();
@@ -487,6 +503,12 @@ public partial class CManualInspectionSampleView : UserControl
     private void UpdateInspectionOptions()
     {
         if (!IsInitialized) return;
+        var pointOnly = _inspectionMode is "ROUGH" or "SELECT SHOT";
+        var flyingOnly = _inspectionMode == "SELECT LINE";
+        PtoPMethod.IsEnabled = !flyingOnly;
+        FlyingMethod.IsEnabled = !pointOnly;
+        if (pointOnly) PtoPMethod.IsChecked = true;
+        if (flyingOnly) FlyingMethod.IsChecked = true;
         RoughOptionsPanel.Visibility = _inspectionMode == "ROUGH" ? Visibility.Visible : Visibility.Collapsed;
         FineOptionsPanel.Visibility = _inspectionMode == "FINE" ? Visibility.Visible : Visibility.Collapsed;
         SelectionOptionsPanel.Visibility = _inspectionMode is "SELECT SHOT" or "SELECT LINE"
@@ -513,7 +535,7 @@ public partial class CManualInspectionSampleView : UserControl
         }
         if (!e.Additive) _selected.Clear();
         var resultKeys = _inspectionMode == ResultEditMode
-            ? _renderedResultPoints.Where(IsLoadedResultShot).Select(point => point.Key).ToHashSet(StringComparer.Ordinal)
+            ? _renderedResultPoints.Where(IsDirectlyInspectedResultShot).Select(point => point.Key).ToHashSet(StringComparer.Ordinal)
             : null;
         foreach (var key in e.Keys)
         {
@@ -892,7 +914,12 @@ public partial class CManualInspectionSampleView : UserControl
         : 1;
 
     private int SelectedBeamNo() => BeamSelector.SelectedItem is int beam ? beam : 11;
-    private string SelectedInspectionMethod() => FlyingMethod.IsChecked == true ? "FLYING" : "PtoP";
+    private string SelectedInspectionMethod() => _inspectionMode switch
+    {
+        "ROUGH" or "SELECT SHOT" => "PtoP",
+        "SELECT LINE" => "FLYING",
+        _ => FlyingMethod.IsChecked == true ? "FLYING" : "PtoP"
+    };
     private static bool IsInspectionCandidate(CManualInspectionUiPoint point) =>
         point.HeadNo > 0 && double.IsFinite(point.DesignXmm) && double.IsFinite(point.DesignYmm);
 
@@ -984,9 +1011,17 @@ public partial class CManualInspectionSampleView : UserControl
         {
             var request = BuildInspectionPreviewRequest();
             var (recipeId, runId) = (_snapshot.RecipeId, _snapshot.RunId);
+            await OpenReviewViewerAsync();
+            if (!IsLoaded || !ReferenceEquals(provider, InspectionPreviewProvider)) return;
             var path = await provider.StartSampleReviewAsync(request, recipeId, runId);
             if (!string.IsNullOrWhiteSpace(path) && IsLoaded)
+            {
+                CRecipeConfirmDialog.ShowCompletion("검사 완료",
+                    "검사가 완료되었습니다.\n검사 방식에 따라 범위에 포함되는 SHOT들의 OFFSET 계산을 진행합니다.",
+                    _reviewViewerWindow is { IsLoaded: true } viewer ? viewer : Window.GetWindow(this));
+                _reviewViewerWindow?.Close();
                 await OpenSampleResult(path, recipeId, runId);
+            }
         }
         catch (Exception error)
         {
@@ -1038,6 +1073,7 @@ public partial class CManualInspectionSampleView : UserControl
             _sampleResultPending = false;
             InspectionModeSelector.IsEnabled = true;
         }
+        await EnsureSampleOffsetPreviewAsync();
     }
 
     private void ShowLoadedSampleResult(CSampleReviewResultFrame frame)
@@ -1065,10 +1101,24 @@ public partial class CManualInspectionSampleView : UserControl
     private CSampleReviewResultFrame? CurrentLoadedSampleResult() => _loadedSampleResult is { } frame
         && frame.RecipeId == _snapshot.RecipeId && frame.RunId == _snapshot.RunId ? frame : null;
 
+    private CSampleReviewResultFrame? CurrentLiveSampleResult()
+    {
+        var saved = CurrentLoadedSampleResult();
+        return _sampleResultPending && saved is not null && InspectionPreviewProvider?.SampleResultMotion?.DisplayResult is { } live
+            && live.RecipeId == saved.RecipeId && live.RunId == saved.RunId && live.FilePath == saved.FilePath ? live : null;
+    }
+
+    private CSampleReviewResultFrame? CurrentDisplayedSampleResult() => CurrentLiveSampleResult() ?? CurrentLoadedSampleResult();
+
     private bool IsLoadedResultShot(CManualInspectionUiPoint point) => !point.IsMasked
         && CurrentLoadedSampleResult()?.Shots.ContainsKey(SamplePointId(point)) == true;
 
-    private async void ReviewViewerButton_Click(object sender, RoutedEventArgs e)
+    private bool IsDirectlyInspectedResultShot(CManualInspectionUiPoint point) => !point.IsMasked
+        && CurrentLoadedSampleResult()?.Shots.GetValueOrDefault(SamplePointId(point)) is { IsDirectlyInspected: true };
+
+    private async void ReviewViewerButton_Click(object sender, RoutedEventArgs e) => await OpenReviewViewerAsync();
+
+    private async Task OpenReviewViewerAsync()
     {
         var provider = InspectionPreviewProvider;
         if (provider is null)
@@ -1162,28 +1212,39 @@ public partial class CManualInspectionSampleView : UserControl
             LevelBoundsUm = _snapshot.CommonReviewLevelBoundsUm,
             LevelColors = _snapshot.CommonReviewLevelColors
         };
-        var preview = CurrentSampleOffsetPreview();
-        var points = preview is null
-            ? OverlaySampleReviewResults(projection is null ? FilterEditedResultPoints(basisPoints, displaySnapshot)
-                : GetResultPoints(basisPoints, projection))
-            : OverlaySampleOffsetPreview(basisPoints, preview);
-        var fitResultTiles = editing && HasResultViewFilter;
-        var resultMapPoints = !_resultDispersion && fitResultTiles ? AddEditedFineLineMasks(offsetPoints, points) : points;
+        var savedPreview = CurrentSampleOffsetPreview();
+        var livePreview = CurrentLiveSampleOffsetPreview();
+        var preview = livePreview ?? (CurrentLiveSampleResult() is null ? SavedSampleOffsetPreview() : null);
+        var layoutPoints = OverlaySampleReviewResults(projection is null
+            ? FilterEditedResultPoints(basisPoints)
+            : GetResultPoints(basisPoints, projection));
+        if (preview is not null)
+            layoutPoints = OverlaySampleOffsetPreview(layoutPoints, preview);
+        var level = ResultEditLevel;
+        var points = level >= 0 ? FilterEditedResultLevel(layoutPoints, displaySnapshot, level) : layoutPoints;
+        var fitResultTiles = editing && HasResultScopeFilter;
+        // Keep masked positions within inspected FINE lines as map placeholders only.
+        // They remain outside the result counts, selection and dispersion data.
+        var resultMapPoints = editing ? AddEditedFineLineMasks(basisPoints, layoutPoints) : layoutPoints;
+        // LEVEL hides tiles without changing their slots, canvas size or view position.
+        var visibleResultMapPoints = level >= 0 ? points : resultMapPoints;
         _renderedResultPoints = points;
+        _resultLayoutPoints = layoutPoints;
         _renderedOffsetPoints = offsetPoints;
         var allCellScope = IsAllCellScope();
+        ResultMap.NavigateCellHeadersOnClick = _viewBasis == "HEAD" ? _selectedHead == 0 : _selectedCell == 0;
         UpdateGlassCellPreviewVisibility(false);
         var basisScope = _viewBasis == "HEAD" ? $"HEAD:{_selectedHead}" : $"CELL:{_selectedCell}";
-        var scope = editing ? $"{basisScope}:{ResultEditMode}:{_inspectionFilterEnabled}:{ResultEditOnlyNg}:{ResultEditLevel}"
+        var scope = editing ? $"{basisScope}:{ResultEditMode}:{_inspectionFilterEnabled}:{ResultEditOnlyNg}"
             : _inspectionFilterEnabled
             ? $"{basisScope}:INSPECTION:{InspectionConditionSummary()}"
             : basisScope;
         var scopeLabel = _viewBasis == "HEAD" ? $"HEAD H{_selectedHead:00}" : allCellScope
             ? editing ? "ALL" : "ALL INSPECTION"
             : $"CELL {_selectedCell:00}";
-        var preserveHeadCellPlacement = TryGetHeadCellGrid(points, out _, out _);
+        var preserveHeadCellPlacement = TryGetHeadCellGrid(layoutPoints, out _, out _);
         var preserveOffsetHeadCellPlacement = TryGetHeadCellGrid(offsetPoints, out _, out _);
-        var headCellNumbers = points.Select(point => point.CellNo).ToHashSet();
+        var headCellNumbers = layoutPoints.Select(point => point.CellNo).ToHashSet();
         var offsetHeadCellNumbers = offsetPoints.Select(point => point.CellNo).ToHashSet();
         var mapSnapshot = preserveHeadCellPlacement
             ? displaySnapshot with
@@ -1211,7 +1272,7 @@ public partial class CManualInspectionSampleView : UserControl
         ResultMap.ShowTileValues = preview is not null || fitResultTiles || !allCellScope || _inspectionMode is "ROUGH" or "ALL SHOT";
         ResultMap.ShowMeasuredTileValues = editing || InspectionPreviewProvider?.IsSampleReviewActive == true;
         ResultMap.LimitShotTileSize = fitResultTiles;
-        ResultMap.MaximumTileHeight = HasResultViewFilter ? 64 : double.PositiveInfinity;
+        ResultMap.MaximumTileHeight = HasResultScopeFilter ? 64 : double.PositiveInfinity;
         OffsetMap.MaximumTileHeight = double.PositiveInfinity;
         if (!resultOnly && !_offsetCollapsed && !_offsetDispersion)
         {
@@ -1235,12 +1296,14 @@ public partial class CManualInspectionSampleView : UserControl
         }
         // INSPECTION ON은 대상 Shot만 보여주므로 검사 대상 테두리를 중복 표시하지 않는다.
         // OFF에서는 전체 맵 안에서 검사 조건에 해당하는 Shot만 굵게 표시한다.
-        var inspectionOutlineKeys = _inspectionFilterEnabled || projection is null
+        var inspectionOutlineKeys = editing
+            ? points.Where(IsDirectlyInspectedResultShot).Select(point => point.Key)
+            : _inspectionFilterEnabled || projection is null
             ? Enumerable.Empty<string>()
             : points.Where(point => projection.TargetKeys.Contains(point.Key)).Select(point => point.Key);
         if (!_resultDispersion)
         {
-            ResultMap.Configure(mapSnapshot, resultMapPoints, resultMapPoints, _selected, _focusKey, editing ? _sampleCopyReference?.Key : null,
+            ResultMap.Configure(mapSnapshot, resultMapPoints, visibleResultMapPoints, _selected, _focusKey, editing ? _sampleCopyReference?.Key : null,
                 preview is null ? "level" : "offsetpreview", $"SAMPLE|RESULT|{scope}", preserveCellPlacement: preserveHeadCellPlacement,
                 arrangeHeadGroupsHorizontally: arrangeHeadGroupsHorizontally,
                 arrangeCellGroupsByRecipeLayout: allCellScope,
@@ -1249,9 +1312,10 @@ public partial class CManualInspectionSampleView : UserControl
         }
         else
         {
+            var scatterScope = editing ? $"{scope}:{level}" : scope;
             ResultScatter.Configure(points, _selected, singleCellScope, _snapshot.ToleranceXUm, _snapshot.ToleranceYUm,
                 $"{scopeLabel}에 유효한 검사 결과가 없습니다.", _focusKey,
-                $"{_snapshot.RecipeId}|{_snapshot.RunId}", $"SAMPLE|RESULT|{scope}", "WORKING");
+                $"{_snapshot.RecipeId}|{_snapshot.RunId}", $"SAMPLE|RESULT|{scatterScope}", "WORKING");
             if (!_resultAxisInitialized)
             {
                 SeedScatterAxis(ResultScatter, ResultScatterMinInput, ResultScatterMaxInput, ResultScatterUnitInput);
@@ -1284,7 +1348,7 @@ public partial class CManualInspectionSampleView : UserControl
                 : $"CELL {_selectedCell:00} 기준 · HEAD {points.Select(point => point.HeadNo).Distinct().Count():N0}개 · SHOT {shotCount:N0}개")
             + inspectionSummary);
         CellBasisText.ToolTip = planError;
-        ResultMapTitle.Text = preview is null ? "검사 결과" : "계산된 OFFSET";
+        ResultMapTitle.Text = livePreview is not null ? "재검사 OFFSET 미리보기" : preview is null ? "검사 결과" : "계산된 OFFSET";
         ResultSummaryText.Text = preview is null
             ? $"측정 {measured:N0} · OK {ok:N0} · NG {ng:N0} · 미측정 {Math.Max(0, points.Length - measured):N0}"
             : $"계산 {measured:N0} · 값 없음 {Math.Max(0, points.Length - measured):N0}";
@@ -1302,7 +1366,7 @@ public partial class CManualInspectionSampleView : UserControl
         OffsetFileNameText.ToolTip = writePreview is not null ? OffsetFileNameText.Text
             : !string.IsNullOrWhiteSpace(_snapshot.FinalOffsetFilePath) ? _snapshot.FinalOffsetFilePath : _snapshot.FinalOffsetStatusText;
         var loadedResult = editing ? CurrentLoadedSampleResult() : null;
-        UpdateSampleOffsetControls(loadedResult, preview is not null);
+        UpdateSampleOffsetControls(loadedResult, savedPreview is not null);
         var resultPath = loadedResult?.FilePath;
         SampleResultInspectionText.Text = string.IsNullOrWhiteSpace(loadedResult?.InspectionSummary) ? "-" : loadedResult.InspectionSummary;
         SampleResultFileText.Text = string.IsNullOrWhiteSpace(resultPath) ? "-" : Path.GetFileName(resultPath);
@@ -1312,6 +1376,10 @@ public partial class CManualInspectionSampleView : UserControl
         SampleCopyReferenceText.Text = reference is null ? "-" : SampleResultShotLabel(reference);
         SampleCopyReferenceXText.Text = FormatReferenceAxis(referenceResult?.XUm);
         SampleCopyReferenceYText.Text = FormatReferenceAxis(referenceResult?.YUm);
+        var selectedShotCount = editing ? BuildSampleSelectedShotRows().Count : 0;
+        SampleSelectedShotCountText.Text = $"현재 선택 SHOT 갯수 : {selectedShotCount:N0}개";
+        SampleSelectedShotListButton.IsEnabled = selectedShotCount > 0;
+        _ = EnsureSampleOffsetPreviewAsync();
     }
 
     private static string FormatReferenceAxis(double? valueUm) => valueUm is double value && double.IsFinite(value)
@@ -1323,24 +1391,31 @@ public partial class CManualInspectionSampleView : UserControl
     private static bool HasDisplayedResult(CManualInspectionUiPoint point) =>
         point.HasMeasurementHistory || (point.Source == SampleReviewMeasurementSource && point.WorkingJudge is "OK" or "NG");
 
-    private CManualInspectionUiPoint[] FilterEditedResultPoints(CManualInspectionUiPoint[] basisPoints,
-        CManualInspectionUiSnapshot displaySnapshot)
+    private CManualInspectionUiPoint[] FilterEditedResultPoints(CManualInspectionUiPoint[] basisPoints)
     {
-        if (!HasResultViewFilter) return basisPoints;
-        if (CurrentLoadedSampleResult() is not { } frame) return [];
+        if (!HasResultScopeFilter) return basisPoints;
+        if (CurrentDisplayedSampleResult() is not { } frame) return [];
         var onlyNg = ResultEditOnlyNg;
-        var level = ResultEditLevel;
         return basisPoints.Where(point => !point.IsMasked
             && frame.Shots.GetValueOrDefault(SamplePointId(point)) is { Judge: "OK" or "NG" } result
-            && (!onlyNg || result.Judge == "NG")
-            && (level < 0 || CManualInspectionLevels.Evaluate(result.XUm, result.YUm,
-                displaySnapshot.LevelMetric, displaySnapshot.LevelBoundsUm) == level)).ToArray();
+            && (!_inspectionFilterEnabled || result.IsDirectlyInspected)
+            && (!onlyNg || result.Judge == "NG")).ToArray();
+    }
+
+    private CManualInspectionUiPoint[] FilterEditedResultLevel(CManualInspectionUiPoint[] layoutPoints,
+        CManualInspectionUiSnapshot displaySnapshot, int level)
+    {
+        if (CurrentDisplayedSampleResult() is not { } frame) return [];
+        return layoutPoints.Where(point => !point.IsMasked
+            && frame.Shots.GetValueOrDefault(SamplePointId(point)) is { Judge: "OK" or "NG" } result
+            && CManualInspectionLevels.Evaluate(result.XUm, result.YUm,
+                displaySnapshot.LevelMetric, displaySnapshot.LevelBoundsUm) == level).ToArray();
     }
 
     private CManualInspectionUiPoint[] AddEditedFineLineMasks(CManualInspectionUiPoint[] basisPoints,
         CManualInspectionUiPoint[] results)
     {
-        if (!_inspectionFilterEnabled || ResultEditOnlyNg || ResultEditLevel >= 0 || results.Length == 0
+        if (!_inspectionFilterEnabled || ResultEditOnlyNg || results.Length == 0
             || !string.Equals(CurrentLoadedSampleResult()?.Mode, "FINE", StringComparison.OrdinalIgnoreCase)) return results;
         var measuredLines = results.Select(point => (point.CellNo, point.HeadNo, point.Row)).ToHashSet();
         return [..results, ..basisPoints.Where(point => point.IsMasked
@@ -1351,7 +1426,7 @@ public partial class CManualInspectionSampleView : UserControl
     private CManualInspectionUiPoint[] OverlaySampleReviewResults(CManualInspectionUiPoint[] points)
     {
         var editing = _inspectionMode == ResultEditMode;
-        var frame = editing ? CurrentLoadedSampleResult() : InspectionPreviewProvider?.SampleReviewResults;
+        var frame = editing ? CurrentDisplayedSampleResult() : InspectionPreviewProvider?.SampleReviewResults;
         if (!ReferenceEquals(frame, _sampleDisplayFrame))
         {
             _sampleDisplayFrame = frame;
@@ -1416,7 +1491,7 @@ public partial class CManualInspectionSampleView : UserControl
 
     private void SynchronizeMapScroll(ScrollViewer source, ScrollViewer target)
     {
-        if (_syncingMapScroll || _viewBasis != "HEAD" || HasResultViewFilter) return;
+        if (_syncingMapScroll || _viewBasis != "HEAD" || HasResultScopeFilter) return;
         try
         {
             _syncingMapScroll = true;
@@ -1442,7 +1517,7 @@ public partial class CManualInspectionSampleView : UserControl
 
     private void UpdateMapCanvasSize(bool resetScroll)
     {
-        var resultLayoutPoints = _renderedResultPoints;
+        var resultLayoutPoints = _resultLayoutPoints;
         var offsetPoints = _renderedOffsetPoints;
         var resultViewport = ViewportSize(ResultMapScrollViewer);
         var offsetViewport = ViewportSize(OffsetMapScrollViewer);
@@ -1452,7 +1527,7 @@ public partial class CManualInspectionSampleView : UserControl
         OffsetMapScrollViewer.VerticalScrollBarVisibility = offsetPhysical
             ? ScrollBarVisibility.Disabled
             : ScrollBarVisibility.Auto;
-        var allInspectionMap = IsAllCellScope() && HasResultViewFilter;
+        var allInspectionMap = IsAllCellScope() && HasResultScopeFilter;
         ResultMapScrollViewer.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
         ResultMapScrollViewer.VerticalScrollBarVisibility = allInspectionMap
             ? ScrollBarVisibility.Disabled

@@ -116,6 +116,7 @@ public sealed class CManualInspectionMapControl : Control
     public double Zoom => _zoom;
     public Vector Pan => _pan;
     public bool IsPanTool { get; set; }
+    public bool NavigateCellHeadersOnClick { get; set; }
     public bool IsReadOnly { get; set; }
     public bool UseCompactShotToolTips { get; set; }
     public bool DisplayValuesInMm
@@ -1341,16 +1342,18 @@ public sealed class CManualInspectionMapControl : Control
     }
     private int? HitOverviewCell(Point at)
     {
-        if(!_showCellOverview || !double.IsFinite(at.X) || !double.IsFinite(at.Y)
+        if((!_showCellOverview && !NavigateCellHeadersOnClick) || !double.IsFinite(at.X) || !double.IsFinite(at.Y)
             || at.X<0 || at.Y<0 || at.X>ActualWidth || at.Y>ActualHeight) return null;
         BuildLayout();
         // The labelled Cell header remains a button even for a rotated Cell whose axis-aligned
         // label may extend beyond the polygon. Everywhere else must hit the actual Cell shape.
         if(HitCell(at) is int headerCell) return headerCell;
+        // Sample ALL view opens a CELL only from its title; its body remains a SHOT selection surface.
+        if (!_showCellOverview) return null;
         var modelAt=new Point((at.X-_pan.X)/_zoom,(at.Y-_pan.Y)/_zoom);
         for(var i=_frames.Count-1;i>=0;i--)
         {
-            var inside=_hasRecipeLayout
+            var inside=_showCellOverview && _hasRecipeLayout
                 ?ContainsPolygon(_overviewFrames[i],modelAt)
                 :_frames[i].Bounds.Contains(modelAt);
             if(inside) return _cellHeaders[i].CellNo;
@@ -1392,9 +1395,10 @@ public sealed class CManualInspectionMapControl : Control
     {
         if(!double.IsFinite(at.X) || !double.IsFinite(at.Y)) return;
         if(_gesture) CancelGesture(true);
+        var navigateCells = _showCellOverview || (NavigateCellHeadersOnClick && HitCell(at) is not null);
         var followedOverviewClick = clickCount >= 2 && _previousPressWasOverview;
-        _previousPressWasOverview = _showCellOverview;
-        if (clickCount == 2 && !followedOverviewClick && !_showCellOverview && !IsPanTool && modifiers == ModifierKeys.None
+        _previousPressWasOverview = navigateCells;
+        if (clickCount == 2 && !followedOverviewClick && !navigateCells && !IsPanTool && modifiers == ModifierKeys.None
             && Hit(at) is { IsMasked: false } inputPoint)
         {
             InvalidateClickSelection();
@@ -1409,7 +1413,7 @@ public sealed class CManualInspectionMapControl : Control
         var pan=IsPanTool || modifiers.HasFlag(ModifierKeys.Alt);
         // Defer overview navigation until release. A header/body press can become a rectangle
         // selection, and Ctrl changes drag additivity rather than the meaning of a Cell click.
-        if(!pan && !_showCellOverview && ActivateCellHeader(at,modifiers.HasFlag(ModifierKeys.Control))) return;
+        if(!pan && !navigateCells && ActivateCellHeader(at,modifiers.HasFlag(ModifierKeys.Control))) return;
         RememberSelectionBeforeClick();
         _gesture = true; _moved = false;
         _panning = pan;
@@ -1463,7 +1467,7 @@ public sealed class CManualInspectionMapControl : Control
             var disabled = _snapshot.CellLayouts.FirstOrDefault(layout => layout.CellNo == cell)?.Enabled == false;
             var tip = IsReadOnly
                 ? $"셀 {cell}" + (disabled ? " · 미사용 셀" : UseCompactShotToolTips ? "" : " · 현재 Review Offset")
-                : allCells ? "전체 셀의 레시피 배치 보기" : $"셀 {cell}" + (disabled ? " · 미사용 셀 · 활성 측정점 없음" : _showCellOverview?" 열기 · 드래그: 측정점 선택 · Ctrl+드래그: 추가 선택":" 열기 · Ctrl+클릭: 셀 전체 측정점 선택 추가/해제");
+                : allCells ? "전체 셀의 레시피 배치 보기" : $"셀 {cell}" + (disabled ? " · 미사용 셀 · 활성 측정점 없음" : _showCellOverview || NavigateCellHeadersOnClick ? " 열기 · 드래그: 측정점 선택 · Ctrl+드래그: 추가 선택" : " 열기 · Ctrl+클릭: 셀 전체 측정점 선택 추가/해제");
             if (!Equals(_tip.Content, tip)) _tip.Content = tip;
             _tip.IsOpen = true;
             if (hadHover) RedrawPointerOverlay();
@@ -1583,6 +1587,9 @@ public sealed class CManualInspectionMapControl : Control
     protected override void OnMouseRightButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseRightButtonDown(e);
+        // WPF may reopen the previous ContextMenu on button-up even when the new target rejects a menu.
+        if (ContextMenu is { } previousMenu) previousMenu.IsOpen = false;
+        ContextMenu = null;
         if (IsReadOnly) { e.Handled = true; return; }
         CancelGesture(false);
         var point = Hit(e.GetPosition(this));
@@ -1605,6 +1612,7 @@ public sealed class CManualInspectionMapControl : Control
     public void ShowOperationMenu()
     {
         if (IsReadOnly || ContextMenu?.IsOpen == true) return;
+        ContextMenu = null;
         CancelGesture(false); _tip.IsOpen = false;
         if (_selected.Count == 0 && _focusKey is not null)
             SelectionRequested?.Invoke(this, new([_focusKey], _focusKey));

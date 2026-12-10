@@ -6,76 +6,90 @@ using System.Windows.Controls;
 
 public partial class CManualInspectionSampleView
 {
-    private sealed record OffsetMethodChoice(ENSampleOffsetMethod Method, string Label)
-    {
-        public override string ToString() => Label;
-    }
-    private static readonly OffsetMethodChoice DirectOffsetMethod = new(ENSampleOffsetMethod.Direct, "1:1");
-    private ENSampleOffsetMethod? _offsetDropdownMethod;
     private CancellationTokenSource? _offsetCalculation;
     private (CSampleReviewResultFrame Frame, IReadOnlyDictionary<CSampleReviewPointId, CManualInspectionUiOffset> Values)? _offsetPreview;
+    // Live interpolation is rendered on the result map only, never used to write an OFFSET.
+    private (CSampleReviewResultFrame Frame, IReadOnlyDictionary<CSampleReviewPointId, CManualInspectionUiOffset> Values)? _liveOffsetPreview;
     private CSampleOffsetApplyPreview? _offsetWritePreview;
     private bool _offsetWriteBusy;
+    private (CSampleReviewResultFrame Frame, ENSampleOffsetMethod Method)? _offsetCalculationAttempt;
+    private CSampleReviewResultFrame? _liveOffsetCalculationAttempt;
+
+    private IReadOnlyDictionary<CSampleReviewPointId, CManualInspectionUiOffset>? SavedSampleOffsetPreview() =>
+        _inspectionMode == ResultEditMode && _offsetPreview is { } preview
+            && ReferenceEquals(preview.Frame, CurrentLoadedSampleResult())
+            ? preview.Values : null;
 
     private IReadOnlyDictionary<CSampleReviewPointId, CManualInspectionUiOffset>? CurrentSampleOffsetPreview() =>
-        _inspectionMode == ResultEditMode && _offsetPreview is { } preview && ReferenceEquals(preview.Frame, CurrentLoadedSampleResult())
-            ? preview.Values : null;
+        _sampleResultPending ? null : SavedSampleOffsetPreview();
 
     private CSampleOffsetApplyPreview? CurrentSampleOffsetWritePreview() =>
         CurrentSampleOffsetPreview() is not null ? _offsetWritePreview : null;
 
+    private IReadOnlyDictionary<CSampleReviewPointId, CManualInspectionUiOffset>? CurrentLiveSampleOffsetPreview() =>
+        _liveOffsetPreview is { } preview && ReferenceEquals(preview.Frame, CurrentLiveSampleResult()) ? preview.Values : null;
+
     private void UpdateSampleOffsetControls(CSampleReviewResultFrame? frame, bool showingPreview)
     {
-        var method = frame?.NativeOffsetMethod;
-        if (method != _offsetDropdownMethod)
-        {
-            _offsetDropdownMethod = method;
-            OffsetCalculationMethodSelector.ItemsSource = method switch
-            {
-                ENSampleOffsetMethod.Rough => new[] { new OffsetMethodChoice(method.Value, "ROUGH"), DirectOffsetMethod },
-                ENSampleOffsetMethod.Fine => new[] { new OffsetMethodChoice(method.Value, "FINE"), DirectOffsetMethod },
-                ENSampleOffsetMethod.Direct => new[] { DirectOffsetMethod },
-                _ => null
-            };
-            OffsetCalculationMethodSelector.SelectedIndex = frame is null ? -1 : 0;
-        }
-        var available = frame is not null && !_offsetWriteBusy;
-        OffsetCalculationMethodSelector.IsEnabled = OffsetCalculateButton.IsEnabled = available && _offsetCalculation is null;
-        OffsetCalculateCancelButton.IsEnabled = available;
-        OffsetCalculateButton.Tag = showingPreview ? "ActivePreview" : null;
+        OffsetCalculationMethodText.Text = frame?.OffsetMethodLabel ?? "-";
+        var available = frame is not null && !_offsetWriteBusy && !_sampleResultPending;
         var previewMode = CurrentSampleOffsetWritePreview()?.Mode;
         OffsetReplacePreviewButton.IsEnabled = OffsetAccumulatePreviewButton.IsEnabled = available && showingPreview && _offsetCalculation is null;
         OffsetReplacePreviewButton.Tag = previewMode == ENSampleOffsetApplyMode.Replace ? "ActivePreview" : null;
         OffsetAccumulatePreviewButton.Tag = previewMode == ENSampleOffsetApplyMode.Accumulate ? "ActivePreview" : null;
         OffsetApplyButton.IsEnabled = OffsetReplacePreviewButton.IsEnabled && previewMode is not null;
-        OffsetRollbackButton.IsEnabled = OffsetInitButton.IsEnabled = !_offsetWriteBusy;
-        InspectionBasisMode.IsEnabled = OnlyNgBasisMode.IsEnabled = ResultLevelBasisMode.IsEnabled = ResultLevelSelector.IsEnabled = !showingPreview;
+        OffsetRollbackButton.IsEnabled = OffsetInitButton.IsEnabled = !_offsetWriteBusy && !_sampleResultPending;
+        InspectionBasisMode.IsEnabled = OnlyNgBasisMode.IsEnabled = ResultLevelBasisMode.IsEnabled = ResultLevelSelector.IsEnabled = true;
     }
 
-    private async void OffsetCalculate_Click(object sender, RoutedEventArgs e)
+    private async Task EnsureSampleOffsetPreviewAsync()
     {
-        if (_inspectionMode != ResultEditMode || _offsetCalculation is not null || _sampleResultPending || _offsetWriteBusy
-            || InspectionPreviewProvider is not { IsSampleReviewActive: false } provider
-            || CurrentLoadedSampleResult() is not { } frame
-            || OffsetCalculationMethodSelector.SelectedItem is not OffsetMethodChoice choice) return;
+        if (!IsLoaded || _inspectionMode != ResultEditMode || _offsetCalculation is not null
+            || _offsetWriteBusy || InspectionPreviewProvider is not { } provider) return;
+        var live = CurrentLiveSampleResult();
+        if ((live ?? CurrentLoadedSampleResult()) is not { } frame) return;
+        if (live is not null)
+        {
+            if (ReferenceEquals(_liveOffsetCalculationAttempt, live)) return;
+            _liveOffsetCalculationAttempt = live;
+        }
+        else
+        {
+            if (_sampleResultPending || provider.IsSampleReviewActive
+                || _offsetCalculationAttempt is { } attempted && ReferenceEquals(attempted.Frame, frame) && attempted.Method == frame.NativeOffsetMethod) return;
+            _offsetCalculationAttempt = (frame, frame.NativeOffsetMethod);
+        }
         using var cancellation = new CancellationTokenSource();
         _offsetCalculation = cancellation;
         if (ResultMap.ContextMenu is { IsOpen: true } menu) menu.IsOpen = false;
         UpdateSampleOffsetControls(frame, CurrentSampleOffsetPreview() is not null);
         try
         {
-            var values = await provider.CalculateSampleOffsetPreviewAsync(frame, choice.Method, cancellation.Token);
+            var values = await provider.CalculateSampleOffsetPreviewAsync(frame, frame.NativeOffsetMethod, cancellation.Token);
             if (cancellation.IsCancellationRequested || !IsLoaded || _inspectionMode != ResultEditMode
-                || !ReferenceEquals(provider, InspectionPreviewProvider) || !ReferenceEquals(frame, CurrentLoadedSampleResult())) return;
-            _offsetPreview = (frame, values);
-            _offsetWritePreview = null;
+                || !ReferenceEquals(provider, InspectionPreviewProvider)) return;
+            if (live is not null)
+            {
+                if (!ReferenceEquals(frame, CurrentLiveSampleResult())) return;
+                _liveOffsetPreview = (frame, values);
+            }
+            else
+            {
+                if (!ReferenceEquals(frame, CurrentLoadedSampleResult())) return;
+                _offsetPreview = (frame, values);
+                _offsetWritePreview = null;
+            }
             SetResultMode(false);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         catch (Exception error)
         {
-            if (!cancellation.IsCancellationRequested && IsLoaded)
+            if (live is null && !cancellation.IsCancellationRequested && IsLoaded && !_sampleResultPending)
+            {
+                _offsetPreview = null;
+                _offsetWritePreview = null;
                 CRecipeConfirmDialog.ShowWarning("OFFSET 계산", error.Message, Window.GetWindow(this));
+            }
         }
         finally
         {
@@ -87,22 +101,26 @@ public partial class CManualInspectionSampleView
         }
     }
 
-    private void OffsetCalculateCancel_Click(object sender, RoutedEventArgs e) => CancelSampleOffsetPreview();
-    private void OffsetCalculationMethod_SelectionChanged(object sender, SelectionChangedEventArgs e) => CancelSampleOffsetPreview();
-
-    private void CancelSampleOffsetPreview()
-    {
-        if (_offsetWriteBusy || (_offsetPreview is null && _offsetCalculation is null)) return;
-        ClearSampleOffsetPreview();
-        if (IsLoaded) RefreshMaps();
-    }
-
     private void ClearSampleOffsetPreview()
     {
         _offsetCalculation?.Cancel();
         _offsetCalculation = null;
         _offsetPreview = null;
         _offsetWritePreview = null;
+        _offsetCalculationAttempt = null;
+        _liveOffsetPreview = null;
+        _liveOffsetCalculationAttempt = null;
+    }
+
+    private void ClearLiveSampleOffsetPreview()
+    {
+        if (_liveOffsetCalculationAttempt is not null)
+        {
+            _offsetCalculation?.Cancel();
+            _offsetCalculation = null;
+        }
+        _liveOffsetPreview = null;
+        _liveOffsetCalculationAttempt = null;
     }
 
     private async void OffsetReplacePreview_Click(object sender, RoutedEventArgs e) =>
@@ -143,26 +161,29 @@ public partial class CManualInspectionSampleView
         }
     }
 
-    private async void OffsetApply_Click(object sender, RoutedEventArgs e)
+    private void OffsetApply_Click(object sender, RoutedEventArgs e)
     {
         if (_offsetWriteBusy || _offsetCalculation is not null || _sampleResultPending
             || InspectionPreviewProvider is not { IsSampleReviewActive: false } provider
-            || CurrentLoadedSampleResult() is not { } frame || CurrentSampleOffsetWritePreview() is not { } preview
-            || OffsetCalculationMethodSelector.SelectedItem is not OffsetMethodChoice choice) return;
+            || CurrentLoadedSampleResult() is not { } frame || CurrentSampleOffsetWritePreview() is not { } preview) return;
+        var applied = false;
         _offsetWriteBusy = true;
         InspectionModeSelector.IsEnabled = ResultEditFilesPanel.IsEnabled = false;
         UpdateSampleOffsetControls(frame, showingPreview: true);
         try
         {
-            var mode = preview.Mode == ENSampleOffsetApplyMode.Replace ? "갱신" : "누적";
-            var dialog = new CRecipeConfirmDialog("OFFSET 적용",
-                $"계산 방식: {choice.Label}\n적용 방식: {mode}\n\n현재 미리보기 값을 새 Review Offset으로 적용하시겠습니까?",
-                "적용", useDangerStyle: false) { Owner = Window.GetWindow(this) };
+            var dialog = CRecipeConfirmDialog.CreateOffsetApplyConfirmation(
+                frame.OffsetMethodLabel, preview.Mode == ENSampleOffsetApplyMode.Accumulate);
+            dialog.Owner = Window.GetWindow(this);
             if (dialog.ShowDialog() != true || !IsLoaded || !ReferenceEquals(provider, InspectionPreviewProvider)
                 || !ReferenceEquals(frame, CurrentLoadedSampleResult()) || !ReferenceEquals(preview, CurrentSampleOffsetWritePreview())) return;
 
-            if (await provider.SaveSampleOffsetApplyPreviewAsync(frame, preview) is not null)
+            if (COffsetApplyProgressDialog.Apply(Window.GetWindow(this),
+                () => provider.SaveSampleOffsetApplyPreviewAsync(frame, preview)) is not null)
+            {
                 _offsetWritePreview = null;
+                applied = true;
+            }
         }
         catch (Exception error)
         {
@@ -175,6 +196,8 @@ public partial class CManualInspectionSampleView
             InspectionModeSelector.IsEnabled = ResultEditFilesPanel.IsEnabled = true;
             if (IsLoaded) Refresh();
         }
+        if (applied && IsLoaded)
+            CRecipeConfirmDialog.ShowCompletion("OFFSET 적용 완료", "OFFSET 적용이 완료되었습니다.", Window.GetWindow(this));
     }
 
     private async void OffsetRollback_Click(object sender, RoutedEventArgs e) => await RunSampleOffsetHistoryAction(false);
@@ -224,6 +247,7 @@ public partial class CManualInspectionSampleView
         IReadOnlyDictionary<CSampleReviewPointId, CManualInspectionUiOffset> preview) => points.Select(point =>
     {
         var value = point.IsMasked ? null : preview.GetValueOrDefault(SamplePointId(point));
+        if (value is null) return point;
         return point with
         {
             WorkingJudge = value is null ? "UNMEASURED" : "OK",

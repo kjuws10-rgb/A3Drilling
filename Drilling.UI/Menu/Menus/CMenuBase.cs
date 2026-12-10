@@ -339,17 +339,26 @@ public sealed record ST_HEADER_STATUS_ITEM(
     string Name, 
     string Value, 
     string State, 
-    bool CanNavigate = false, 
-    string PageText = "", 
-    CButtonCommand? PreviousCommand = null, 
-    CButtonCommand? NextCommand = null, 
-    CButtonCommand? OpenCommand = null
+    CButtonCommand? OpenCommand = null,
+    string ClientConnectionText = ""
 )
 {
-    // Keep the full status in Value while fitting the Vision peer detail under
-    // ONLINE in the existing fixed-width communication card.
-    public string DisplayValue => Name.Equals("VISION", StringComparison.OrdinalIgnoreCase)
-        ? Value.Replace(" (", "\n(", StringComparison.Ordinal) : Value;
+    public string DisplayValue => Value;
+    public bool HasClientConnectionText => ClientConnectionText.Length > 0;
+
+    public static ST_HEADER_STATUS_ITEM FromInterfaces(string name,
+        IReadOnlyList<ST_INTERFACE_COMM_STATUS> statuses, CButtonCommand? open = null)
+    {
+        var state = statuses.Count == 0 || statuses.Any(status => status.ConnectionState == EN_COMM_STATE.Offline)
+            ? "OFFLINE"
+            : statuses.Any(status => status.IsSimulation || status.ConnectionState == EN_COMM_STATE.Simulation)
+                ? "SIMULATION" : "ONLINE";
+        var servers = statuses.Where(status => status.InterfaceType == EN_INTERFACE_TYPE.SocketServer).ToArray();
+        var peer = servers.Length == 0 ? "" : servers.All(status =>
+            !status.IsSimulation && status.ConnectionState == EN_COMM_STATE.Online && status.IsClientConnected == true)
+            ? "CONNECT" : "NOT CONNECT";
+        return new(name, state, state, open, peer);
+    }
     public Brush CardBrush
     {
         get
@@ -379,22 +388,6 @@ public sealed record ST_HEADER_STATUS_ITEM(
         get
         {
             return CStatusBrush.ForHeaderState(State);
-        }
-    }
-
-    public CButtonCommand Previous
-    {
-        get
-        {
-            return PreviousCommand ?? CButtonCommand.NoOp;
-        }
-    }
-
-    public CButtonCommand Next
-    {
-        get
-        {
-            return NextCommand ?? CButtonCommand.NoOp;
         }
     }
 

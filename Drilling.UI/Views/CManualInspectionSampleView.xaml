@@ -319,7 +319,7 @@
             <Setter Property="FontSize" Value="11" />
         </Style>
         <Style x:Key="SampleReviewCommandButton" TargetType="Button">
-            <Setter Property="Height" Value="34" />
+            <Setter Property="Height" Value="30" />
             <Setter Property="Margin" Value="0,2" />
             <Setter Property="Padding" Value="6,0" />
             <Setter Property="Foreground" Value="{DynamicResource ButtonTextOnColorBrush}" />
@@ -365,7 +365,9 @@
             <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
         </Style>
         <Style x:Key="SampleOffsetActionButton" TargetType="Button" BasedOn="{StaticResource SampleReviewCommandButton}">
-            <Setter Property="Height" Value="26" />
+            <Setter Property="Height" Value="Auto" />
+            <Setter Property="MinHeight" Value="26" />
+            <Setter Property="VerticalAlignment" Value="Stretch" />
             <Setter Property="Margin" Value="0,2" />
             <Setter Property="Background" Value="{DynamicResource ButtonSecondaryBrush}" />
             <Setter Property="BorderBrush" Value="{DynamicResource ButtonSecondaryBorderBrush}" />
@@ -491,12 +493,17 @@
 
                     <Border x:Name="ResultEditCopyReferencePanel" Grid.RowSpan="4" Grid.Column="1" Width="188" Visibility="Collapsed"
                             BorderBrush="{DynamicResource PanelBorderBrush}" BorderThickness="1,0,0,0" Margin="8,5,0,5" Padding="12,0,8,0">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
                         <StackPanel VerticalAlignment="Center">
                             <TextBlock Text="현재 복사 기준 SHOT :" Style="{StaticResource SampleLabel}" />
                             <TextBlock x:Name="SampleCopyReferenceText" Text="-" Style="{StaticResource SampleMapHeading}"
-                                       TextTrimming="CharacterEllipsis" Margin="0,4,0,0"
+                                       TextTrimming="CharacterEllipsis" Margin="0,2,0,0"
                                        ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
-                            <Grid Margin="0,6,0,0">
+                            <Grid Margin="0,2,0,0">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="22" />
                                     <ColumnDefinition Width="*" />
@@ -513,11 +520,22 @@
                                            Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
                             </Grid>
                         </StackPanel>
+                            <Border Grid.Row="1" BorderBrush="{DynamicResource PanelBorderBrush}" BorderThickness="0,1,0,0" Padding="0,5,0,0">
+                                <StackPanel VerticalAlignment="Center">
+                                    <TextBlock x:Name="SampleSelectedShotCountText" Text="현재 선택 SHOT 갯수 : 0개"
+                                               Style="{StaticResource SampleLabel}" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                    <Button x:Name="SampleSelectedShotListButton" Content="현재 선택 SHOT 목록"
+                                            Style="{StaticResource SampleReviewCommandButton}" Height="28" Margin="0,5,0,0"
+                                            Background="{DynamicResource ButtonSecondaryBrush}" BorderBrush="{DynamicResource ButtonSecondaryBorderBrush}"
+                                            Foreground="{DynamicResource TextPrimaryBrush}" IsEnabled="False" Click="SampleSelectedShotList_Click" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
                     </Border>
                     <Border x:Name="InspectionCommandDivider" Grid.RowSpan="4" Grid.Column="2"
                             Background="{DynamicResource PanelBorderBrush}" Margin="0,5" />
                     <UniformGrid x:Name="InspectionCommandPanel" Grid.RowSpan="4" Grid.Column="3"
-                                 Rows="3" Margin="10,0,0,0" VerticalAlignment="Center">
+                                 Rows="4" Margin="10,0,0,0" VerticalAlignment="Center">
                         <Button x:Name="ReviewStartButton" Content="REVIEW START"
                                 Background="{DynamicResource ButtonSuccessBrush}"
                                 BorderBrush="{DynamicResource ButtonSuccessBorderBrush}" Click="ReviewStartButton_Click">
@@ -544,6 +562,23 @@
                                 Background="{DynamicResource ButtonWarningBrush}"
                                 BorderBrush="{DynamicResource ButtonWarningBorderBrush}"
                                 Click="ReviewViewerButton_Click" />
+                        <Button x:Name="FindMarkButton" Content="Find Mark" Click="FindMarkButton_Click"
+                                Background="{DynamicResource ButtonPrimaryBrush}"
+                                BorderBrush="{DynamicResource ButtonPrimaryBorderBrush}">
+                            <Button.Style>
+                                <Style TargetType="Button" BasedOn="{StaticResource SampleReviewCommandButton}">
+                                    <Setter Property="IsEnabled" Value="False" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding SelectedItem, ElementName=InspectionModeSelector}" Value="RESULT EDIT">
+                                            <Setter Property="IsEnabled" Value="True" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding InspectionPreviewProvider.IsSampleReviewActive, RelativeSource={RelativeSource AncestorType=views:CManualInspectionSampleView}}" Value="True">
+                                            <Setter Property="IsEnabled" Value="False" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Button.Style>
+                        </Button>
                     </UniformGrid>
                 </Grid>
             </Border>
@@ -555,33 +590,22 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
                     <TextBlock x:Name="OffsetActionTitle" Text="OFFSET ACTION" Style="{StaticResource SampleHeading}" />
-                    <Grid Grid.Row="1" VerticalAlignment="Top" Margin="0,4,0,0">
+                    <Grid Grid.Row="1" Margin="0,4,0,0">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="*" />
                         </Grid.RowDefinitions>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
-                        <Grid Grid.ColumnSpan="2">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
-                                <TextBlock Text="계산 방식 :" Style="{StaticResource SampleAxisLabel}" Margin="0,0,6,0" />
-                                <ComboBox x:Name="OffsetCalculationMethodSelector" Width="100" Height="26" IsEnabled="False"
-                                          AutomationProperties.Name="OFFSET 계산 방식" Style="{StaticResource SampleCompactComboBox}"
-                                          DisplayMemberPath="Label" SelectionChanged="OffsetCalculationMethod_SelectionChanged" />
-                            </StackPanel>
-                            <Button x:Name="OffsetCalculateButton" Grid.Column="1" Content="OFFSET 계산" Margin="0,2,3,2"
-                                    Style="{StaticResource SampleOffsetActionButton}" IsEnabled="False" Click="OffsetCalculate_Click" />
-                            <Button x:Name="OffsetCalculateCancelButton" Grid.Column="2" Content="OFFSET 계산취소" Margin="3,2,0,2"
-                                    Style="{StaticResource SampleOffsetActionButton}" IsEnabled="False" Click="OffsetCalculateCancel_Click" />
-                        </Grid>
+                        <StackPanel Grid.ColumnSpan="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,4">
+                            <TextBlock Text="계산 방식 :" Style="{StaticResource SampleAxisLabel}" FontSize="12" Margin="0,0,6,0" />
+                            <TextBlock x:Name="OffsetCalculationMethodText" Text="-" VerticalAlignment="Center"
+                                       Style="{StaticResource SampleAxisLabel}" FontSize="12" FontWeight="SemiBold"
+                                       AutomationProperties.Name="검사 유형에 따른 OFFSET 계산 방식" />
+                        </StackPanel>
                         <UniformGrid Grid.Row="1" Grid.ColumnSpan="2" Columns="3">
                             <Button x:Name="OffsetReplacePreviewButton" Content="OFFSET 갱신 미리보기" Margin="0,2,4,2"
                                     Style="{StaticResource SampleOffsetActionButton}" IsEnabled="False" Click="OffsetReplacePreview_Click" />

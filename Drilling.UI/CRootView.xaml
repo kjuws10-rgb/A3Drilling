@@ -15,39 +15,6 @@
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
 
-        <Style x:Key="HeaderStatusNavButton" TargetType="Button">
-            <Setter Property="Width" Value="18" />
-            <Setter Property="Height" Value="20" />
-            <Setter Property="Padding" Value="0" />
-            <Setter Property="Background" Value="{DynamicResource ButtonSecondaryBrush}" />
-            <Setter Property="BorderBrush" Value="{DynamicResource ButtonSecondaryBorderBrush}" />
-            <Setter Property="BorderThickness" Value="1" />
-            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
-            <Setter Property="FontSize" Value="9" />
-            <Setter Property="FontWeight" Value="SemiBold" />
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}">
-                            <ContentPresenter HorizontalAlignment="Center"
-                                              VerticalAlignment="Center" />
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter Property="Background" Value="{DynamicResource HeaderNavHoverBackgroundBrush}" />
-                                <Setter Property="BorderBrush" Value="{DynamicResource MenuItemSelectedBorderBrush}" />
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter Property="Background" Value="{DynamicResource HeaderNavPressedBackgroundBrush}" />
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
         <Style x:Key="ThemeToggleButton" TargetType="Button">
             <Setter Property="MinWidth" Value="104" />
             <Setter Property="Height" Value="22" />
@@ -155,44 +122,24 @@
                     CornerRadius="3"
                     Cursor="Hand"
                     menu:CButtonCommandBehavior.Command="{Binding Open}">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="18" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="18" />
-                    </Grid.ColumnDefinitions>
-                    <Button Style="{StaticResource HeaderStatusNavButton}"
-                            VerticalAlignment="Center"
-                            Visibility="{Binding CanNavigate, Converter={StaticResource BooleanToVisibilityConverter}}"
-                            menu:CButtonCommandBehavior.Command="{Binding Previous}"
-                            Content="&lt;" />
-                    <StackPanel Grid.Column="1"
-                                HorizontalAlignment="Center"
-                                VerticalAlignment="Center">
-                        <TextBlock Text="{Binding Name}"
-                                   HorizontalAlignment="Center"
-                                   TextAlignment="Center"
-                                   Foreground="{Binding CardTextBrush}"
-                                   FontSize="9"
-                                   FontWeight="SemiBold"
-                                   TextWrapping="NoWrap"
-                                   TextTrimming="CharacterEllipsis" />
-                        <TextBlock Text="{Binding PageText}"
-                                   Margin="0,-1,0,0"
-                                   HorizontalAlignment="Center"
-                                   TextAlignment="Center"
-                                   Foreground="{Binding CardTextBrush}"
-                                   FontSize="8"
-                                   FontWeight="SemiBold"
-                                   Visibility="{Binding CanNavigate, Converter={StaticResource BooleanToVisibilityConverter}}" />
-                    </StackPanel>
-                    <Button Grid.Column="2"
-                            Style="{StaticResource HeaderStatusNavButton}"
-                            VerticalAlignment="Center"
-                            Visibility="{Binding CanNavigate, Converter={StaticResource BooleanToVisibilityConverter}}"
-                            menu:CButtonCommandBehavior.Command="{Binding Next}"
-                            Content="&gt;" />
-                </Grid>
+                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding Name}"
+                               HorizontalAlignment="Center"
+                               TextAlignment="Center"
+                               Foreground="{Binding CardTextBrush}"
+                               FontSize="9"
+                               FontWeight="SemiBold"
+                               TextWrapping="NoWrap"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding ClientConnectionText}"
+                               Margin="0,1,0,0"
+                               HorizontalAlignment="Center"
+                               TextAlignment="Center"
+                               Foreground="{Binding CardTextBrush}"
+                               FontSize="8"
+                               FontWeight="SemiBold"
+                               Visibility="{Binding HasClientConnectionText, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                </StackPanel>
             </Border>
             <DataTemplate.Triggers>
                 <Trigger SourceName="HeaderCommunicationCard" Property="IsMouseOver" Value="True">

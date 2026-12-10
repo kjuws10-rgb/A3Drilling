@@ -24,6 +24,7 @@
         private IReadOnlyDictionary<int, CBufferedRunTaskState> _activeBufferedRunTaskStates = new Dictionary<int, CBufferedRunTaskState>();
         private IReadOnlySet<int> _activeBufferedRunRequestedTasks = new HashSet<int>();
         private readonly Dictionary<int, string> _lastTaskStatusResponses = new();
+        internal Func<int, IReadOnlyList<string>, string?>? AxisValidator { get; set; }
 #endregion
 #region 기본 처리
         public override async Task Connect(CancellationToken cancellationToken = default)
@@ -34,7 +35,7 @@
             {
                 await _statusReadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
                 statusReadLocked = true;
-                ConnectLocked();
+                await Task.Run(ConnectLocked, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)when (cancellationToken.IsCancellationRequested)
             {
@@ -90,9 +91,11 @@
                 // Normal commands and controller lifecycle exclude the buffered status lane.
                 await _statusReadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
                 statusReadLocked = true;
-                if (_controller is null || ConnectionState != EN_COMM_STATE.Online)
+                if ((_controller is null || ConnectionState != EN_COMM_STATE.Online) && !ConnectLocked())
                 {
-                    ConnectLocked();
+                    LastSent = function;
+                    LastReceived = $"ERROR:AUTOMATION1:AXIS_CONFIGURATION:{Sanitize(LastError)}";
+                    return LastReceived;
                 }
 
                 var controller = EnsureController();
@@ -592,7 +595,7 @@
             return sectionEnd >= 0 ? body[..sectionEnd] : body;
         }
 
-        private void ConnectLocked()
+        private bool ConnectLocked()
         {
             CloseController();
             var retryCount = Math.Max(1, Option.RetryCount);
@@ -607,9 +610,18 @@
                         _controller.Start();
                     }
 
+                    // Keep invalid axis names out of status polling and movement commands.
+                    var mismatch = AxisValidator?.Invoke(Data.Number, _controller.Runtime.Axes.Select(axis => axis.AxisName).ToArray());
+                    if (mismatch is not null)
+                    {
+                        CloseController();
+                        SetError(mismatch);
+                        return false;
+                    }
+
                     LastError = "";
                     SetState(EN_COMM_STATE.Online);
-                    return;
+                    return true;
                 }
                 catch (Exception ex)
                 {

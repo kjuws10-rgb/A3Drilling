@@ -126,7 +126,6 @@ public partial class CApp : Application
         DispatcherUnhandledException += (_, args) =>
         {
             CProgramOpenLog.Write("DISPATCHER_UNHANDLED", args.Exception);
-            args.Handled = true;
         };
         void HandleUnhandledException(object arg0, global::System.UnhandledExceptionEventArgs args)
         {

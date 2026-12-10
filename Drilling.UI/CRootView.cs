@@ -1,4 +1,4 @@
-﻿namespace Drilling.UI
+namespace Drilling.UI
 {
     using System.Windows;
     using System.Windows.Threading;
@@ -77,7 +77,7 @@
         private readonly CProductManager _productManager;
         private readonly CReviewManager _reviewManager;
         private readonly IReadOnlyDictionary<EN_MENU, CMenuBase> _menus;
-        private readonly Dictionary<EN_EQP_MODULE, int> _selectedHeaderModuleIndexes = new();
+
         private readonly Dictionary<EN_MENU, CScreenViewModel> _screenCache = new();
         private readonly object _screenBuildSync = new();
         private readonly SemaphoreSlim _processPreparationGate = new(1, 1);
@@ -2826,38 +2826,8 @@
                 return new ST_HEADER_STATUS_ITEM(ModuleDisplayName(module), fallbackValue, fallbackValue);
             }
 
-            var selectedIndex = GetSelectedModuleIndex(module, moduleStatuses.Count);
-            var selectedStatus = moduleStatuses[selectedIndex];
-            var connection = selectedStatus.ConnectionState;
-            var value = ConnectionStateValue(connection);
-            var displayNumber = selectedStatus.Number + 1;
-            var displayValue = moduleStatuses.Count > 1 ? $"{displayNumber}: {selectedStatus.ConnectionText}" : selectedStatus.ConnectionText;
-            var pageText = moduleStatuses.Count > 1 ? $"{displayNumber}/{moduleStatuses.Count}" : "";
-            void SelectPreviousModuleStatusCallback(object? arg0)
-            {
-                SelectPreviousModuleStatus(module);
-            }
-
-            void SelectNextModuleStatusCallback(object? arg0)
-            {
-                SelectNextModuleStatus(module);
-            }
-
-            void ShowModuleStatusPopupCallback(object? arg0)
-            {
-                ShowModuleStatusPopup(module);
-            }
-
-            return new ST_HEADER_STATUS_ITEM(
-                ModuleDisplayName(module), 
-                displayValue, 
-                value, 
-                moduleStatuses.Count > 1, 
-                pageText, 
-                new CButtonCommand(SelectPreviousModuleStatusCallback), 
-                new CButtonCommand(SelectNextModuleStatusCallback), 
-                new CButtonCommand(ShowModuleStatusPopupCallback)
-            );
+            return ST_HEADER_STATUS_ITEM.FromInterfaces(ModuleDisplayName(module), moduleStatuses,
+                new CButtonCommand(_ => ShowModuleStatusPopup(module)));
         }
 
         private IReadOnlyList<ST_INTERFACE_COMM_STATUS> GetModuleCommunicationStatuses(EN_EQP_MODULE module)
@@ -2878,46 +2848,6 @@
             }
 
             return _interfaceCommStatuses.Where(ShouldIncludeItem).OrderBy(SelectNumber).ThenBy(SelectNickName, StringComparer.OrdinalIgnoreCase).ToArray();
-        }
-
-        private int GetSelectedModuleIndex(EN_EQP_MODULE module, int count)
-        {
-            if (count <= 0)
-            {
-                return 0;
-            }
-
-            if (!_selectedHeaderModuleIndexes.TryGetValue(module, out var selectedIndex))
-            {
-                selectedIndex = 0;
-            }
-
-            selectedIndex = Math.Clamp(selectedIndex, 0, count - 1);
-            _selectedHeaderModuleIndexes[module] = selectedIndex;
-            return selectedIndex;
-        }
-
-        private void SelectPreviousModuleStatus(EN_EQP_MODULE module)
-        {
-            SelectModuleStatus(module, -1);
-        }
-
-        private void SelectNextModuleStatus(EN_EQP_MODULE module)
-        {
-            SelectModuleStatus(module, 1);
-        }
-
-        private void SelectModuleStatus(EN_EQP_MODULE module, int offset)
-        {
-            var moduleStatuses = GetModuleCommunicationStatuses(module);
-            if (moduleStatuses.Count <= 1)
-            {
-                return;
-            }
-
-            var selectedIndex = GetSelectedModuleIndex(module, moduleStatuses.Count);
-            _selectedHeaderModuleIndexes[module] = (selectedIndex + offset + moduleStatuses.Count) % moduleStatuses.Count;
-            RefreshShellStatusItems();
         }
 
         private void ShowModuleStatusPopup(EN_EQP_MODULE module)

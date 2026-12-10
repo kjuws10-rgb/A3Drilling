@@ -1,6 +1,8 @@
 ﻿using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
+using System.Windows.Media;
 
 namespace Drilling.UI.Popup;
 public enum EN_DEFAULT_RESTART_CHOICE { Cancel, AllFromStart, InspectionFromStart }
@@ -42,7 +44,8 @@ public partial class CRecipeConfirmDialog : Window
     {
         var dialog = new CRecipeConfirmDialog(title, message, "중복 적용", useDangerStyle: true)
         {
-            Owner = Application.Current?.MainWindow
+            Owner = Application.Current?.Windows.OfType<COffsetApplyProgressDialog>().FirstOrDefault(window => window.IsVisible)
+                ?? Application.Current?.MainWindow
         };
         dialog.CancelButton.Content = "아니오";
         return dialog.ShowDialog() == true;
@@ -193,6 +196,31 @@ public partial class CRecipeConfirmDialog : Window
         dialog.CancelButton.Visibility = Visibility.Collapsed;
         Grid.SetColumnSpan(dialog.ConfirmButton, 3);
         dialog.ShowDialog();
+    }
+
+    internal static CRecipeConfirmDialog CreateOffsetApplyConfirmation(string calculationMethod, bool accumulate)
+    {
+        var mode = accumulate ? "누적" : "갱신";
+        var dialog = new CRecipeConfirmDialog("OFFSET 적용", "", "적용", useDangerStyle: false);
+        dialog.MessageText.Inlines.Clear();
+        var methods = new Run($"계산 방식: {calculationMethod}\n적용 방식: {mode}")
+        {
+            FontWeight = FontWeights.Bold,
+            FontSize = 18
+        };
+        methods.SetResourceReference(TextElement.ForegroundProperty, "TextPrimaryBrush");
+        dialog.MessageText.Inlines.Add(methods);
+        dialog.MessageText.Inlines.Add(new Run("\n\n"));
+        dialog.MessageText.Inlines.Add(new Run(accumulate
+            ? "기존 OFFSET에 현재 계산된 값을 더하여 누적합니다."
+            : "계산 대상 SHOT의 기존 OFFSET만 현재 미리보기 값으로 덮어씁니다.\n나머지 SHOT의 기존 OFFSET은 유지합니다.")
+        {
+            Foreground = Brushes.Red,
+            FontWeight = FontWeights.SemiBold,
+            FontSize = 16
+        });
+        dialog.MessageText.Inlines.Add(new Run("\n\n현재 미리보기 값을 새 Review Offset으로 적용하시겠습니까?"));
+        return dialog;
     }
 
     public CRecipeConfirmDialog(string title, string message, string confirmText = "확인", bool useDangerStyle = true)
