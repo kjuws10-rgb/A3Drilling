@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems><DebugType>portable</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" /><Compile Include="PanelCases.cs" /><Compile Include="ViewCases.cs" />
+    <Compile Include="StandIns.cs" /><Compile Include="obj/ProductionProjections.g.cs" />
+    <Compile Include="../../Drilling.UI/Menu/Menus/CManualPowerStagePanel.cs" Link="Production/CManualPowerStagePanel.cs" />
+    <Compile Include="../../Drilling.UI/Menu/CButtonCommand.cs" Link="Production/CButtonCommand.cs" />
+    <Compile Include="../../Drilling.UI/Views/CManualPowerStageView.xaml.cs" Link="Production/CManualPowerStageView.xaml.cs" />
+    <Page Include="../../Drilling.UI/Views/CManualPowerStageView.xaml" Link="CManualPowerStageView.xaml" />
+    <Compile Include="../../Drilling.UI/Popup/CValueInputDialog.xaml.cs" Link="Production/CValueInputDialog.xaml.cs" />
+    <Page Include="../../Drilling.UI/Popup/CValueInputDialog.xaml" Link="CValueInputDialog.xaml" />
+  </ItemGroup>
+  <Target Name="PrepareExactProductionProjections" BeforeTargets="MarkupCompilePass1;CoreCompile">
+    <Exec Command="&quot;$(PythonExe)&quot; &quot;$(MSBuildProjectDirectory)/prepare_sources.py&quot;" />
+  </Target>
+  <PropertyGroup><PythonExe Condition="'$(PythonExe)' == ''">python</PythonExe></PropertyGroup>
+</Project>

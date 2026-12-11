@@ -11,6 +11,14 @@ public partial class CManualPowerStageView : UserControl
 {
     private Window? _window;
     private Button? _heldJog;
+    private CManualPowerStagePanel? _heldJogPanel;
+    private Button? _stepMouseButton;
+    private CManualPowerStagePanel? _stepMousePanel;
+    private bool _stepMouseReleased;
+    private Button? _stepKeyButton;
+    private CManualPowerStagePanel? _stepKeyPanel;
+    private Key? _stepKey;
+    private bool _stepMoveInFlight;
     private CManualPowerStagePanel? Panel => DataContext as CManualPowerStagePanel;
     public CManualPowerStageView() => InitializeComponent();
 
@@ -22,24 +30,23 @@ public partial class CManualPowerStageView : UserControl
     }
     private void ViewUnloaded(object sender, RoutedEventArgs e)
     {
-        // Releasing a held JOG stops it. Tab/view lifetime alone must not cancel
-        // an accepted ABS/REL move or deactivate a visible sibling's shared panel.
-        ReleaseJog(); Panel?.SetViewActive(this, false);
+        // @보호 [스테이지이동] 정리 - 입력 해제는 누름 JOG만 멈추고 이미 수락한 위치 이동은 유지한다.
+        ReleaseJog(); CancelPendingStepInput(); Panel?.SetViewActive(this, false);
         if (_window is not null) _window.Deactivated -= WindowDeactivated;
         _window = null;
     }
     private void ViewVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
-        if (!IsVisible) ReleaseJog();
+        if (!IsVisible) { ReleaseJog(); CancelPendingStepInput(); }
         Panel?.SetViewActive(this, IsLoaded && IsVisible);
     }
     private void ViewDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
-        ReleaseJog();
+        ReleaseJog(); CancelPendingStepInput();
         (e.OldValue as CManualPowerStagePanel)?.SetViewActive(this, false);
         Panel?.SetViewActive(this, IsLoaded && IsVisible);
     }
-    private void WindowDeactivated(object? sender, EventArgs e) => ReleaseJog();
+    private void WindowDeactivated(object? sender, EventArgs e) { ReleaseJog(); CancelPendingStepInput(); }
 
     private void OpenPositionInput(object sender, RoutedEventArgs e)
     {
@@ -61,35 +68,113 @@ public partial class CManualPowerStageView : UserControl
 
     private void JogMouseDown(object sender, MouseButtonEventArgs e)
     {
+        if (sender is not Button button || Panel is not { CanJog: true } panel || _heldJog is not null || _stepMoveInFlight)
+        { e.Handled = true; return; }
+        if (panel.IsStepJogEnabled)
+        {
+            // Button owns release-inside/capture semantics; no move is accepted on mouse-down.
+            button.Focus();
+            if (!ReferenceEquals(Panel, panel) || !panel.IsStepJogEnabled || !panel.CanJog)
+            { e.Handled = true; return; }
+            CancelPendingStepInput();
+            _stepMouseButton = button; _stepMousePanel = panel; _stepMouseReleased = false;
+            return;
+        }
         e.Handled = true;
-        if (sender is not Button button || _heldJog is not null || Panel?.CanJog != true) return;
         button.Focus();
+        if (!ReferenceEquals(Panel, panel) || panel.IsStepJogEnabled || !panel.CanJog) return;
         if (!button.CaptureMouse()) return;
-        _heldJog = button;
-        if (Panel.StartJog(button.Tag?.ToString() ?? "") != true) ReleaseJog();
+        _heldJog = button; _heldJogPanel = panel;
+        if (!panel.StartJog(button.Tag?.ToString() ?? "")) ReleaseJog();
     }
-    private void JogMouseUp(object sender, MouseButtonEventArgs e) { e.Handled = true; ReleaseJog(); }
-    private void JogLostCapture(object sender, MouseEventArgs e) => ReleaseJog();
+    private void JogMouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_heldJog is not null) { e.Handled = true; ReleaseJog(); return; }
+        if (ReferenceEquals(sender, _stepMouseButton) && ReferenceEquals(Panel, _stepMousePanel) && Panel?.IsStepJogEnabled == true)
+        { _stepMouseReleased = true; return; }
+        if (Panel?.IsStepJogEnabled != true) e.Handled = true;
+    }
+    private void JogLostCapture(object sender, MouseEventArgs e)
+    {
+        ReleaseJog();
+        // WPF releases capture immediately before its normal Click. Keep only that completed press.
+        if (ReferenceEquals(sender, _stepMouseButton) && !_stepMouseReleased) ClearStepMouseInput(false);
+    }
     private void JogKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key is not (Key.Space or Key.Enter)) return;
         e.Handled = true;
-        if (e.IsRepeat || _heldJog is not null || sender is not Button button || Panel?.CanJog != true) return;
-        _heldJog = button;
-        if (Panel.StartJog(button.Tag?.ToString() ?? "") != true) ReleaseJog();
+        if (e.IsRepeat || _heldJog is not null || _stepMoveInFlight || _stepKey is not null ||
+            sender is not Button button || Panel is not { CanJog: true } panel) return;
+        if (panel.IsStepJogEnabled)
+        {
+            ClearStepMouseInput(true);
+            _stepKeyButton = button; _stepKeyPanel = panel; _stepKey = e.Key;
+            return;
+        }
+        _heldJog = button; _heldJogPanel = panel;
+        if (!panel.StartJog(button.Tag?.ToString() ?? "")) ReleaseJog();
     }
     private void JogKeyUp(object sender, KeyEventArgs e)
     {
         if (e.Key is not (Key.Space or Key.Enter)) return;
-        e.Handled = true; ReleaseJog();
+        e.Handled = true;
+        if (_stepKey is not null)
+        {
+            var button = _stepKeyButton;
+            var activate = e.Key == _stepKey && ReferenceEquals(sender, button) && ReferenceEquals(Panel, _stepKeyPanel)
+                && Panel?.IsStepJogEnabled == true;
+            if (e.Key != _stepKey) return;
+            ClearStepKeyInput();
+            if (activate && button is not null) button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, button));
+            return;
+        }
+        ReleaseJog();
     }
-    private void JogLostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => ReleaseJog();
+    private async void JogClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is not Button button || _heldJog is not null || _stepKey is not null || _stepMoveInFlight ||
+            Panel is not { IsStepJogEnabled: true, CanJog: true } panel) return;
+        if (_stepMouseButton is not null && (!ReferenceEquals(button, _stepMouseButton) ||
+            !ReferenceEquals(panel, _stepMousePanel) || !_stepMouseReleased)) return;
+        ClearStepMouseInput(false); ClearStepKeyInput();
+        // @보호 [스테이지이동] 요청 - 클릭 이동은 held 상태를 만들지 않아 release/focus가 수락한 이동을 취소하지 않는다.
+        _stepMoveInFlight = true;
+        try { await panel.StepJogAsync(button.Tag?.ToString() ?? ""); }
+        finally { _stepMoveInFlight = false; }
+    }
+    private void JogLostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    { ReleaseJog(); CancelPendingStepInput(); }
+    private void JogModeChanged(object sender, RoutedEventArgs e)
+    { ReleaseJog(); CancelPendingStepInput(); }
+    private void OpenJogStepInput(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button button || Panel is not { IsStepJogEnabled: true, CanEdit: true } panel) return;
+        var speed = button.Tag?.ToString() == "JOG_STEP_SPEED";
+        var dialog = new CValueInputDialog(speed ? "JOG 클릭 이동 공통 속도 (mm/sec)" : "JOG 클릭 이동 공통 거리 (mm)",
+            speed ? panel.JogStepSpeed : panel.JogStepDistance, EN_RECIPE_DATA_TYPE.Double, double.Epsilon, double.MaxValue)
+        { Owner = Window.GetWindow(this) };
+        ReleaseJog(); CancelPendingStepInput();
+        if (dialog.ShowDialog() != true || !ReferenceEquals(Panel, panel) || !panel.CanEdit || !panel.IsStepJogEnabled) return;
+        if (speed) panel.JogStepSpeed = dialog.ResultValue; else panel.JogStepDistance = dialog.ResultValue;
+    }
+    private void ClearStepKeyInput()
+    { _stepKeyButton = null; _stepKeyPanel = null; _stepKey = null; }
+    private void ClearStepMouseInput(bool releaseCapture)
+    {
+        var button = _stepMouseButton;
+        _stepMouseButton = null; _stepMousePanel = null; _stepMouseReleased = false;
+        if (releaseCapture && button?.IsMouseCaptured == true) button.ReleaseMouseCapture();
+    }
+    private void CancelPendingStepInput() { ClearStepKeyInput(); ClearStepMouseInput(true); }
     private void ReleaseJog()
     {
         var button = _heldJog;
         if (button is null) return;
-        _heldJog = null;
-        Panel?.Stop();
+        var panel = _heldJogPanel;
+        _heldJog = null; _heldJogPanel = null;
+        panel?.StopHoldJog();
         if (button.IsMouseCaptured) button.ReleaseMouseCapture();
     }
 }

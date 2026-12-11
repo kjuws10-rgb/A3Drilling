@@ -5,6 +5,7 @@
              DataContextChanged="ViewDataContextChanged"
              FontFamily="Segoe UI" FontSize="13" Foreground="{DynamicResource TextPrimaryBrush}">
     <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="StepJogVisibility" />
         <Style x:Key="StagePanel" TargetType="Border">
             <Setter Property="Background" Value="{DynamicResource PanelBackgroundBrush}" />
             <Setter Property="BorderBrush" Value="{DynamicResource ButtonSecondaryBorderBrush}" />
@@ -42,6 +43,7 @@
         </Style>
         <Style x:Key="JogButton" TargetType="Button" BasedOn="{StaticResource StageButton}">
             <Setter Property="FontSize" Value="17" /><Setter Property="Margin" Value="3" />
+            <Setter Property="ClickMode" Value="Release" />
             <Setter Property="IsEnabled" Value="{Binding CanJog}" />
             <EventSetter Event="PreviewMouseLeftButtonDown" Handler="JogMouseDown" />
             <EventSetter Event="PreviewMouseLeftButtonUp" Handler="JogMouseUp" />
@@ -49,6 +51,7 @@
             <EventSetter Event="PreviewKeyDown" Handler="JogKeyDown" />
             <EventSetter Event="PreviewKeyUp" Handler="JogKeyUp" />
             <EventSetter Event="LostKeyboardFocus" Handler="JogLostKeyboardFocus" />
+            <EventSetter Event="Click" Handler="JogClick" />
         </Style>
     </UserControl.Resources>
     <Grid x:Name="StageMotionContent">
@@ -139,11 +142,32 @@
         </Border>
         <Border Grid.Row="3" Style="{StaticResource StagePanel}">
             <Grid><Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-                <TextBlock Text="JOG MOVE" Style="{StaticResource StageTitle}" />
+                <DockPanel>
+                    <CheckBox DockPanel.Dock="Right" Content="클릭 이동" FontSize="12" VerticalAlignment="Center"
+                              Foreground="{DynamicResource TextPrimaryBrush}"
+                              IsChecked="{Binding IsStepJogEnabled, Mode=TwoWay}" IsEnabled="{Binding CanEdit}"
+                              Checked="JogModeChanged" Unchecked="JogModeChanged"
+                              ToolTip="체크하면 공통 거리와 속도로 한 번씩 상대이동합니다." />
+                    <TextBlock Text="JOG MOVE" Style="{StaticResource StageTitle}" />
+                </DockPanel>
                 <Viewbox Grid.Row="1" Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Center" VerticalAlignment="Center">
-                <Grid Width="282" Height="132" IsEnabled="{Binding CanJog}">
+                <Grid Width="282" Height="132">
                     <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
                     <Grid.RowDefinitions><RowDefinition /><RowDefinition /><RowDefinition /></Grid.RowDefinitions>
+                    <StackPanel Grid.Row="0" Grid.Column="0" Margin="3"
+                                Visibility="{Binding IsStepJogEnabled, Converter={StaticResource StepJogVisibility}}">
+                        <TextBlock Text="공통 거리 (mm)" FontSize="9.5" HorizontalAlignment="Center" />
+                        <Button Content="{Binding JogStepDistance}" Tag="JOG_STEP_DISTANCE" Click="OpenJogStepInput"
+                                Style="{StaticResource StageInput}" Height="22" FontSize="11" Margin="0,2,0,0"
+                                IsEnabled="{Binding CanEdit}" ToolTip="4방향 공통 클릭 이동 거리 (mm)" />
+                    </StackPanel>
+                    <StackPanel Grid.Row="0" Grid.Column="2" Margin="3"
+                                Visibility="{Binding IsStepJogEnabled, Converter={StaticResource StepJogVisibility}}">
+                        <TextBlock Text="공통 속도 (mm/s)" FontSize="9.5" HorizontalAlignment="Center" />
+                        <Button Content="{Binding JogStepSpeed}" Tag="JOG_STEP_SPEED" Click="OpenJogStepInput"
+                                Style="{StaticResource StageInput}" Height="22" FontSize="11" Margin="0,2,0,0"
+                                IsEnabled="{Binding CanEdit}" ToolTip="4방향 공통 클릭 이동 속도 (mm/sec)" />
+                    </StackPanel>
                     <Button Grid.Row="0" Grid.Column="1" Content="Y +" Tag="Y+" Style="{StaticResource JogButton}" />
                     <Button Grid.Row="1" Grid.Column="0" Content="X -" Tag="X-" Style="{StaticResource JogButton}" />
                     <Border Grid.Row="1" Grid.Column="1" BorderBrush="{DynamicResource ButtonSecondaryBorderBrush}" BorderThickness="1" Background="{DynamicResource GridBackgroundBrush}" Margin="3" CornerRadius="3" />
@@ -151,7 +175,7 @@
                     <Button Grid.Row="2" Grid.Column="1" Content="Y -" Tag="Y-" Style="{StaticResource JogButton}" />
                 </Grid>
                 </Viewbox>
-                <TextBlock Grid.Row="2" Text="SIM 전용 · 실제 JOG 명령 미연결" FontSize="11" HorizontalAlignment="Center" />
+                <TextBlock Grid.Row="2" Text="{Binding JogHint}" FontSize="11" HorizontalAlignment="Center" />
             </Grid>
         </Border>
         <Button Grid.Row="4" Content="STOP" Command="{Binding StopCommand}" Style="{StaticResource StageButton}" Background="Firebrick" Height="36" Margin="0,6,0,0" FontSize="15" />

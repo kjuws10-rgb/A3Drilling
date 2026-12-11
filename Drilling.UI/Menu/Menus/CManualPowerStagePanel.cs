@@ -35,6 +35,8 @@ public sealed class CManualStageMoveOperation(
         try
         {
             Changed?.Invoke();
+            // @보호 [스테이지이동] 요청 - 시작 상태 알림에서 STOP된 작업은 이동 callback까지 전달하지 않는다.
+            cancellation.Token.ThrowIfCancellationRequested();
             await move(axis, value, relative, speed, cancellation.Token);
         }
         finally
@@ -79,6 +81,10 @@ public sealed class CManualPowerStagePanel : INotifyPropertyChanged
     private int _generation;
     private bool _reserved;
     private bool _sharedMoveRunning;
+    private bool _isStepJogEnabled;
+    private string _jogStepDistance = "0.100", _jogStepSpeed = "5.000";
+    private bool _stepJogRunning;
+    private CancellationTokenSource? _stepJogCancellation;
     private string _motionMessage = "";
     public event PropertyChangedEventHandler? PropertyChanged;
     public IReadOnlyList<CManualPowerStageAxis> Axes { get; }
@@ -93,18 +99,46 @@ public sealed class CManualPowerStagePanel : INotifyPropertyChanged
     };
     public bool IsSimulation => _connectionState == EN_COMM_STATE.Simulation;
     public bool CanMove => (IsSimulation || _connectionState == EN_COMM_STATE.Online && _stageMove is not null)
-        && _active && !_measurementRunning && !_confirming && (!IsSimulation || !_simulation.IsReserved) && _stageMove?.CanStop != true;
-    public bool CanJog => IsSimulation && CanMove;
-    public bool CanStop => _stageMove?.CanStop == true || IsSimulation && !_simulation.IsReserved;
-    public bool CanEdit => !_measurementRunning && !_confirming && (!IsSimulation || !_simulation.IsReserved) && _stageMove?.CanStop != true;
+        && _active && !_measurementRunning && !_confirming && !_stepJogRunning
+        && (!IsSimulation || !_simulation.IsReserved) && _stageMove?.CanStop != true;
+    public bool CanJog => (IsStepJogEnabled || IsSimulation) && CanMove;
+    public bool CanStop => _stepJogRunning || _stageMove?.CanStop == true || IsSimulation && !_simulation.IsReserved;
+    public bool CanEdit => !_measurementRunning && !_confirming && !_stepJogRunning
+        && (!IsSimulation || !_simulation.IsReserved) && _stageMove?.CanStop != true;
+    public bool IsStepJogEnabled
+    {
+        get => _isStepJogEnabled;
+        set
+        {
+            if (_isStepJogEnabled == value || !CanEdit) return;
+            // @상태 [스테이지이동] 전환 - 누름 JOG만 해제하며 이미 허가된 ABS/REL 이동을 취소하지 않는다.
+            StopHoldJog();
+            _isStepJogEnabled = value;
+            _motionMessage = "";
+            Notify(); Notify(nameof(JogHint)); UpdateCommands();
+        }
+    }
+    public string JogStepDistance
+    {
+        get => _jogStepDistance;
+        set { if (!CanEdit || _jogStepDistance == value) return; _jogStepDistance = value; Notify(); }
+    }
+    public string JogStepSpeed
+    {
+        get => _jogStepSpeed;
+        set { if (!CanEdit || _jogStepSpeed == value) return; _jogStepSpeed = value; Notify(); }
+    }
+    public string JogHint => IsStepJogEnabled ? "클릭 1회 · 지정 거리 상대이동" : "SIM 전용 · 누르는 동안 연속 JOG";
     public string StatusText => _connectionState == EN_COMM_STATE.Offline ? "MELSEC 연결 대기" :
         _stageMove?.IsStopping == true ? "STOPPING · 이동 신호 정리 대기" :
+        _stepJogRunning ? "클릭 상대이동 · 이동/완료 확인 중" :
         _stageMove?.CanStop == true ? "Process Move · 허가/이동/완료 확인 중" :
         _measurementRunning ? "PowerMeasure 진행 중 · 수동 이동 차단" :
         _motionMessage.Length > 0 ? _motionMessage :
-        !IsSimulation ? (_stageMove is null ? "현재값 표시 · 실제 이동 연결 대기" : "MELSEC · ABS/REL 공통 Process Move · 실제 JOG 미지원") :
+        !IsSimulation ? (_stageMove is null ? "현재값 표시 · 실제 이동 연결 대기"
+            : IsStepJogEnabled ? "MELSEC · 클릭 상대이동" : "MELSEC · ABS/REL 공통 Process Move · 실제 연속 JOG 미지원") :
         _simulation.IsReserved ? "SIMULATION · MOF 진행 중" :
-        "SIMULATION · JOG 속도 5 mm/sec";
+        IsStepJogEnabled ? "SIMULATION · 클릭 상대이동" : "SIMULATION · JOG 속도 5 mm/sec";
 
     public CManualPowerStagePanel(
         Func<IReadOnlyList<ST_MOTOR_STATUS_ITEM>> readCachedStatus,
@@ -233,6 +267,7 @@ public sealed class CManualPowerStagePanel : INotifyPropertyChanged
 
     public bool StartJog(string direction)
     {
+        if (IsStepJogEnabled) return false;
         if (MoveAllowed?.Invoke() == false) return false;
         Refresh();
         if (!CanJog) return false;
@@ -247,9 +282,81 @@ public sealed class CManualPowerStagePanel : INotifyPropertyChanged
         catch (InvalidOperationException error) { _warn(error.Message); return false; }
     }
 
+    public async Task StepJogAsync(string direction)
+    {
+        if (!IsStepJogEnabled || _stepJogRunning) return;
+        CancellationTokenSource? cancellation = null;
+        try
+        {
+            Refresh();
+            var generation = _generation;
+            if (!IsStepJogEnabled || !CanMove || MoveAllowed?.Invoke() == false) return;
+            // @보호 [스테이지이동] 검증 - 허용 확인창 중 STOP·메뉴 전환이 있었으면 이전 클릭을 뒤늦게 실행하지 않는다.
+            Refresh();
+            if (!IsStepJogEnabled || !CanMove || generation != _generation) return;
+            var target = direction switch
+            {
+                "Y+" => (EN_MANUAL_STAGE_AXIS.StageY, 1), "Y-" => (EN_MANUAL_STAGE_AXIS.StageY, -1),
+                "X-" => (EN_MANUAL_STAGE_AXIS.ReviewX, -1), "X+" => (EN_MANUAL_STAGE_AXIS.ReviewX, 1),
+                _ => (EN_MANUAL_STAGE_AXIS.StageY, 0)
+            };
+            if (target.Item2 == 0) { _warn("JOG 이동 방향을 확인해 주세요."); return; }
+            if (!double.TryParse(JogStepDistance, NumberStyles.Float, CultureInfo.InvariantCulture, out var distance)
+                || !double.IsFinite(distance) || distance <= 0)
+            { _warn("클릭 이동 거리는 0보다 큰 숫자로 입력해 주세요. (mm)"); return; }
+            if (!double.TryParse(JogStepSpeed, NumberStyles.Float, CultureInfo.InvariantCulture, out var speed)
+                || !double.IsFinite(speed) || speed <= 0)
+            { _warn("클릭 이동 속도는 0보다 큰 숫자로 입력해 주세요. (mm/sec)"); return; }
+
+            // @보호 [스테이지이동] 조건동결 - 한 클릭의 거리/속도를 고정하고 완료·STOP 정리 전 다음 클릭을 받지 않는다.
+            _stepJogRunning = true;
+            _stepJogCancellation = cancellation = new();
+            _motionMessage = "";
+            UpdateCommands();
+            // @보호 [스테이지이동] 요청 - 상태 알림의 동기 STOP도 실제 이동 delegate를 호출하기 전에 반영한다.
+            cancellation.Token.ThrowIfCancellationRequested();
+            if (IsSimulation) _animation.Start();
+            if (_stageMove is not null)
+            {
+                // @좌표 [스테이지이동] 요청 - 현재 위치+부호 거리(mm)는 기존 공통 REL 시퀀스의 fresh feedback으로 계산한다.
+                await _stageMove.Move(target.Item1, target.Item2 * distance, relative: true, speed);
+            }
+            else
+            {
+                _simulation.Move(target.Item1, target.Item2 * distance, relative: true, speed);
+                // @시뮬 [스테이지이동] 완료 - 장치 delegate가 없는 미리보기도 실제 target 도착까지 입력 잠금을 유지한다.
+                while (_simulation.GetSnapshot().Any(axis => axis.Axis == target.Item1 && axis.IsMoving))
+                    await Task.Delay(20, cancellation.Token);
+            }
+            cancellation.Token.ThrowIfCancellationRequested();
+            _motionMessage = IsSimulation ? "SIMULATION · 클릭 이동 완료" : "MELSEC · 클릭 이동 완료";
+        }
+        catch (OperationCanceledException) { _motionMessage = "이동 중지 · 공통 시퀀스 정리 상태를 확인하세요."; }
+        catch (Exception error) { _motionMessage = error.Message; _warn(error.Message); }
+        finally
+        {
+            if (cancellation is not null)
+            {
+                _stepJogCancellation = null;
+                _stepJogRunning = false;
+                cancellation.Dispose();
+                Refresh(); UpdateCommands();
+            }
+        }
+    }
+
+    public void StopHoldJog()
+    {
+        // @보호 [스테이지이동] 정리 - 마우스/키 해제는 연속 JOG만 멈추고 고정 거리 target·공통 이동 token은 유지한다.
+        _simulation.StopJog();
+        if (IsSimulation) RefreshSimulation();
+    }
+
     public void Stop(bool includeSharedMove = false)
     {
         _generation++;
+        try { _stepJogCancellation?.Cancel(); }
+        catch (ObjectDisposedException) { }
         _stageMove?.Stop(includeSharedMove);
         if (_stageMove?.IsRunning != true && !_simulation.IsReserved) _simulation.Stop();
         _animation.Stop();
