@@ -152,7 +152,7 @@ public partial class CManualPowerStageView : UserControl
     {
         if (sender is not Button button || Panel is not { IsStepJogEnabled: true, CanEdit: true } panel) return;
         var speed = button.Tag?.ToString() == "JOG_STEP_SPEED";
-        var dialog = new CValueInputDialog(speed ? "JOG 클릭 이동 공통 속도 (mm/sec)" : "JOG 클릭 이동 공통 거리 (mm)",
+        var dialog = new CValueInputDialog(speed ? "Click Move - Speed (mm/s)" : "Click Move - Distance (mm)",
             speed ? panel.JogStepSpeed : panel.JogStepDistance, EN_RECIPE_DATA_TYPE.Double, double.Epsilon, double.MaxValue)
         { Owner = Window.GetWindow(this) };
         ReleaseJog(); CancelPendingStepInput();

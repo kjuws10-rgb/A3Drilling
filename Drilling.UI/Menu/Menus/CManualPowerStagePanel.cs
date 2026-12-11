@@ -128,7 +128,7 @@ public sealed class CManualPowerStagePanel : INotifyPropertyChanged
         get => _jogStepSpeed;
         set { if (!CanEdit || _jogStepSpeed == value) return; _jogStepSpeed = value; Notify(); }
     }
-    public string JogHint => IsStepJogEnabled ? "클릭 1회 · 지정 거리 상대이동" : "SIM 전용 · 누르는 동안 연속 JOG";
+    public string JogHint => IsStepJogEnabled ? "One click = one relative move" : "SIM only - press and hold to jog";
     public string StatusText => _connectionState == EN_COMM_STATE.Offline ? "MELSEC 연결 대기" :
         _stageMove?.IsStopping == true ? "STOPPING · 이동 신호 정리 대기" :
         _stepJogRunning ? "클릭 상대이동 · 이동/완료 확인 중" :

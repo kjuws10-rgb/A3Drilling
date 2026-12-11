@@ -20,16 +20,21 @@ internal static partial class Program
     {
         public readonly CManualPowerStageView View;
         public readonly Window Window;
-        public ViewHost(Fixture fixture, double width = 340)
+        public readonly string Theme;
+        public ViewHost(Fixture fixture, double width = 340, string theme = "Dark")
         {
-            View = new() { DataContext = fixture.Panel };
-            Window = new() { Content = View, Width = width, Height = 700, Left = -20000, Top = -20000,
+            Theme = theme;
+            Window = new() { Width = width, Height = 700, Left = -20000, Top = -20000,
                 WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false };
-            Window.Resources["TextPrimaryBrush"] = Brushes.White;
-            Window.Resources["PanelBackgroundBrush"] = new SolidColorBrush(Color.FromRgb(35, 42, 53));
-            Window.Resources["ButtonSecondaryBorderBrush"] = Brushes.SlateGray;
-            Window.Resources["GridBackgroundBrush"] = new SolidColorBrush(Color.FromRgb(45, 54, 68));
-            Window.Resources["AccentTextBrush"] = Brushes.LightSkyBlue;
+            // Load only the unmodified brush dictionary. The equipment App and theme manager are not started.
+            var directory = new DirectoryInfo(AppContext.BaseDirectory);
+            while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Drilling.UI", "Themes", "Theme" + theme + ".xaml")))
+                directory = directory.Parent;
+            if (directory is null) throw new FileNotFoundException("Production theme dictionary not found: " + theme);
+            var themePath = Path.Combine(directory.FullName, "Drilling.UI", "Themes", "Theme" + theme + ".xaml");
+            Window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri(themePath, UriKind.Absolute) });
+            Window.Background = (Brush)Window.FindResource("WindowBackgroundBrush");
+            View = new() { DataContext = fixture.Panel }; Window.Content = View;
             Window.Show(); Window.UpdateLayout();
             Assert(View.IsLoaded && View.IsVisible, "Actual WPF view failed to load.");
         }
@@ -105,14 +110,21 @@ internal static partial class Program
         {
             using var f = new Fixture(); using var h = new ViewHost(f);
             Assert(h.Mode.IsChecked == false);
-            Assert(ReferenceEquals(h.Mode.Foreground, h.Window.Resources["TextPrimaryBrush"]), "Dark-theme checkbox text must resolve the shared foreground resource.");
+            Assert(ReferenceEquals(h.Mode.Foreground, h.Window.FindResource("TextPrimaryBrush")), "Checkbox text must resolve the production theme foreground resource.");
+            Assert(h.Mode.Content?.ToString() == "Click Move");
+            Assert(ReferenceEquals(h.Mode.Style, h.View.FindResource("StageJogOption")));
+            Assert(!h.Mode.Style.Setters.OfType<Setter>().Any(s => s.Property == Control.TemplateProperty), "Keep the native WPF checkbox template.");
             Assert(!h.Editor("JOG_STEP_DISTANCE").IsVisible && !h.Editor("JOG_STEP_SPEED").IsVisible);
             h.Mode.IsChecked = true; h.Layout(); Assert(f.Panel.IsStepJogEnabled);
+            Assert(f.Panel.JogHint == "One click = one relative move");
+            Assert(Descendants<TextBlock>(h.View).Any(t => t.Text == "Distance (mm)" && t.IsVisible));
+            Assert(Descendants<TextBlock>(h.View).Any(t => t.Text == "Speed (mm/s)" && t.IsVisible));
             Assert(h.Editor("JOG_STEP_DISTANCE").IsVisible && h.Editor("JOG_STEP_SPEED").IsVisible);
             Assert(h.Editor("JOG_STEP_DISTANCE").Content?.ToString() == "0.100");
             Assert(h.Editor("JOG_STEP_SPEED").Content?.ToString() == "5.000");
             foreach (var tag in new[] { "Y+", "Y-", "X-", "X+" }) Assert(h.Direction(tag).IsEnabled);
             h.Mode.IsChecked = false; h.Layout(); Assert(!f.Panel.IsStepJogEnabled);
+            Assert(f.Panel.JogHint == "SIM only - press and hold to jog");
             Assert(!h.Editor("JOG_STEP_DISTANCE").IsVisible && !h.Editor("JOG_STEP_SPEED").IsVisible);
             SaveView(h, "manual-jog-unchecked-view.png");
             return Task.CompletedTask;
@@ -235,7 +247,11 @@ internal static partial class Program
         {
             using var f = new Fixture(); f.Step(); using var h = new ViewHost(f);
             foreach (var (tag, value) in new[] { ("JOG_STEP_DISTANCE", "0.2500"), ("JOG_STEP_SPEED", "8.125") })
-                DialogAction(h, h.Editor(tag), d => { ((TextBox)d.FindName("ValueTextBox")).Text = value; Invoke(d, "OkClick", d, new RoutedEventArgs()); });
+                DialogAction(h, h.Editor(tag), d =>
+                {
+                    Assert(((TextBlock)d.FindName("PromptText")).Text == (tag == "JOG_STEP_SPEED" ? "Click Move - Speed (mm/s)" : "Click Move - Distance (mm)"));
+                    ((TextBox)d.FindName("ValueTextBox")).Text = value; Invoke(d, "OkClick", d, new RoutedEventArgs());
+                });
             Assert(f.Panel.JogStepDistance == "0.2500" && f.Panel.JogStepSpeed == "8.125");
             return Task.CompletedTask;
         });
@@ -286,7 +302,9 @@ internal static partial class Program
         foreach (var width in new[] { 300.0, 340.0, 420.0 })
             await Case("view_narrow_layout_" + width, () =>
             {
-                using var f = new Fixture(); f.Step(); using var h = new ViewHost(f, width); h.Layout();
+                foreach (var theme in new[] { "Light", "Dark" })
+                {
+                using var f = new Fixture(); f.Step(); using var h = new ViewHost(f, width, theme); h.Layout();
                 var buttons = new[] { "Y+", "Y-", "X-", "X+", "JOG_STEP_DISTANCE", "JOG_STEP_SPEED" }
                     .Select(t => t.StartsWith("JOG") ? h.Editor(t) : h.Direction(t)).ToArray();
                 var rectangles = buttons.Select(b => b.TransformToAncestor(h.View).TransformBounds(new Rect(b.RenderSize))).ToArray();
@@ -296,15 +314,27 @@ internal static partial class Program
                     Assert(rectangles[i].Left >= -1 && rectangles[i].Right <= h.View.ActualWidth + 1);
                     for (var j = 0; j < i; j++) Assert(!rectangles[i].IntersectsWith(rectangles[j]), "JOG/editor controls overlap.");
                 }
-                File.WriteAllText(Path.Combine(_output, "layout-" + (int)width + ".json"), JsonSerializer.Serialize(new
-                { width, height = h.View.ActualHeight, scope = "Actual WPF measure/arrange, synthetic host resources; JOG and shared input controls only",
+                var option = h.Mode.TransformToAncestor(h.View).TransformBounds(new Rect(h.Mode.RenderSize));
+                var title = Descendants<TextBlock>(h.View).Single(t => t.Text == "JOG MOVE");
+                var titleBounds = title.TransformToAncestor(h.View).TransformBounds(new Rect(title.RenderSize));
+                Assert(h.Mode.ActualHeight >= 24 && option.Left >= 0 && option.Right <= h.View.ActualWidth);
+                Assert(!option.IntersectsWith(titleBounds), "English option must fit beside the JOG title.");
+                Assert(h.Mode.Template is not null && ReferenceEquals(h.Mode.Foreground, h.Window.FindResource("TextPrimaryBrush")));
+                File.WriteAllText(Path.Combine(_output, "layout-" + theme.ToLowerInvariant() + "-" + (int)width + ".json"), JsonSerializer.Serialize(new
+                { width, theme, height = h.View.ActualHeight, scope = "Actual WPF measure/arrange with unchanged production theme brush dictionaries; JOG and shared input controls only",
+                    option = new { content = h.Mode.Content?.ToString(), left = option.Left, top = option.Top, width = option.Width, height = option.Height,
+                        foreground = ((SolidColorBrush)h.Mode.Foreground).Color.ToString(), nativeTemplatePresent = h.Mode.Template is not null },
                     controls = buttons.Select((b, i) => new { tag = b.Tag?.ToString(), left = rectangles[i].Left, top = rectangles[i].Top,
                         width = rectangles[i].Width, height = rectangles[i].Height, visible = b.IsVisible, enabled = b.IsEnabled }),
                     existingDataGrid = Descendants<DataGrid>(h.View).Select(g => new { width = g.ActualWidth, height = g.ActualHeight,
                         columns = g.Columns.Select(c => new { width = c.ActualWidth, requested = c.Width.ToString() }) }) }, new JsonSerializerOptions { WriteIndented = true }));
                 if (width == 340)
                 {
-                    SaveView(h, "manual-jog-step-view.png");
+                    SaveView(h, "manual-jog-step-" + theme.ToLowerInvariant() + ".png");
+                    h.Mode.IsChecked = false; h.Layout();
+                    Assert(!h.Editor("JOG_STEP_DISTANCE").IsVisible && !h.Editor("JOG_STEP_SPEED").IsVisible);
+                    SaveView(h, "manual-jog-unchecked-" + theme.ToLowerInvariant() + ".png");
+                }
                 }
                 return Task.CompletedTask;
             });

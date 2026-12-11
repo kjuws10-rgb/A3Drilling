@@ -42,7 +42,7 @@ internal static partial class Program
             .Where(n => n.StartsWith("Aerotech", StringComparison.OrdinalIgnoreCase) || n.StartsWith("ACS.SPii", StringComparison.OrdinalIgnoreCase)
                 || n is "CmdLib" or "CmdLib8742" or "DeviceIOLib" or "NpEthernet" or "Newport.XPS.CommandInterface").ToArray();
         await Case("vendor_device_assembly_loads_zero", () => { Assert(forbidden.Length == 0, string.Join(',', forbidden)); return Task.CompletedTask; });
-        var result = new { schema = "manual-jog-step-harness/1", version = "12.11.2", passed = _failures == 0,
+        var result = new { schema = "manual-jog-step-harness/1", version = "12.11.3", passed = _failures == 0,
             tests = Checks.Count, failures = _failures, assertions = _assertions, panelOnly,
             scope = "Actual linked panel/view/keypad/commands and exact managed simulator projections; fake motion delegate only. Not the production application or physical PLC/axis acceptance.",
             vendorDeviceAssemblyLoads = forbidden.Length, checks = Checks };

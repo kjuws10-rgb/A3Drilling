@@ -1,4 +1,4 @@
-# Manual JOG 클릭 상대이동 회귀 검사 · 12.11.2
+# Manual JOG 클릭 상대이동 회귀 검사 · 12.11.3
 
 이 도구는 새 클릭 이동과 기존 누름 JOG를 실제 Panel·View·키패드 코드로 검사한다. 설비 프로그램을 실행하거나 PLC·모터·벤더 SDK에 연결하지 않는다. WPF 전용 임시 창은 화면 밖에 만들며 검사 후 닫는다.
 
@@ -21,12 +21,13 @@ Python 실행 파일이 PATH에 없다면 `-p:PythonExe=C:\경로\python.exe`로
 | 관리형 시뮬레이터와 필요한 enum/record | `prepare_sources.py`가 기존 파일에서 이름으로 찾은 선언 원문 전체를 정확히 복사한다. namespace/import/nullable 문맥만 붙인다. 장비 Manager를 생성하지 않는다. |
 | 실제 이동 송신 경계 | fake 비동기 delegate가 축·부호·거리·속도·relative·취소 token만 기록한다. 완료·오류·정리 지연을 통제한다. |
 | 화면용 상태 브러시 | `StandIns.cs`의 세 색상만 대체한다. 동작·보정·인터록 구현을 대체하지 않는다. |
+| Light/Dark 테마 | 원본 `ThemeLight.xaml`·`ThemeDark.xaml`을 독립 WPF 창에 직접 로드한다. 설비 App·ThemeManager는 시작하지 않는다. |
 
 `obj/production-projection.json`에는 추출한 원본 경로·전체 파일 SHA256·선언 SHA256·줄 범위가 기록된다. `compiled-source-audit.json`은 portable PDB에 저장된 컴파일 입력 체크섬과 현재 파일 바이트를 대조한다. 따라서 옛 코드 사본으로 통과한 결과를 현재 소스 결과로 바꾸어 부르지 않는다.
 
 ## 검사 내용과 최종 실행
 
-2026-12-11 최종 전량은 **74/74 통과, 428 assertions, 장비 벤더 assembly load 0**, 검사 프로젝트 컴파일 경고·오류 0이다. 결과물은 실행 시 생성되며 Git에 넣지 않는다.
+12.11.3 최종 전량은 **74/74 통과, 541 assertions, 장비 벤더 assembly load 0**, 검사 프로젝트 컴파일 경고·오류 0이다. 두 테마에서 기존 케이스의 표시·배치 확인을 확장했으며 이전 실행과 합산한 수치가 아니다. 결과물은 실행 시 생성되며 Git에 넣지 않는다.
 
 - 네 방향의 공통 거리·속도, `StageY`/`ReviewX` 축 대응과 상대이동 부호.
 - 거리·속도의 0·음수·NaN·Infinity·overflow·문자 입력 거부.
@@ -37,7 +38,7 @@ Python 실행 파일이 PATH에 없다면 `-p:PythonExe=C:\경로\python.exe`로
 - 실제 공통 입력 키패드, 체크 해제 시 입력 숨김, 동작 중 편집 차단, 300/340/420 폭의 네 방향·두 입력 bbox 크기와 겹침 없음.
 - 기존 ABS/REL 확인과 고정 SIM target 보존.
 
-`artifacts/final/result.json`이 판정의 기준이다. `layout-*.json`은 실제 WPF measure/arrange bbox, 두 PNG는 가짜 상태·브러시를 사용한 독립 화면이다. ContextIdle까지 초기 레이아웃 계산을 진행한 뒤 캡처하며 기존 DataGrid 컬럼 폭도 진단으로 남긴다. 생산 앱 전체의 색상·그리드 스타일을 검증하는 자료는 아니다.
+실행 출력 폴더의 `result.json`이 판정의 기준이다. `layout-light/dark-300/340/420.json`은 실제 WPF measure/arrange bbox다. `manual-jog-step-light/dark.png`와 `manual-jog-unchecked-light/dark.png`는 원본 테마 브러시와 가짜 축 상태를 사용한 독립 화면이다. ContextIdle까지 초기 레이아웃 계산을 진행한 뒤 캡처하며 기존 DataGrid 컬럼 폭도 진단으로 남긴다. 생산 App 전체의 리소스·그리드 스타일이나 실제 장비 상태를 검증하는 자료는 아니다.
 
 ## 판정의 한계
 
