@@ -733,6 +733,9 @@
                     scannerStatusLogger.Start();
                     WaitAutomationHeadScriptsComplete(processModel, headScripts, cancellationToken);
                 }
+                // All selected machining Tasks completed. Latch before display/logging,
+                // inspection, usage counters or late STOP can obscure that physical result.
+                if (headScripts.Length > 0) RecordCompletedManualShift(processModel);
             }
             catch
             {
@@ -1542,6 +1545,13 @@
                 parameters[setting.Key] = setting.Value;
             }
 
+            // Shift is a frozen per-run request, not a live Option/Motor override.
+            // This also preserves the explicit zero Shift of AUTO requests.
+            foreach (var key in new[] { "SHIFT_OFFSET_X", "SHIFT_OFFSET_Y", CManualShiftOffsetState.RunIdParameter })
+            {
+                if (sourceParameters.TryGetValue(key, out var value)) parameters[key] = value;
+                else if (key == CManualShiftOffsetState.RunIdParameter) parameters.Remove(key);
+            }
             MergeLatestReviewOffsets(recipeId, parameters, cancellationToken);
             return parameters;
         }
@@ -3582,7 +3592,7 @@
                 await _manualMofActions.RunAsync("COMPLETE", () => ReleaseCompletedStageTasks(token)).ConfigureAwait(false);
                 success = true;
                 message = "MOF 가공 완료";
-                var completion = new ST_MANUAL_MOF_COMPLETION(DateTimeOffset.Now, shiftOffsetX, shiftOffsetY);
+                var completion = CreateManualShiftCompletion(request.ProcessId, request.RecipeId, request.Parameters);
                 lock (_sequenceLock)
                     _lastCompletedManualMof = completion;
                 try
@@ -3723,6 +3733,35 @@
             if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || !double.IsFinite(value))
                 throw new InvalidOperationException($"{key} 설정값을 확인해 주세요.");
             return value;
+        }
+
+        private static ST_MANUAL_MOF_COMPLETION CreateManualShiftCompletion(string processId, string recipeId, IReadOnlyDictionary<string, string> parameters)
+        {
+            var id = parameters.TryGetValue(CManualShiftOffsetState.RunIdParameter, out var text) && Guid.TryParse(text, out var parsed) ? parsed : Guid.Empty;
+            return new(DateTimeOffset.Now, ReadManualMofShiftOffset(parameters, "SHIFT_OFFSET_X"), ReadManualMofShiftOffset(parameters, "SHIFT_OFFSET_Y"))
+            { ShiftRunId = id, RecipeId = recipeId, ProcessId = processId };
+        }
+
+        private void RecordCompletedManualShift(ST_PROCESS_MODEL model)
+        {
+            if (!model.Parameters.TryGetValue(CManualShiftOffsetState.RunIdParameter, out var text) ||
+                !Guid.TryParse(text, out var runId) || runId == Guid.Empty) return;
+            StoreManualShiftCompletion(CreateManualShiftCompletion(model.ProcessId, model.RecipeId, model.Parameters));
+        }
+
+        private void StoreManualShiftCompletion(ST_MANUAL_MOF_COMPLETION completion)
+        {
+            lock (_sequenceLock)
+            {
+                if (completion.ShiftRunId != Guid.Empty && _lastCompletedManualMof?.ShiftRunId == completion.ShiftRunId) return;
+                _lastCompletedManualMof = completion;
+            }
+            try { SaveManualMofCompletion(_manualMofCompletionPath, completion); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // The machining already completed. Keep the in-memory proof; file I/O cannot undo it.
+                AddProcessLog("ERROR", "MANUAL_SHIFT", $"Shift history save failed: {exception.Message}");
+            }
         }
 
         private static string? ResolveManualMofCompletionPath(string? dataDirectory)
@@ -4045,6 +4084,7 @@
                     // @보호 [자동공정] Shift차단 - Manual MOF Shift Offset은 AUTO 가공과 AUTO 검사에 전달하지 않는다.
                     parameters["SHIFT_OFFSET_X"] = "0.000000";
                     parameters["SHIFT_OFFSET_Y"] = "0.000000";
+                    parameters.Remove(CManualShiftOffsetState.RunIdParameter);
                     PrepareProcess(data.ProcessId, data.RecipeId, data.GlassId, data.LotId, parameters, token, preserveSequenceActions: true);
                     await StageProcessData().PrepareDoReady(StageProcessSpeed(), token).ConfigureAwait(false);
                     await CaptureZeroLineCycle(data, token).ConfigureAwait(false);
@@ -6033,7 +6073,12 @@
         public Func<CancellationToken, Task>? ReadResults { get; init; }
     }
     public sealed record ST_MANUAL_MOF_STATUS(bool IsRunning, bool RequiresStop, string Message, string ScriptDirectory, IReadOnlyDictionary<string, ST_SEQUENCE_ACTION_STATUS> Actions);
-    public sealed record ST_MANUAL_MOF_COMPLETION(DateTimeOffset CompletedAt, double ShiftOffsetX, double ShiftOffsetY);
+    public sealed record ST_MANUAL_MOF_COMPLETION(DateTimeOffset CompletedAt, double ShiftOffsetX, double ShiftOffsetY)
+    {
+        public Guid ShiftRunId { get; init; }
+        public string RecipeId { get; init; } = "";
+        public string ProcessId { get; init; } = "";
+    }
     public static class CManualMofActionIds
     {
         public static readonly string[] All = ["PREPARE", "BUILD", "UPLOAD", "ZERO", "RUN", "SCAN", "COMPLETE"];

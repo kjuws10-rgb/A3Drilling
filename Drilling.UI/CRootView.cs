@@ -101,6 +101,8 @@ namespace Drilling.UI
         private string _selectedMonitorTab = "PRODUCT";
         private string _shiftOffsetX = "0";
         private string _shiftOffsetY = "0";
+        private bool _isShiftOffsetRelative;
+        private readonly CManualShiftOffsetState _manualShiftOffsets = new();
         private EN_SYSTEM_MODE _operationMode = EN_SYSTEM_MODE.Manual;
         private EN_AUTO_CYCLE_STATE _autoCycleState = EN_AUTO_CYCLE_STATE.Ready;
         private bool _isAutoSequenceInitializing;
@@ -492,7 +494,9 @@ namespace Drilling.UI
 
             set
             {
+                if (!CanEditManualShiftOffset) return;
                 SetProperty(ref _shiftOffsetX, NormalizeShiftOffsetText(value));
+                NotifyManualShiftOffset();
             }
         }
 
@@ -505,8 +509,35 @@ namespace Drilling.UI
 
             set
             {
+                if (!CanEditManualShiftOffset) return;
                 SetProperty(ref _shiftOffsetY, NormalizeShiftOffsetText(value));
+                NotifyManualShiftOffset();
             }
+        }
+
+        public string ShiftOffsetModeText => _isShiftOffsetRelative ? "REL - Add per run" : "ABS - From original";
+        public string ShiftOffsetNextText
+        {
+            get
+            {
+                try
+                {
+                    var next = PreviewManualShiftOffset(_selectedRecipeId, _isShiftOffsetRelative, ReadShiftOffsetValue(ShiftOffsetX), ReadShiftOffsetValue(ShiftOffsetY));
+                    return $"Next total: X {next.TotalX:+0.######;-0.######;0} / Y {next.TotalY:+0.######;-0.######;0} mm";
+                }
+                catch (Exception error) when (error is ArgumentException or InvalidOperationException or OverflowException)
+                { return "Next total: check input"; }
+            }
+        }
+        public bool CanEditManualShiftOffset => !_manualShiftOffsets.IsPending && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready
+            && _stationManager.ManualMofStatus is { IsRunning: false, RequiresStop: false };
+
+        private void NotifyManualShiftOffset()
+        {
+            OnPropertyChanged(nameof(ShiftOffsetModeText));
+            OnPropertyChanged(nameof(ShiftOffsetNextText));
+            OnPropertyChanged(nameof(CanEditManualShiftOffset));
+            StartCommand?.NotifyCanExecuteChanged();
         }
 
         public bool IsManualShiftOffsetVisible
@@ -535,7 +566,7 @@ namespace Drilling.UI
 
         private bool CanStartAutoCycle()
         {
-            return !_isAutoSequenceInitializing && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && IsManualStartEligible();
+            return !_isAutoSequenceInitializing && !_manualShiftOffsets.IsPending && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && IsManualStartEligible();
         }
 
         private bool CanStopAutoCycle()
@@ -1652,7 +1683,7 @@ namespace Drilling.UI
             }
         }
 
-        private async Task PrepareInitialProcess(bool applyShiftOffset = false, CancellationToken cancellationToken = default)
+        private async Task PrepareInitialProcess(bool applyShiftOffset = false, CancellationToken cancellationToken = default, ST_MANUAL_SHIFT_OFFSET_RUN? shiftRun = null)
         {
             await _processPreparationGate.WaitAsync(cancellationToken);
             try
@@ -1661,6 +1692,8 @@ namespace Drilling.UI
                 cancellationToken.ThrowIfCancellationRequested();
                 var selectedRecipe = FindSelectedRecipe(recipes);
                 var recipeId = selectedRecipe?.Id ?? (string.IsNullOrWhiteSpace(_selectedRecipeId) ? DefaultRecipeId : _selectedRecipeId);
+                if (shiftRun is not null && !recipeId.Equals(shiftRun.RecipeId, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Recipe changed after Shift confirmation. Start again with the current recipe.");
                 _selectedRecipeId = recipeId;
                 if (string.IsNullOrWhiteSpace(_viewRecipeId))
                 {
@@ -1674,8 +1707,16 @@ namespace Drilling.UI
                 var fallbackGlassId = $"{(IsSimulationEnvironment ? "SIM" : "DUMMY")}_{preparedAt:yyyyMMdd_HHmmssfff}";
                 var glassId = string.IsNullOrWhiteSpace(reusableProduct?.GlassId) ? fallbackGlassId : reusableProduct.GlassId;
                 var lotId = reusableProduct?.LotId?.Trim() ?? string.Empty;
-                var shiftOffset = applyShiftOffset && IsManualStartEligible() ? ReadShiftOffset() : (X: 0.0, Y: 0.0);
-                var parameters = CreateProcessParameters(selectedRecipe, glassId, lotId, shiftOffset.X, shiftOffset.Y);
+                var shiftOffset = applyShiftOffset && IsManualStartEligible()
+                    ? shiftRun is not null ? (X: shiftRun.TotalX, Y: shiftRun.TotalY) : ReadShiftOffset()
+                    : (X: 0.0, Y: 0.0);
+                if (shiftRun is not null)
+                {
+                    var issue = ValidateShiftOffsetApply(CreateShiftOffsetPreviewParameters(selectedRecipe), shiftOffset.X, shiftOffset.Y);
+                    if (issue is not null) throw new InvalidOperationException(issue);
+                }
+                var parameters = new Dictionary<string, string>(CreateProcessParameters(selectedRecipe, glassId, lotId, shiftOffset.X, shiftOffset.Y), StringComparer.OrdinalIgnoreCase);
+                if (shiftRun is not null) parameters[CManualShiftOffsetState.RunIdParameter] = shiftRun.RunId.ToString("N");
                 _stationManager.PrepareProcess(processId, recipeId, glassId, lotId, parameters, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 StatusMessage = selectedRecipe is null ? "Process model prepared with fallback data." : $"Process model prepared from {recipeId}.csv.";
@@ -1744,6 +1785,7 @@ namespace Drilling.UI
             parameters["LotId"] = lotId;
             parameters[ShiftOffsetXKey] = shiftOffsetX.ToString("0.000000", CultureInfo.InvariantCulture);
             parameters[ShiftOffsetYKey] = shiftOffsetY.ToString("0.000000", CultureInfo.InvariantCulture);
+            parameters.Remove(CManualShiftOffsetState.RunIdParameter);
             parameters.TryAdd("DIAMETER", "0.350");
             parameters.TryAdd("HEAD_COUNT", "8");
             return parameters;
@@ -1751,15 +1793,57 @@ namespace Drilling.UI
 
         private (double X, double Y) ReadShiftOffset()
         {
-            return (ReadShiftOffsetValue(ShiftOffsetX), ReadShiftOffsetValue(ShiftOffsetY));
+            var next = PreviewManualShiftOffset(_selectedRecipeId, _isShiftOffsetRelative, ReadShiftOffsetValue(ShiftOffsetX), ReadShiftOffsetValue(ShiftOffsetY));
+            return (next.TotalX, next.TotalY);
         }
+
+        private ST_MANUAL_SHIFT_OFFSET_RUN PreviewManualShiftOffset(string recipeId, bool relative, double x, double y) =>
+            _manualShiftOffsets.Preview(string.IsNullOrWhiteSpace(recipeId) ? DefaultRecipeId : recipeId, relative, x, y);
+
+        private ST_MANUAL_SHIFT_OFFSET_RUN BeginManualShiftOffset(ST_RECIPE_DEFINITION recipe)
+        {
+            if (!IsManualStartEligible() || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready ||
+                !recipe.Id.Equals(_selectedRecipeId, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Manual mode and the confirmed recipe are required for Shift processing.");
+            var run = _manualShiftOffsets.Begin(recipe.Id, _isShiftOffsetRelative, ReadShiftOffsetValue(ShiftOffsetX), ReadShiftOffsetValue(ShiftOffsetY));
+            try
+            {
+                NotifyManualShiftOffset();
+                var issue = ValidateShiftOffsetApply(CreateShiftOffsetPreviewParameters(recipe), run.TotalX, run.TotalY);
+                if (issue is not null) throw new InvalidOperationException(issue);
+                return run;
+            }
+            catch { _manualShiftOffsets.Cancel(run); NotifyManualShiftOffset(); throw; }
+        }
+
+        private void FinishManualShiftOffset(ST_MANUAL_SHIFT_OFFSET_RUN run, bool completed)
+        {
+            // Canonical completion wins over a late STOP, display error, or history-file I/O warning.
+            // Preview/APPLY, skipped PROCESS, cancelled confirmation and failed runs have no such proof.
+            var proof = _stationManager.LastCompletedManualMof;
+            if (proof?.ShiftRunId == run.RunId && proof.RecipeId.Equals(run.RecipeId, StringComparison.OrdinalIgnoreCase)
+                && proof.ShiftOffsetX == run.TotalX && proof.ShiftOffsetY == run.TotalY)
+                _manualShiftOffsets.Commit(run);
+            else
+                _manualShiftOffsets.Cancel(run);
+            NotifyManualShiftOffset();
+        }
+
+        private static string DescribeManualShiftOffset(ST_MANUAL_SHIFT_OFFSET_RUN run) =>
+            $"Shift mode: {(run.IsRelative ? "REL (add per completed run)" : "ABS (from original)")}\n" +
+            $"Input X/Y: {run.InputX:G} / {run.InputY:G} mm\n" +
+            $"Previous completed total X/Y: {run.BaseX:G} / {run.BaseY:G} mm\n" +
+            $"This run total from original X/Y: {run.TotalX:0.######} / {run.TotalY:0.######} mm\n";
 
         public async Task OpenShiftOffsetDialog(Window? owner)
         {
+            if (!CanEditManualShiftOffset) return;
             try
             {
                 var recipes = await _recipeManager.LoadRecipes();
                 var selectedRecipe = FindSelectedRecipe(recipes);
+                if (selectedRecipe is null || !CanEditManualShiftOffset) return;
+                var recipeId = selectedRecipe.Id;
                 var baseParameters = CreateShiftOffsetPreviewParameters(selectedRecipe);
                 IReadOnlyList<ST_SHIFT_OFFSET_HEAD_ROW> BuildRows(double shiftOffsetX, double shiftOffsetY)
                 {
@@ -1771,7 +1855,12 @@ namespace Drilling.UI
                     return ValidateShiftOffsetApply(baseParameters, shiftOffsetX, shiftOffsetY);
                 }
 
-                var dialog = new CShiftOffsetDialog(ShiftOffsetX, ShiftOffsetY, BuildRows, ValidateApply)
+                var dialog = new CShiftOffsetDialog(ShiftOffsetX, ShiftOffsetY, BuildRows, ValidateApply, _isShiftOffsetRelative,
+                    (relative, x, y) =>
+                    {
+                        var next = PreviewManualShiftOffset(recipeId, relative, x, y);
+                        return (next.TotalX, next.TotalY);
+                    })
                 {
                     Owner = owner
                 };
@@ -1779,9 +1868,12 @@ namespace Drilling.UI
                 {
                     return;
                 }
+                if (!CanEditManualShiftOffset || !recipeId.Equals(_selectedRecipeId, StringComparison.OrdinalIgnoreCase)) return;
 
                 ShiftOffsetX = dialog.ResultShiftOffsetX;
                 ShiftOffsetY = dialog.ResultShiftOffsetY;
+                _isShiftOffsetRelative = dialog.ResultIsRelative;
+                NotifyManualShiftOffset();
             }
             catch (Exception ex)
             {
@@ -1985,12 +2077,14 @@ namespace Drilling.UI
 
         private static string FormatShiftOffsetPreviewValue(double value)
         {
-            return value.ToString("0.###", CultureInfo.InvariantCulture);
+            return value.ToString("0.######", CultureInfo.InvariantCulture);
         }
 
         private static double ReadShiftOffsetValue(string value)
         {
-            return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0.0;
+            if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) || !double.IsFinite(parsed))
+                throw new ArgumentException("Shift Offset must be a finite number (mm).");
+            return parsed;
         }
 
         private static string NormalizeShiftOffsetText(string? value)
@@ -2000,22 +2094,47 @@ namespace Drilling.UI
                 return "0";
             }
 
-            return double.TryParse(value.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ? parsed.ToString("0.###", CultureInfo.InvariantCulture) : value.Trim();
+            return double.TryParse(value.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ? parsed.ToString("0.######", CultureInfo.InvariantCulture) : value.Trim();
         }
 
         private async Task StartCycle()
+        {
+            ST_MANUAL_SHIFT_OFFSET_RUN? shiftRun = null;
+            try
+            {
+                if (!CanStartAutoCycle()) return;
+                if (!CheckHeavyAlarmForOperation("START") ||
+                    !CheckStageMotionOwnership((title, message) => CRecipeConfirmDialog.ShowWarning(title, message), "START")) return;
+                await WaitForInitialProcessModelPreparation(CancellationToken.None);
+                var recipe = FindSelectedRecipe(await _recipeManager.LoadRecipes());
+                if (recipe is null) throw new InvalidOperationException("The selected recipe could not be loaded.");
+                shiftRun = BeginManualShiftOffset(recipe);
+                await RunConfirmedCycle(shiftRun);
+            }
+            catch (Exception exception)
+            {
+                StatusMessage = $"Start failed: {exception.Message}";
+                CRecipeConfirmDialog.ShowWarning("공정 시작 불가", exception.Message);
+            }
+            finally
+            {
+                if (shiftRun is not null) FinishManualShiftOffset(shiftRun, false);
+            }
+        }
+
+        private async Task RunConfirmedCycle(ST_MANUAL_SHIFT_OFFSET_RUN shiftRun)
         {
             if (!CheckHeavyAlarmForOperation("START"))
                 return;
             if (!CheckStageMotionOwnership((title, message) => CRecipeConfirmDialog.ShowWarning(title, message), "START"))
                 return;
             var recipeFileText = GetSelectedRecipeFileText();
-            var confirmShiftOffset = IsManualStartEligible() ? ReadShiftOffset() : (X: 0.0, Y: 0.0);
-            var confirmMessage = $"현재 레시피 : {recipeFileText}\n" + $"Shift Offset X : {confirmShiftOffset.X.ToString("0.###", CultureInfo.InvariantCulture)} mm\n" + $"Shift Offset Y : {confirmShiftOffset.Y.ToString("0.###", CultureInfo.InvariantCulture)} mm\n" + "Start 하시겠습니까?";
+            var confirmMessage = $"현재 레시피 : {recipeFileText}\n" + DescribeManualShiftOffset(shiftRun) + "Start 하시겠습니까?";
             if (!CRecipeConfirmDialog.ShowConfirmation("공정 시작", confirmMessage))
             {
                 return;
             }
+            if (!CheckHeavyAlarmForOperation("START")) return;
             if (!CheckStageMotionOwnership((title, message) => CRecipeConfirmDialog.ShowWarning(title, message), "START"))
                 return;
 
@@ -2040,7 +2159,7 @@ namespace Drilling.UI
             try
             {
                 await WaitForInitialProcessModelPreparation(cycleCts.Token);
-                await PrepareInitialProcess(applyShiftOffset: true, cancellationToken: cycleCts.Token);
+                await PrepareInitialProcess(applyShiftOffset: true, cancellationToken: cycleCts.Token, shiftRun: shiftRun);
                 if (!IsManualStartEligible())
                 {
                     StatusMessage = "Main START was canceled because AUTO mode was selected.";
@@ -2050,6 +2169,7 @@ namespace Drilling.UI
                     return;
 
                 cycleCts.Token.ThrowIfCancellationRequested();
+                if (!CheckHeavyAlarmForOperation("START")) return;
                 SetAutoCycleState(EN_AUTO_CYCLE_STATE.Running);
                 _stationManager.Start(cycleCts.Token);
                 var finalStatus = await WaitForStationCycleFinished(cycleCts.Token);
@@ -2255,6 +2375,7 @@ namespace Drilling.UI
             }
 
             _autoCycleState = state;
+            NotifyManualShiftOffset();
             RefreshOperationModeAccess();
             NotifyOperationCommandStates();
         }
@@ -2450,6 +2571,7 @@ namespace Drilling.UI
             void SetSelectedRecipeId(string value)
             {
                 _selectedRecipeId = NormalizeRecipeId(value);
+                NotifyManualShiftOffset();
             }
 
             string SelectViewRecipeId()
@@ -2630,7 +2752,9 @@ namespace Drilling.UI
                 SetManualStatusMessage, 
                 RefreshShellStatusItems, 
                 RefreshCurrentScreen, 
-                ReadShiftOffset
+                ReadShiftOffset,
+                BeginManualShiftOffset,
+                FinishManualShiftOffset
             ), 
                 new CMenuRecipe(
                 recipeManager, 

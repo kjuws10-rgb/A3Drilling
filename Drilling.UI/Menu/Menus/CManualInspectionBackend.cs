@@ -235,8 +235,8 @@ public sealed class CManualInspectionBackend(
         var defaultBeam = Math.Min(11, checked(split * split));
         var completion = manager?.Station().LastCompletedManualMof;
         var product = manager?.Product().Current;
-        // The persisted completion record has no Glass/Recipe key. A completion predating this
-        // product cannot supply its Shift or prove its result run.
+        // New completions identify the Recipe; legacy records have no Recipe/Glass identity.
+        // Neither a known mismatch nor a completion predating this Product can supply its Shift.
         var resolvedCompletion = ResolveCompletion(_recipe.Id, product?.RecipeId, product?.CreatedAt, completion);
         completion = resolvedCompletion.Completion;
         var currentGlass = product is not null && product.RecipeId.Equals(_recipe.Id, StringComparison.OrdinalIgnoreCase)
@@ -425,7 +425,7 @@ public sealed class CManualInspectionBackend(
                 + (file is null && !currentFrame.IsLinked ? " · 현재 기판/회차 미확인: 결과는 목록에서 선택 조회" : "")
                 + (rejectedFiles == 0 && rejectedRows == 0 ? "" : $" · 불일치/읽기 실패 {rejectedFiles:N0}파일/{rejectedRows:N0}행 자동 제외")
                 + (legacyReason.Length > 0 ? " · 이전 작업 이력은 보존합니다. 현재 Recipe 기준으로 새 측정·보정을 진행할 수 있습니다." : "")
-                + (file is null && resolvedCompletion.Ambiguous ? " · 현재 Product의 가공 Shift 출처가 달라 현재 Recipe의 Shift 0 기준을 사용합니다. 현재 위치를 확인하고 새로 측정하세요." : ""))
+                + (file is null && resolvedCompletion.Ambiguous ? " · 최근 가공 Shift의 Recipe/Product 출처가 달라 현재 Recipe의 Shift 0 기준을 사용합니다. 현재 위치를 확인하고 새로 측정하세요." : ""))
         { ReadOnly = false, AppliedOffsetKeys = appliedKeys, ImportedResults = imported,StoredInitializedOffsetKeys=emptyOffsetKeys,
           CellLayouts = BuildCellLayouts(_parameters), GlassWidthMm = Number(_parameters,"GLASS_SIZE_X",0), GlassHeightMm = Number(_parameters,"GLASS_SIZE_Y",0),
           RecentResults = catalog, ObservationFingerprint = ObservationFingerprint(external, file, _latest, context.CoordinateSignature),
@@ -1387,7 +1387,11 @@ public sealed class CManualInspectionBackend(
     private static (ST_MANUAL_MOF_COMPLETION? Completion, bool Ambiguous) ResolveCompletion(
         string selectedRecipeId, string? productRecipeId, DateTimeOffset? createdAt, ST_MANUAL_MOF_COMPLETION? completion)
     {
-        if (completion is null || createdAt is not null && completion.CompletedAt < createdAt) return (null, false);
+        if (completion is null) return (null, false);
+        if (!string.IsNullOrWhiteSpace(completion.RecipeId) &&
+            !completion.RecipeId.Trim().Equals(selectedRecipeId.Trim(), StringComparison.OrdinalIgnoreCase))
+            return (null, true);
+        if (createdAt is not null && completion.CompletedAt < createdAt) return (null, false);
         if (productRecipeId is not null && !productRecipeId.Equals(selectedRecipeId, StringComparison.OrdinalIgnoreCase))
             // The old completion format has no Recipe/Glass identity. Do not silently borrow its
             // nonzero Shift for another selected Recipe, or silently authorize a zero-shift move.

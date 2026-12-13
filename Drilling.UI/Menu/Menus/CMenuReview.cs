@@ -2554,7 +2554,7 @@
             }
             else if (_stationManager.LastCompletedManualMof is { } completion)
             {
-                var choice = CReviewShiftOffsetDialog.Show(completion, $"Recipe: {_recipeId} / {_selectedMode} / {detail}");
+                var choice = CReviewShiftOffsetDialog.Show(completion, $"Recipe: {_recipeId} / {_selectedMode} / {detail}", _recipeId);
                 if (choice == EN_REVIEW_SHIFT_OFFSET_CHOICE.Cancel)
                     return;
                 if (choice == EN_REVIEW_SHIFT_OFFSET_CHOICE.Apply)

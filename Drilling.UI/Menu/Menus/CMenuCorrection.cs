@@ -225,7 +225,7 @@ namespace Drilling.UI.Menu.Menus
                     "시작");
             }
 
-            var choice = CReviewShiftOffsetDialog.Show(completion, context);
+            var choice = CReviewShiftOffsetDialog.Show(completion, context, _selectedRecipeIdProvider());
             if (choice == EN_REVIEW_SHIFT_OFFSET_CHOICE.Cancel)
                 return false;
             if (choice == EN_REVIEW_SHIFT_OFFSET_CHOICE.Apply)

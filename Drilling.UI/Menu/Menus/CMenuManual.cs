@@ -144,6 +144,8 @@
             || IsManualShapeScanActive;
         private CManualMofRunPanel? _mofRun;
         private readonly Func<(double X, double Y)> _manualMofShiftOffsetProvider;
+        private readonly Func<ST_RECIPE_DEFINITION, ST_MANUAL_SHIFT_OFFSET_RUN> _beginManualShift;
+        private readonly Action<ST_MANUAL_SHIFT_OFFSET_RUN, bool> _finishManualShift;
         private CManualMotionPanel? _motionPanel;
         private CManualMotionSession? _motionSession;
         private readonly HashSet<(int Controller, string Axis)> _manualMotionTargets = [];
@@ -181,11 +183,23 @@
             Action<string> setStatusMessage, 
             Action refreshShellStatus, 
             Func<Task> refreshCurrentScreen, 
-            Func<(double X, double Y)>? manualMofShiftOffsetProvider = null
+            Func<(double X, double Y)>? manualMofShiftOffsetProvider = null,
+            Func<ST_RECIPE_DEFINITION, ST_MANUAL_SHIFT_OFFSET_RUN>? beginManualShift = null,
+            Action<ST_MANUAL_SHIFT_OFFSET_RUN, bool>? finishManualShift = null
         )
         {
             _manager = manager;
             _manualMofShiftOffsetProvider = manualMofShiftOffsetProvider ?? (() => (0, 0));
+            var fallbackShiftState = new CManualShiftOffsetState();
+            _beginManualShift = beginManualShift ?? (recipe =>
+            {
+                var shift = _manualMofShiftOffsetProvider();
+                return fallbackShiftState.Begin(recipe.Id, false, shift.X, shift.Y);
+            });
+            _finishManualShift = finishManualShift ?? ((run, success) =>
+            {
+                if (success) fallbackShiftState.Commit(run); else fallbackShiftState.Cancel(run);
+            });
             _scanFile = scanFile;
             _scriptFile = scriptFile;
             _scannerStatusSnapshotReader = new CManualScannerSnapshotReader(_manager.Automation());
@@ -3344,6 +3358,8 @@
             }
 
             var heads = SelectedManualHeadNos.ToHashSet();
+            ST_MANUAL_SHIFT_OFFSET_RUN? shiftRun = null;
+            var shiftCompleted = false;
             MofRun.SetRequesting(true);
             SelectHeadCommand.NotifyCanExecuteChanged();
             SelectManualHeadsCommand.NotifyCanExecuteChanged();
@@ -3356,12 +3372,19 @@
                 MofRun.Refresh();
                 if (MofRun.State != "OK")
                     throw new InvalidOperationException("Interlock/Safety를 확인해 주세요.");
-                var shift = _manualMofShiftOffsetProvider();
+                shiftRun = _beginManualShift(recipe);
                 var parameters = recipe.Parameters.Where(item => !string.IsNullOrWhiteSpace(item.Key)).GroupBy(item => item.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(group => group.Key, group => group.Last().Value, StringComparer.OrdinalIgnoreCase);
-                parameters["SHIFT_OFFSET_X"] = shift.X.ToString("0.000000", CultureInfo.InvariantCulture);
-                parameters["SHIFT_OFFSET_Y"] = shift.Y.ToString("0.000000", CultureInfo.InvariantCulture);
-                if (!CRecipeConfirmDialog.ShowConfirmation("MOF Run", $"선택한 Head {string.Join(", ", heads.Order())}의 MOF 가공을 실행하시겠습니까?\n\nRecipe: {recipe.Name}\nTask 준비 완료 후 현재 Stage Y 위치에서 Glass Size Y만큼 설정 방향으로 이동합니다."))
+                parameters["SHIFT_OFFSET_X"] = shiftRun.TotalX.ToString("0.000000", CultureInfo.InvariantCulture);
+                parameters["SHIFT_OFFSET_Y"] = shiftRun.TotalY.ToString("0.000000", CultureInfo.InvariantCulture);
+                parameters[CManualShiftOffsetState.RunIdParameter] = shiftRun.RunId.ToString("N");
+                var shiftText = $"\nShift mode: {(shiftRun.IsRelative ? "REL (add per completed run)" : "ABS (from original)")}\n" +
+                    $"Input X/Y: {shiftRun.InputX:G} / {shiftRun.InputY:G} mm\n" +
+                    $"Previous completed total X/Y: {shiftRun.BaseX:G} / {shiftRun.BaseY:G} mm\n" +
+                    $"This run total from original X/Y: {shiftRun.TotalX:0.######} / {shiftRun.TotalY:0.######} mm\n";
+                if (!CRecipeConfirmDialog.ShowConfirmation("MOF Run", $"선택한 Head {string.Join(", ", heads.Order())}의 MOF 가공을 실행하시겠습니까?\n\nRecipe: {recipe.Name}\n{shiftText}\nTask 준비 완료 후 현재 Stage Y 위치에서 Glass Size Y만큼 설정 방향으로 이동합니다."))
                     return;
+                if (!recipe.Id.Equals(_selectedRecipeIdProvider(), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Recipe changed after Shift confirmation. Start again with the current recipe.");
                 if (TryBlockManualAutomationCommand("MANUAL_MOF_RUN"))
                     return;
                 var request = new ST_STAGE_PROCESS_REQUEST($"MANUAL_MOF_{DateTime.Now:yyyyMMdd_HHmmss_fff}", recipe.Id, recipe.Name, "", parameters);
@@ -3369,6 +3392,7 @@
                 MofRun.RefreshExecution();
                 _refreshShellStatus();
                 await execution;
+                shiftCompleted = true;
                 _setStatusMessage("MOF 가공이 완료되었습니다.");
             }
             catch (OperationCanceledException)
@@ -3385,10 +3409,14 @@
             }
             finally
             {
-                MofRun.SetRequesting(false);
-                SelectHeadCommand.NotifyCanExecuteChanged();
-                SelectManualHeadsCommand.NotifyCanExecuteChanged();
-                _refreshShellStatus();
+                try { if (shiftRun is not null) _finishManualShift(shiftRun, shiftCompleted); }
+                finally
+                {
+                    MofRun.SetRequesting(false);
+                    SelectHeadCommand.NotifyCanExecuteChanged();
+                    SelectManualHeadsCommand.NotifyCanExecuteChanged();
+                    _refreshShellStatus();
+                }
             }
         }
 

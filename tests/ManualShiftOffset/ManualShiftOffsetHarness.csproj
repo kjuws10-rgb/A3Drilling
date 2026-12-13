@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems><DebugType>portable</DebugType><NuGetAudit>false</NuGetAudit>
+    <PythonExe Condition="'$(PythonExe)' == ''">python</PythonExe>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" /><Compile Include="LedgerCases.cs" /><Compile Include="GeometryCases.cs" /><Compile Include="StationBoundaryCases.cs" /><Compile Include="MainBoundaryCases.cs" /><Compile Include="PopupCases.cs" /><Compile Include="ReviewPopupCases.cs" />
+    <Compile Include="obj/ProductionProjections.g.cs" />
+    <Compile Include="../../Drilling.Common/Recipe/CManualShiftOffsetState.cs" Link="Production/CManualShiftOffsetState.cs" />
+    <Compile Include="../../Drilling.Common/Recipe/CShotCoordinatePlanBuilder.cs" Link="Production/CShotCoordinatePlanBuilder.cs" />
+    <Compile Include="../../Drilling.Common/Recipe/CCellPatternCalculator.cs" Link="Production/CCellPatternCalculator.cs" />
+    <Compile Include="../../Drilling.Common/Managers/CAlignKeyMarginSettings.cs" Link="Production/CAlignKeyMarginSettings.cs" />
+    <Compile Include="../../Drilling.File/Script/CAutomation1ScriptFile.cs" Link="Production/CAutomation1ScriptFile.cs" />
+    <Compile Include="../../Drilling.File/Parser/CCsvParser.cs" Link="Production/CCsvParser.cs" />
+    <Compile Include="../../Drilling.UI/Popup/CShiftOffsetDialog.xaml.cs" Link="Production/CShiftOffsetDialog.xaml.cs" />
+    <Page Include="../../Drilling.UI/Popup/CShiftOffsetDialog.xaml" Link="CShiftOffsetDialog.xaml" />
+    <Compile Include="../../Drilling.UI/Popup/CReviewShiftOffsetDialog.xaml.cs" Link="Production/CReviewShiftOffsetDialog.xaml.cs" />
+    <Page Include="../../Drilling.UI/Popup/CReviewShiftOffsetDialog.xaml" Link="CReviewShiftOffsetDialog.xaml" />
+  </ItemGroup>
+  <Target Name="PrepareExactProductionProjections" BeforeTargets="MarkupCompilePass1;CoreCompile">
+    <Exec Command="&quot;$(PythonExe)&quot; &quot;$(MSBuildProjectDirectory)/prepare_sources.py&quot;" />
+  </Target>
+</Project>
