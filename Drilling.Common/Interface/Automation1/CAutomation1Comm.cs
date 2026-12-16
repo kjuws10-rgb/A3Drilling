@@ -100,6 +100,7 @@
 
                 var controller = EnsureController();
                 cancellationToken.ThrowIfCancellationRequested();
+                InvalidateTaskStatusForScriptRun(function);
                 if (IsBufferedRunCommand(function))
                 {
                     bufferedRunCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -425,12 +426,14 @@
 
         private void RememberTaskStatusResponse(string function, string response)
         {
-            if (!TryReadTaskStatusRequest(function, out var taskIndex))
+            if (!TryReadTaskStatusRequest(function, out var taskIndex) && !TryReadScriptRunTaskRequest(function, out taskIndex))
             {
                 return;
             }
 
-            if (!response.StartsWith("OK:TASK:", StringComparison.OrdinalIgnoreCase))
+            var fields = response.Split(':');
+            if (fields.Length < 4 || !fields[0].Equals("OK", StringComparison.OrdinalIgnoreCase) || !fields[1].Equals("TASK", StringComparison.OrdinalIgnoreCase)
+                || !int.TryParse(fields[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var receivedTask) || receivedTask != taskIndex)
             {
                 return;
             }
@@ -439,6 +442,26 @@
             {
                 _lastTaskStatusResponses[taskIndex] = response;
             }
+        }
+
+        private void InvalidateTaskStatusForScriptRun(string function)
+        {
+            if (!TryReadScriptRunTaskRequest(function, out var taskIndex))
+                return;
+            // @보호 [Automation] 실행전무효화 - RUN 응답 유실·실패 시에도 다른 Buffered 실행의 상태 통로가 과거 QueueComplete를 반환하지 않게 한다.
+            lock (_activeBufferedRunLock)
+                _lastTaskStatusResponses.Remove(taskIndex);
+        }
+
+        private static bool TryReadScriptRunTaskRequest(string function, out int taskIndex)
+        {
+            taskIndex = 0;
+            if (!TryGetAutomationBody(function, out var body))
+                return false;
+            var fields = SplitPipe(body);
+            return fields.Length >= 4 && fields[0].Equals("SCRIPT", StringComparison.OrdinalIgnoreCase)
+                && fields[1].ToUpperInvariant() is "RUN" or "RUN_IF_IDLE" or "RUN_LOCAL"
+                && int.TryParse(fields[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out taskIndex) && taskIndex > 0;
         }
 
         private void CancelActiveBufferedRunIfStopCommand(string function)

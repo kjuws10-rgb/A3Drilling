@@ -7,34 +7,67 @@ namespace Drilling.File.Correction;
 
 public sealed class CDefaultOffsetLogFile(string configRoot)
 {
+    private static readonly string[] Headers =
+        ["HEAD", "BEFORE_X_MM", "BEFORE_Y_MM", "DELTA_X_MM", "DELTA_Y_MM", "AFTER_X_MM", "AFTER_Y_MM"];
+
     public Task<string> Save(ST_DEFAULT_OFFSET_LOG data, CancellationToken token = default) => Task.Run(() =>
     {
+        var heads = data.Results.Select(result => result.Head).Distinct().Order().ToArray();
+        if (data.Action != "VERIFIED")
+        {
+            // 짝별 실행에서는 이전 그룹의 결과가 포함돼 있어도 이번 검증에 해당하는 Head만 기록한다.
+            var pair = System.Text.RegularExpressions.Regex.Match(data.Action, @"\APAIR_(0[1-8])(?:_(0[1-8]))?_VERIFIED\z");
+            if (!pair.Success) return string.Empty;
+            var targets = pair.Groups.Cast<System.Text.RegularExpressions.Group>().Skip(1)
+                .Where(group => group.Success).Select(group => int.Parse(group.Value, CultureInfo.InvariantCulture)).ToArray();
+            if (targets.Distinct().Count() != targets.Length || targets.Except(heads).Any())
+                throw new InvalidDataException("Default Offset 검증 결과와 저장할 Head가 일치하지 않습니다.");
+            heads = targets.Order().ToArray();
+        }
+        if (heads.Length == 0 || heads.Any(head => head is < 1 or > 8))
+            throw new InvalidDataException("Default Offset 검증이 완료된 Head를 확인해 주세요.");
+
         var safeName = string.Concat(data.Recipe.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
         if (safeName is "" or "." or "..") throw new IOException("Default 결과의 레시피명을 확인해 주세요.");
         var directory = Path.Combine(Directory.GetParent(Path.GetFullPath(configRoot))!.FullName, "Data", "DefaultOffset", safeName);
-        var path = Path.Combine(directory, $"{data.Time:yyMMdd_HHmmss_fff}_{data.Action}_{Guid.NewGuid():N}.csv");
-        var temporary = path + ".tmp";
-        string F(double v) => v.ToString("R", CultureInfo.InvariantCulture);
+        var name = data.Time.ToString("yyMMdd_HHmmss_fff", CultureInfo.InvariantCulture) + "_" + data.Action;
+        var temporary = Path.Combine(directory, $".{Guid.NewGuid():N}.tmp");
         try
         {
-            string[] headers = ["SESSION", "RECIPE", "ACTION", "TIME", "MODE", "HEAD", "TEST_ID", "Q", "R", "AUTOMATION_SIMULATION", "STAGE_SIMULATION", "VISION_SIMULATION", "BEAM", "MARK_X", "MARK_Y", "RECV_TARGET_HOLE_X", "RECV_TARGET_HOLE_Y", "VISION_FLIP_X", "VISION_FLIP_Y", "ENCODER_X", "ENCODER_Y", "CAPTURE_STARTED_AT", "JUDGE", "CENTER_ERROR_X", "CENTER_ERROR_Y", "RESIDUAL", "PITCH_X", "PITCH_Y", "BEFORE_X", "BEFORE_Y", "AFTER_X", "AFTER_Y", "ALIGN_KEY1_REVIEW_X", "ALIGN_KEY3_REVIEW_X", "BOARD_CENTER_X", "TEST_STAGE_Y", "TOLERANCE", "FIELD_HALF_X", "FIELD_HALF_Y", "DOE_ANGLE", "DOE_EXIST", "DEFAULT_INSPECTION_POINT_COUNT", "MODEL", "VISION_REFERENCE_CELL", "TARGET_REVIEW_X", "TARGET_STAGE_Y", "CENTER_REVIEW_X", "CENTER_STAGE_Y", "FIT_CENTER_X", "FIT_CENTER_Y", "MACHINING_MODE", "CROSS_FULL_SIZE_MM", "VISION_METHOD"];
-            CCsvParser.Write(temporary, headers, Rows().Select(row => (IReadOnlyDictionary<string, string>)headers.Zip(row).ToDictionary(p => p.First, p => p.Second)));
-            token.ThrowIfCancellationRequested();
-            System.IO.File.Move(temporary, path);
-            return path;
-        }
-        finally { if (System.IO.File.Exists(temporary)) System.IO.File.Delete(temporary); }
-        IEnumerable<IReadOnlyList<string>> Rows()
-        {
-            foreach (var result in data.Results.OrderBy(r => r.Head))
-            foreach (var mark in result.Marks)
+            CCsvParser.Write(temporary, Headers, heads.Select(BuildRow));
+            for (var index = 0; ; index++)
             {
                 token.ThrowIfCancellationRequested();
-                var prefix = $"H{result.Head:00}_DEFAULT_OFFSET_";
-                yield return new[] { data.SessionId.ToString(), data.Recipe, data.Action, data.Time.ToString("O"), "SETUP_CENTER", result.Head.ToString(), result.TestId.ToString(), F(result.Q), F(result.R), result.AutomationSimulation.ToString(), result.StageSimulation.ToString(), result.VisionSimulation.ToString(), mark.Beam.ToString(), F(mark.X), F(mark.Y), F(mark.RawX), F(mark.RawY), F(mark.CorrectionX), F(mark.CorrectionY), F(mark.EncoderX), F(mark.EncoderY), mark.CapturedAt.ToString("O"), mark.Judge, F(result.CenterErrorX), F(result.CenterErrorY), F(result.Fit.Residual), F(result.Fit.PitchX), F(result.Fit.PitchY), data.Before.GetValueOrDefault(prefix + "X", ""), data.Before.GetValueOrDefault(prefix + "Y", ""), data.After.GetValueOrDefault(prefix + "X", ""), data.After.GetValueOrDefault(prefix + "Y", ""), F(data.Options.AlignKey1ReviewX), F(data.Options.AlignKey3ReviewX), F(data.Options.BoardCenterX), F(data.Options.TestStageY), F(data.Options.Tolerance), result.Geometry is { } fieldX ? F(fieldX.FieldHalfX) : "", result.Geometry is { } fieldY ? F(fieldY.FieldHalfY) : "", result.Geometry is { } doe ? F(doe.DoeAngle) : "", result.DoeExists ? "ON" : "OFF", result.Marks.Count.ToString(CultureInfo.InvariantCulture), result.Model.ToString(CultureInfo.InvariantCulture), result.ReferenceCell.ToString(CultureInfo.InvariantCulture), F(result.TargetReviewX), F(result.TargetStageY), F(result.CenterReviewX), F(result.CenterStageY), F(result.Fit.X), F(result.Fit.Y), data.Options.MachiningMode.ToString(), F(data.Options.CrossSize), data.Options.VisionMethod.ToString() };
+                var path = Path.Combine(directory, index == 0 ? $"{name}.csv" : $"{name}_{index}.csv");
+                try { System.IO.File.Move(temporary, path); return path; }
+                catch (IOException) when (System.IO.File.Exists(path)) { }
             }
         }
+        finally { if (System.IO.File.Exists(temporary)) System.IO.File.Delete(temporary); }
+
+        IReadOnlyDictionary<string, string> BuildRow(int head)
+        {
+            var id = $"H{head:00}";
+            var row = new Dictionary<string, string> { ["HEAD"] = id };
+            foreach (var axis in new[] { "X", "Y" })
+            {
+                var key = $"{id}_DEFAULT_OFFSET_{axis}";
+                var before = Read(data.Before, key);
+                var after = Read(data.After, key);
+                // 검증 시 다시 측정한 잔여 오차 대신 실제 레시피에 반영된 증감량을 기록한다.
+                row[$"BEFORE_{axis}_MM"] = Format(before);
+                row[$"DELTA_{axis}_MM"] = Format(after - before);
+                row[$"AFTER_{axis}_MM"] = Format(after);
+            }
+            return row;
+        }
     }, token);
+
+    private static decimal Read(IReadOnlyDictionary<string, string> values, string key) =>
+        values.TryGetValue(key, out var text) && decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+            ? value : throw new InvalidDataException($"Default Offset 저장값을 확인해 주세요. ({key})");
+
+    private static string Format(decimal value) => value.ToString("0.00000#######################", CultureInfo.InvariantCulture);
 }
 
 public sealed class CAlignOffsetLogFile(string configRoot) : CAlignOffsetLogFileBase

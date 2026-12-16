@@ -144,8 +144,6 @@
             || IsManualShapeScanActive;
         private CManualMofRunPanel? _mofRun;
         private readonly Func<(double X, double Y)> _manualMofShiftOffsetProvider;
-        private readonly Func<ST_RECIPE_DEFINITION, ST_MANUAL_SHIFT_OFFSET_RUN> _beginManualShift;
-        private readonly Action<ST_MANUAL_SHIFT_OFFSET_RUN, bool> _finishManualShift;
         private CManualMotionPanel? _motionPanel;
         private CManualMotionSession? _motionSession;
         private readonly HashSet<(int Controller, string Axis)> _manualMotionTargets = [];
@@ -183,23 +181,11 @@
             Action<string> setStatusMessage, 
             Action refreshShellStatus, 
             Func<Task> refreshCurrentScreen, 
-            Func<(double X, double Y)>? manualMofShiftOffsetProvider = null,
-            Func<ST_RECIPE_DEFINITION, ST_MANUAL_SHIFT_OFFSET_RUN>? beginManualShift = null,
-            Action<ST_MANUAL_SHIFT_OFFSET_RUN, bool>? finishManualShift = null
+            Func<(double X, double Y)>? manualMofShiftOffsetProvider = null
         )
         {
             _manager = manager;
             _manualMofShiftOffsetProvider = manualMofShiftOffsetProvider ?? (() => (0, 0));
-            var fallbackShiftState = new CManualShiftOffsetState();
-            _beginManualShift = beginManualShift ?? (recipe =>
-            {
-                var shift = _manualMofShiftOffsetProvider();
-                return fallbackShiftState.Begin(recipe.Id, false, shift.X, shift.Y);
-            });
-            _finishManualShift = finishManualShift ?? ((run, success) =>
-            {
-                if (success) fallbackShiftState.Commit(run); else fallbackShiftState.Cancel(run);
-            });
             _scanFile = scanFile;
             _scriptFile = scriptFile;
             _scannerStatusSnapshotReader = new CManualScannerSnapshotReader(_manager.Automation());
@@ -1104,7 +1090,7 @@
             var scannerAxes = ReadManualScannerAxesSnapshot(optionSettings, selectedHeadNo);
             var headCards = ApplyManualHeadSelection(BuildHeadCards(selectedHeadNo, optionSettings, scannerAxes), selectedHeadNo);
             var selectedRecipe = await LoadSelectedRecipe(cancellationToken);
-            MofPreview.Update(selectedRecipe, optionSettings);
+            MofPreview.Update(selectedRecipe, optionSettings, _manualMofShiftOffsetProvider());
             MofStage.UpdateTargets(selectedRecipe, _manager.Setting().LoadSection(EN_SETTING_TAB.Motor, cancellationToken));
             MofRun.SetInputs(selectedRecipe, optionSettings, SelectedManualHeadNos);
             SetAutomationStatusInputs(selectedRecipe, optionSettings);
@@ -3358,8 +3344,6 @@
             }
 
             var heads = SelectedManualHeadNos.ToHashSet();
-            ST_MANUAL_SHIFT_OFFSET_RUN? shiftRun = null;
-            var shiftCompleted = false;
             MofRun.SetRequesting(true);
             SelectHeadCommand.NotifyCanExecuteChanged();
             SelectManualHeadsCommand.NotifyCanExecuteChanged();
@@ -3372,19 +3356,12 @@
                 MofRun.Refresh();
                 if (MofRun.State != "OK")
                     throw new InvalidOperationException("Interlock/Safety를 확인해 주세요.");
-                shiftRun = _beginManualShift(recipe);
+                var shift = _manualMofShiftOffsetProvider();
                 var parameters = recipe.Parameters.Where(item => !string.IsNullOrWhiteSpace(item.Key)).GroupBy(item => item.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(group => group.Key, group => group.Last().Value, StringComparer.OrdinalIgnoreCase);
-                parameters["SHIFT_OFFSET_X"] = shiftRun.TotalX.ToString("0.000000", CultureInfo.InvariantCulture);
-                parameters["SHIFT_OFFSET_Y"] = shiftRun.TotalY.ToString("0.000000", CultureInfo.InvariantCulture);
-                parameters[CManualShiftOffsetState.RunIdParameter] = shiftRun.RunId.ToString("N");
-                var shiftText = $"\nShift mode: {(shiftRun.IsRelative ? "REL (add per completed run)" : "ABS (from original)")}\n" +
-                    $"Input X/Y: {shiftRun.InputX:G} / {shiftRun.InputY:G} mm\n" +
-                    $"Previous completed total X/Y: {shiftRun.BaseX:G} / {shiftRun.BaseY:G} mm\n" +
-                    $"This run total from original X/Y: {shiftRun.TotalX:0.######} / {shiftRun.TotalY:0.######} mm\n";
-                if (!CRecipeConfirmDialog.ShowConfirmation("MOF Run", $"선택한 Head {string.Join(", ", heads.Order())}의 MOF 가공을 실행하시겠습니까?\n\nRecipe: {recipe.Name}\n{shiftText}\nTask 준비 완료 후 현재 Stage Y 위치에서 Glass Size Y만큼 설정 방향으로 이동합니다."))
+                parameters["SHIFT_OFFSET_X"] = shift.X.ToString("0.000000", CultureInfo.InvariantCulture);
+                parameters["SHIFT_OFFSET_Y"] = shift.Y.ToString("0.000000", CultureInfo.InvariantCulture);
+                if (!CRecipeConfirmDialog.ShowConfirmation("MOF Run", $"선택한 Head {string.Join(", ", heads.Order())}의 MOF 가공을 실행하시겠습니까?\n\nRecipe: {recipe.Name}\nTask 준비 완료 후 현재 Stage Y 위치에서 Glass Size Y만큼 설정 방향으로 이동합니다."))
                     return;
-                if (!recipe.Id.Equals(_selectedRecipeIdProvider(), StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("Recipe changed after Shift confirmation. Start again with the current recipe.");
                 if (TryBlockManualAutomationCommand("MANUAL_MOF_RUN"))
                     return;
                 var request = new ST_STAGE_PROCESS_REQUEST($"MANUAL_MOF_{DateTime.Now:yyyyMMdd_HHmmss_fff}", recipe.Id, recipe.Name, "", parameters);
@@ -3392,7 +3369,6 @@
                 MofRun.RefreshExecution();
                 _refreshShellStatus();
                 await execution;
-                shiftCompleted = true;
                 _setStatusMessage("MOF 가공이 완료되었습니다.");
             }
             catch (OperationCanceledException)
@@ -3409,14 +3385,10 @@
             }
             finally
             {
-                try { if (shiftRun is not null) _finishManualShift(shiftRun, shiftCompleted); }
-                finally
-                {
-                    MofRun.SetRequesting(false);
-                    SelectHeadCommand.NotifyCanExecuteChanged();
-                    SelectManualHeadsCommand.NotifyCanExecuteChanged();
-                    _refreshShellStatus();
-                }
+                MofRun.SetRequesting(false);
+                SelectHeadCommand.NotifyCanExecuteChanged();
+                SelectManualHeadsCommand.NotifyCanExecuteChanged();
+                _refreshShellStatus();
             }
         }
 
@@ -4495,13 +4467,19 @@
             return routes;
         }
 
+        private static bool CanStartManualTask(string response, int taskNo)
+        {
+            var fields = response.Split(':');
+            // @보호 [Automation] 완료검증 - 같은 Task의 Buffered 완료만 다음 수동 실행을 허용하며 실행 중·오류 상태는 계속 차단한다.
+            return taskNo > 0 && fields.Length >= 4 && fields[0].Equals("OK", StringComparison.OrdinalIgnoreCase) && fields[1].Equals("TASK", StringComparison.OrdinalIgnoreCase) && int.TryParse(fields[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var task) && task == taskNo && (fields[3].Equals("Idle", StringComparison.OrdinalIgnoreCase) || fields[3].Equals("ProgramComplete", StringComparison.OrdinalIgnoreCase) || fields[3].Equals("QueueComplete", StringComparison.OrdinalIgnoreCase));
+        }
+
         private async Task EnsureManualShapeScanTasksReady(IReadOnlyList<ST_MANUAL_SHAPE_SCAN_PROGRAM> programs, CancellationToken cancellationToken)
         {
             foreach (var program in programs)
             {
                 var response = await _manager.automation.ReadTaskStatus(program.TaskNo, program.AutomationNo, cancellationToken);
-                var fields = response.Split(':');
-                if (fields.Length < 4 || !fields[0].Equals("OK", StringComparison.OrdinalIgnoreCase) || !fields[1].Equals("TASK", StringComparison.OrdinalIgnoreCase) || !int.TryParse(fields[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var task) || task != program.TaskNo || !(fields[3].Equals("Idle", StringComparison.OrdinalIgnoreCase) || fields[3].Equals("ProgramComplete", StringComparison.OrdinalIgnoreCase)))
+                if (!CanStartManualTask(response, program.TaskNo))
                     throw new InvalidOperationException($"HEAD {program.HeadNo:00}의 Task {program.TaskNo}를 시작할 수 없습니다. {response}");
             }
         }
@@ -5510,12 +5488,16 @@
 
         private async Task WaitManualTaskCompleted(string initialResponse, bool requireExecutionStart, int automationNo = 0, int taskNo = ManualTaskIndex, CancellationToken cancellationToken = default)
         {
+            if (taskNo < 1)
+                throw new ArgumentOutOfRangeException(nameof(taskNo), taskNo, "Automation1 task index must be 1 or greater.");
             var response = initialResponse;
             var executionStarted = !requireExecutionStart;
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var fields = response.Split(':');
-                if (fields.Length < 4 || !fields[0].Equals("OK", StringComparison.OrdinalIgnoreCase) || !fields[1].Equals("TASK", StringComparison.OrdinalIgnoreCase))
+                // @보호 [Automation] 응답검증 - 다른 Task의 완료나 이전 Queue 완료를 이번 일반 프로그램의 실행 근거로 사용하지 않는다.
+                if (fields.Length < 4 || !fields[0].Equals("OK", StringComparison.OrdinalIgnoreCase) || !fields[1].Equals("TASK", StringComparison.OrdinalIgnoreCase) || !int.TryParse(fields[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var receivedTask) || receivedTask != taskNo)
                 {
                     throw new InvalidOperationException($"Automation1 task status response is invalid: {response}");
                 }
@@ -5526,12 +5508,12 @@
                     return;
                 }
 
-                if (state.Equals("Error", StringComparison.OrdinalIgnoreCase) || state.Equals("Unavailable", StringComparison.OrdinalIgnoreCase) || state.Equals("Inactive", StringComparison.OrdinalIgnoreCase))
+                if (state.Equals("Error", StringComparison.OrdinalIgnoreCase) || state.Contains("Fault", StringComparison.OrdinalIgnoreCase) || state.Equals("Unavailable", StringComparison.OrdinalIgnoreCase) || state.Equals("Inactive", StringComparison.OrdinalIgnoreCase))
                 {
                     throw new InvalidOperationException($"Automation1 manual task failed. State={state}, Response={response}");
                 }
 
-                if (!state.Equals("Idle", StringComparison.OrdinalIgnoreCase))
+                if (state.Equals("Running", StringComparison.OrdinalIgnoreCase) || state.Equals("ProgramRunning", StringComparison.OrdinalIgnoreCase))
                 {
                     executionStarted = true;
                 }
@@ -7035,6 +7017,7 @@
     {
         private readonly HashSet<int> _selectedHeadNos = [];
         private IReadOnlyDictionary<string, string> _parameters = new Dictionary<string, string>();
+        private (double X, double Y) _shift;
         private ST_PREVIEW_HEAD_LAYOUT? _layout;
         private IReadOnlyList<int> _enabledHeadNos = [];
         public event PropertyChangedEventHandler? PropertyChanged;
@@ -7043,7 +7026,7 @@
         public IReadOnlyList<ST_HEAD_ASSIGNMENT_AREA> HeadAssignmentAreas { get; private set; } = [];
         public ST_GLASS_PREVIEW_FRAME GlassFrame { get; private set; } = new(44, 62, 772, 420);
         // Fit the Glass and its key/head labels, rather than the empty 860 x 520 drawing surface.
-        // All geometry retains its original design coordinates; only the displayed crop changes.
+        // The viewport stays fixed when a manual shift moves cells within the Glass.
         public double PreviewContentWidth => GlassFrame.Width + 48;
         public double PreviewContentHeight => GlassFrame.Height + 56;
         public double PreviewContentLeft => 24 - GlassFrame.CanvasLeft;
@@ -7052,7 +7035,7 @@
         public ImageSource? RecipePreviewImage { get; private set; }
         public IReadOnlyList<ST_CELL_PREVIEW_LABEL> CellPreviewLabels { get; private set; } = [];
 
-        public void Update(ST_RECIPE_DEFINITION? recipe, IReadOnlyList<ST_SYSTEM_PARAMETER> settings)
+        public void Update(ST_RECIPE_DEFINITION? recipe, IReadOnlyList<ST_SYSTEM_PARAMETER> settings, (double X, double Y) shift = default)
         {
             var parameters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (recipe is not null)
@@ -7061,11 +7044,19 @@
             foreach (var setting in settings.Where(item => !string.IsNullOrWhiteSpace(item.Key)))
                 parameters[setting.Key] = setting.Value;
             var layout = CHeadAssignmentPreviewBuilder.BuildHeadLayout(settings);
-            if (_layout is not null && _layout.Fields.SequenceEqual(layout.Fields) && _parameters.Count == parameters.Count && parameters.All(item => _parameters.TryGetValue(item.Key, out var value) && value == item.Value))
+            if (_shift == shift && _layout is not null && _layout.Fields.SequenceEqual(layout.Fields) && _parameters.Count == parameters.Count && parameters.All(item => _parameters.TryGetValue(item.Key, out var value) && value == item.Value))
                 return;
+            _shift = shift;
             _parameters = parameters;
             _layout = layout;
-            _enabledHeadNos = CHeadAssignmentPreviewBuilder.BuildEnabledHeadNumbers(parameters);
+            _enabledHeadNos = CHeadAssignmentPreviewBuilder.BuildEnabledHeadNumbers(parameters, CHeadAssignmentPreviewBuilder.ReadManualHeadCount(parameters));
+            Rebuild();
+        }
+
+        public void SetShiftOffset((double X, double Y) shift)
+        {
+            if (_shift == shift) return;
+            _shift = shift;
             Rebuild();
         }
 
@@ -7084,11 +7075,12 @@
             if (_layout is null)
                 return;
             var selectedHeadNos = _selectedHeadNos.Intersect(_enabledHeadNos).ToHashSet();
-            var preview = CHeadAssignmentPreviewBuilder.BuildRecipePreview(_parameters, selectedHeadNos, _layout);
+            var preview = CHeadAssignmentPreviewBuilder.BuildRecipePreview(_parameters, selectedHeadNos, _layout, manualShift: _shift);
             GlassFrame = preview.Frame;
             RecipePreviewImage = preview.Image;
             CellPreviewLabels = preview.CellLabels;
-            HeadAssignmentAreas = CHeadAssignmentPreviewBuilder.BuildHeadAssignmentMap(_parameters, selectedHeadNos, _layout).Areas.Select(area => area with { PointCount = (int)Math.Min(int.MaxValue, preview.HeadPointCounts.GetValueOrDefault(area.HeadNo)) }).ToArray();
+            HeadAssignmentAreas = CHeadAssignmentPreviewBuilder.BuildHeadAssignmentMap(_parameters, selectedHeadNos, _layout, manualMof: true).Areas
+                .Select(area => area with { PointCount = (int)Math.Min(int.MaxValue, preview.HeadPointCounts.GetValueOrDefault(area.HeadNo)) }).ToArray();
             GlassPreviewSummary = string.IsNullOrWhiteSpace(preview.ValidationMessage) ? $"{HeadAssignmentAreas.Count}H / {preview.TotalPointCount:N0}P / {CHeadAssignmentPreviewBuilder.FormatGlassSizeText(_parameters)}" + (preview.UnassignedPointCount > 0 ? $" / U:{preview.UnassignedPointCount:N0}" : "") : preview.ValidationMessage;
             var heads = Enumerable.Range(1, 8).Select(headNo => new ST_HEAD_PREVIEW(headNo, $"HEAD {headNo:00}", "IDLE", selectedHeadNos.Contains(headNo), _enabledHeadNos.Contains(headNo)) { AssignedShotCount = preview.HeadPointCounts.GetValueOrDefault(headNo) }).ToArray();
             OddHeadPreviews = heads.Where(head => head.HeadNo % 2 == 1).ToArray();

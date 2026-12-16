@@ -71,16 +71,25 @@ internal static class CHeadAssignmentPreviewBuilder
         return defaultValue;
     }
 
+    internal static int ReadManualHeadCount(IReadOnlyDictionary<string, string> parameters)
+        => Math.Clamp(ReadIntAny(parameters, 8, "HEAD_COUNT"), 1, 8);
+
+    private static double ReadScannerReferenceOffsetX(IReadOnlyDictionary<string, string> parameters)
+        => ReadDoubleAny(parameters, 0.0, "ESC_EDGE_TO_GLASS_EDGE", "ESC_EDGE_TO_GLASS_EDGE_X")
+            + ReadDoubleAny(parameters, 0.0, "GLASS_CENTER_TO_SCANNER_CENTER", "GLASS_CENTER_TO_SCANNER_CENTER_X");
+
     internal static ST_MAIN_RECIPE_PREVIEW BuildRecipePreview(
         IReadOnlyDictionary<string, string> parameters, 
         IReadOnlySet<int> selectedHeadNos, 
         ST_PREVIEW_HEAD_LAYOUT headLayout, 
         bool showKeys = true, 
-        IReadOnlySet<int>? visibleCellNos = null
+        IReadOnlySet<int>? visibleCellNos = null,
+        (double X, double Y)? manualShift = null
     )
     {
         const double canvasWidth = 860.0;
         const double canvasHeight = 520.0;
+        const double glassTolerance = 0.000001;
         var frame = CreateGlassFrame(parameters);
         var glassWidth = ReadDoubleAny(parameters, 0.0, "GLASS_SIZE_X");
         var glassHeight = ReadDoubleAny(parameters, 0.0, "GLASS_SIZE_Y");
@@ -111,8 +120,10 @@ internal static class CHeadAssignmentPreviewBuilder
         var pixelSize = ReadDoubleAny(parameters, 0.0, "PIXEL_SIZE");
         var splitBeamCount = ReadIntAny(parameters, 0, "SPLITED_BEAM_COUNT");
         var modelTypeCount = CRecipeModelPixelCountReader.ReadModelTypeCount(parameters);
-        var scannerReferenceOffsetX = ReadDoubleAny(parameters, 0.0, "ESC_EDGE_TO_GLASS_EDGE", "ESC_EDGE_TO_GLASS_EDGE_X") + ReadDoubleAny(parameters, 0.0, "GLASS_CENTER_TO_SCANNER_CENTER", "GLASS_CENTER_TO_SCANNER_CENTER_X");
-        const int headCount = 8;
+        var scannerReferenceOffsetX = ReadScannerReferenceOffsetX(parameters);
+        var manualMof = manualShift.HasValue;
+        var shift = manualShift.GetValueOrDefault();
+        var headCount = manualMof ? ReadManualHeadCount(parameters) : 8;
         var activeHeadNos = BuildEnabledHeadNumbers(parameters, headCount);
         var activeHeadSet = activeHeadNos.ToHashSet();
         var assignmentHeadNos = Enumerable.Range(1, headCount).ToArray();
@@ -173,13 +184,18 @@ internal static class CHeadAssignmentPreviewBuilder
                 var cellHeadCounts = activeHeadNos.ToDictionary(SelectHeadNo, SelectLong);
                 foreach (var shotCenter in result.ShotCenters)
                 {
-                    var inside = shotCenter.DesignX - radius >= 0 && shotCenter.DesignX + radius <= glassWidth && shotCenter.DesignY - radius >= 0 && shotCenter.DesignY + radius <= glassHeight;
+                    // @좌표 [수동MOF] Head 재배정 - 원래 담당 Head에 관계없이 이동 후 Shot 중심을 고정 Scan Field에 대입한다.
+                    var glassX = shotCenter.DesignX + shift.X;
+                    var glassY = shotCenter.DesignY - shift.Y;
+                    var inside = manualMof
+                        ? glassX >= -glassTolerance && glassX <= glassWidth + glassTolerance && glassY >= -glassTolerance && glassY <= glassHeight + glassTolerance
+                        : glassX - radius >= 0 && glassX + radius <= glassWidth && glassY - radius >= 0 && glassY + radius <= glassHeight;
                     if (!inside)
                     {
                         continue;
                     }
 
-                    var scannerReferenceX = shotCenter.DesignX + scannerReferenceOffsetX;
+                    var scannerReferenceX = glassX + scannerReferenceOffsetX;
                     var headNo = AssignPreviewHead(scannerReferenceX, assignmentHeadNos, headLayout, akMarginX, headPointCounts);
                     if (headNo <= 0 || !activeHeadSet.Contains(headNo))
                     {
@@ -192,7 +208,9 @@ internal static class CHeadAssignmentPreviewBuilder
                 }
 
                 var boundaryPadding = pixelSize / 2.0;
-                if (!double.IsFinite(boundaryPadding) || boundaryPadding < 0.0 || !TryBuildRecipeCellBoundary(akMarginX + firstX, akMarginY + firstY, rotation, modelPattern.PixelCountX, modelPattern.PixelCountY, pixelSize, pixelSize, boundaryPadding, frame, scale, out var boundary))
+                var cellX = akMarginX + firstX + shift.X;
+                var cellY = akMarginY + firstY - shift.Y;
+                if (!double.IsFinite(boundaryPadding) || boundaryPadding < 0.0 || !TryBuildRecipeCellBoundary(cellX, cellY, rotation, modelPattern.PixelCountX, modelPattern.PixelCountY, pixelSize, pixelSize, boundaryPadding, frame, scale, out var boundary))
                 {
                     return CreateRecipePreviewError(frame, $"Cell{cellNo} boundary produces an invalid preview coordinate.");
                 }
@@ -422,9 +440,10 @@ internal static class CHeadAssignmentPreviewBuilder
         return true;
     }
 
-    internal static ST_HEAD_ASSIGNMENT_MAP BuildHeadAssignmentMap(IReadOnlyDictionary<string, string> parameters, IReadOnlySet<int> selectedHeadNos, ST_PREVIEW_HEAD_LAYOUT headLayout)
+    internal static ST_HEAD_ASSIGNMENT_MAP BuildHeadAssignmentMap(IReadOnlyDictionary<string, string> parameters, IReadOnlySet<int> selectedHeadNos, ST_PREVIEW_HEAD_LAYOUT headLayout, bool manualMof = false)
     {
-        const int headCount = 8;
+        var headCount = manualMof ? ReadManualHeadCount(parameters) : 8;
+        var scannerReferenceOffsetX = manualMof ? ReadScannerReferenceOffsetX(parameters) : 0.0;
         var frame = CreateGlassFrame(parameters);
         var glassWidth = ReadDoubleAny(parameters, 0.0, "GLASS_SIZE_X");
         var akMarginX = ReadDoubleAny(parameters, double.NaN, "AK_MARGIN_X");
@@ -444,12 +463,11 @@ internal static class CHeadAssignmentPreviewBuilder
             }
 
             var range = GetPreviewHeadRange(headNo, headLayout, akMarginX);
-            // A Scan Field belongs to the fixed Head, not to the Glass. Draw its full
-            // physical width even when part of the field lies outside the Glass frame.
-            var left = frame.CanvasLeft + (range.StartX * scale);
+            // @좌표 [수동MOF] 고정 영역 - Scanner 기준의 Field와 라벨을 Glass 좌표로 환산한다. Shift는 셀에만 적용한다.
+            var left = frame.CanvasLeft + ((range.StartX - scannerReferenceOffsetX) * scale);
             var top = frame.CanvasTop;
             var width = Math.Max(0.0, (range.EndX - range.StartX) * scale);
-            var centerX = akMarginX + headLayout.GetField(headNo).PositionX;
+            var centerX = range.CenterX - scannerReferenceOffsetX;
             var centerCanvasX = frame.CanvasLeft + (centerX * scale);
             var labelWidth = Math.Clamp((range.EndX - range.StartX) * scale, 36.0, 96.0);
             var labelLeft = Math.Clamp(centerCanvasX - (labelWidth / 2.0), 0.0, 860.0 - labelWidth);

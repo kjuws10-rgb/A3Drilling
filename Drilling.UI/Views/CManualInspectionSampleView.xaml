@@ -633,8 +633,8 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
             <Grid.ColumnDefinitions>
-                <ColumnDefinition x:Name="ResultAreaColumn" Width="*" />
                 <ColumnDefinition x:Name="OffsetAreaColumn" Width="*" />
+                <ColumnDefinition x:Name="ResultAreaColumn" Width="*" />
             </Grid.ColumnDefinitions>
 
             <Border x:Name="ViewBasisPanel" Grid.Row="0" Grid.ColumnSpan="2" Style="{StaticResource PanelBorder}" Margin="0,0,0,2" Padding="8,3">
@@ -674,7 +674,7 @@
                 </Grid>
             </Border>
 
-            <Border x:Name="ResultHeaderPanel" Grid.Row="1" Grid.Column="0" Style="{StaticResource PanelBorder}" Margin="0,2,5,2" Padding="8,2">
+            <Border x:Name="ResultHeaderPanel" Grid.Row="1" Grid.Column="1" Style="{StaticResource PanelBorder}" Margin="5,2,0,2" Padding="8,2">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -698,8 +698,8 @@
                 </Grid>
             </Border>
 
-            <Border x:Name="GlassCellPreviewHeaderPanel" Grid.Row="1" Grid.Column="0"
-                    Style="{StaticResource PanelBorder}" Margin="0,2,5,2" Padding="8,2" Visibility="Collapsed">
+            <Border x:Name="GlassCellPreviewHeaderPanel" Grid.Row="1" Grid.Column="1"
+                    Style="{StaticResource PanelBorder}" Margin="5,2,0,2" Padding="8,2" Visibility="Collapsed">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -712,7 +712,7 @@
                 </Grid>
             </Border>
 
-            <Border x:Name="OffsetHeaderPanel" Grid.Row="1" Grid.Column="1" Style="{StaticResource PanelBorder}" Margin="5,2,0,2" Padding="8,2">
+            <Border x:Name="OffsetHeaderPanel" Grid.Row="1" Grid.Column="0" Style="{StaticResource PanelBorder}" Margin="0,2,5,2" Padding="8,2">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" />
@@ -733,14 +733,14 @@
                     <Button Grid.Column="4" x:Name="OffsetCollapseButton" Margin="8,0,0,0"
                             Style="{StaticResource SampleCircleButton}" Click="OffsetCollapse_Click"
                             AutomationProperties.Name="현재 Review Offset 접기">
-                        <Path Data="M0,0 L4,4 L0,8" Stroke="{DynamicResource TextSecondaryBrush}"
+                        <Path Data="M4,0 L0,4 L4,8" Stroke="{DynamicResource TextSecondaryBrush}"
                               StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                               StrokeLineJoin="Round" Width="8" Height="14" Stretch="Uniform" />
                     </Button>
                 </Grid>
             </Border>
 
-            <Border x:Name="ResultMapPanel" Grid.Row="2" Grid.Column="0" Style="{StaticResource PanelBorder}" Margin="0,3,5,0" Padding="0">
+            <Border x:Name="ResultMapPanel" Grid.Row="2" Grid.Column="1" Style="{StaticResource PanelBorder}" Margin="5,3,0,0" Padding="0">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -778,7 +778,7 @@
                 </Grid>
             </Border>
 
-            <Border x:Name="OffsetMapPanel" Grid.Row="2" Grid.Column="1" Style="{StaticResource PanelBorder}" Margin="5,3,0,0" Padding="0">
+            <Border x:Name="OffsetMapPanel" Grid.Row="2" Grid.Column="0" Style="{StaticResource PanelBorder}" Margin="0,3,5,0" Padding="0">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -815,8 +815,8 @@
                 </Grid>
             </Border>
 
-            <Border x:Name="OffsetCollapsedRail" Grid.Row="1" Grid.RowSpan="2" Grid.Column="1"
-                    Style="{StaticResource PanelBorder}" Margin="5,3,0,0" Padding="4" Visibility="Collapsed">
+            <Border x:Name="OffsetCollapsedRail" Grid.Row="1" Grid.RowSpan="2" Grid.Column="0"
+                    Style="{StaticResource PanelBorder}" Margin="0,3,5,0" Padding="4" Visibility="Collapsed">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="32" />
@@ -825,7 +825,7 @@
                     <Button x:Name="OffsetExpandButton" HorizontalAlignment="Center" VerticalAlignment="Top"
                             Style="{StaticResource SampleCircleButton}" Click="OffsetExpand_Click"
                             AutomationProperties.Name="현재 Review Offset 펼치기">
-                        <Path Data="M4,0 L0,4 L4,8" Stroke="{DynamicResource TextSecondaryBrush}"
+                        <Path Data="M0,0 L4,4 L0,8" Stroke="{DynamicResource TextSecondaryBrush}"
                               StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                               StrokeLineJoin="Round" Width="8" Height="14" Stretch="Uniform" />
                     </Button>
@@ -839,8 +839,8 @@
                 </Grid>
             </Border>
 
-            <Border x:Name="GlassCellPreviewPanel" Grid.Row="2" Grid.Column="0"
-                    Style="{StaticResource PanelBorder}" Margin="0,3,5,0" Padding="10" Visibility="Collapsed">
+            <Border x:Name="GlassCellPreviewPanel" Grid.Row="2" Grid.Column="1"
+                    Style="{StaticResource PanelBorder}" Margin="5,3,0,0" Padding="10" Visibility="Collapsed">
                 <Grid x:Name="GlassCellPreviewViewport" ClipToBounds="True">
                     <Image x:Name="GlassCellPreviewImage" Stretch="Uniform"
                            HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />

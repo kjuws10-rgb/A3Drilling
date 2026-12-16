@@ -36,7 +36,7 @@ public sealed partial class CMenuReview
         var shift = (X: 0.0, Y: 0.0);
         if (_stationManager.LastCompletedManualMof is { } completion)
         {
-            var choice = CReviewShiftOffsetDialog.Show(completion, detail, recipeId);
+            var choice = CReviewShiftOffsetDialog.Show(completion, detail);
             if (choice == EN_REVIEW_SHIFT_OFFSET_CHOICE.Cancel) return null;
             if (choice == EN_REVIEW_SHIFT_OFFSET_CHOICE.Apply)
                 shift = (completion.ShiftOffsetX, completion.ShiftOffsetY);

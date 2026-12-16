@@ -23,7 +23,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
         var values = LoadSettingValues();
         bool ShouldIncludeItem(global::Drilling.File.JHMI.CSettingFile.ST_SETTING_FORM_ITEM item)
         {
-            return item.Use && item.Tab.Equals(ToTabText(section), StringComparison.OrdinalIgnoreCase);
+            return (item.Use || item.RuntimeSetting is not null) && item.Tab.Equals(ToTabText(section), StringComparison.OrdinalIgnoreCase);
         }
 
         global::Drilling.Common.Managers.ST_SYSTEM_PARAMETER BuildSystem(global::Drilling.File.JHMI.CSettingFile.ST_SETTING_FORM_ITEM item)
@@ -31,16 +31,16 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             return new ST_SYSTEM_PARAMETER(
                 section, 
                 item.DisplayName, 
-                GetValue(values, item.Tab, item.Name, item.DefaultValue), 
+                item.RuntimeSetting?.Value ?? GetValue(values, item.Tab, item.Name, item.DefaultValue),
                 item.Unit, 
                 item.Description, 
                 item.Group, 
-                item.Name, 
-                item.DefaultValue, 
+                item.RuntimeSetting?.Key ?? item.Name,
+                item.RuntimeSetting?.Value ?? item.DefaultValue,
                 item.DataType, 
                 item.Min, 
                 item.Max, 
-                item.Show, 
+                item.Use && item.Show,
                 item.Use, 
                 item.DisplayOrder, 
                 item.Extra
@@ -75,7 +75,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
         var oldValues = formItems.Where(ShouldIncludeItem).ToDictionary(SelectName, SelectValue, StringComparer.OrdinalIgnoreCase);
         bool ShouldIncludeSystem(global::Drilling.Common.Managers.ST_SYSTEM_PARAMETER parameter)
         {
-            return !string.IsNullOrWhiteSpace(GetParameterKey(parameter));
+            return parameter.Use && !string.IsNullOrWhiteSpace(GetParameterKey(parameter));
         }
 
         string SelectEditedParameterValue(global::Drilling.Common.Managers.ST_SYSTEM_PARAMETER parameter)
@@ -166,6 +166,16 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
                 name = CSettingManager.ReviewCameraResolutionKey;
                 displayName = name;
             }
+            // USE=0일 때만 실행 조건을 별도로 전달한다. 원래 저장값은 USE=1 복귀 시 다시 사용한다.
+            var use = CCsvParser.Get(row, "USE").Trim();
+            (string Key, string Value)? runtimeSetting = null;
+            if (tab == "OPTION" && use == "0")
+            {
+                if (name.Equals(CSettingManager.AutoRunMofLaserKey, StringComparison.OrdinalIgnoreCase))
+                    runtimeSetting = (CSettingManager.AutoRunMofLaserKey, "ON");
+                else if (name.Equals(CSettingManager.ManualMofShiftOffsetRangeKey, StringComparison.OrdinalIgnoreCase))
+                    runtimeSetting = (CManualMofShiftOffset.RangeUseKey, "0");
+            }
             return new ST_SETTING_FORM_ITEM(
                 tab,
                 group,
@@ -174,13 +184,14 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
                 ReadDataType(CCsvParser.Get(row, "DATA TYPE")), 
                 CCsvParser.Get(row, "UNIT"), 
                 ReadBool(CCsvParser.Get(row, "SHOW"), true), 
-                ReadBool(CCsvParser.Get(row, "USE"), true), 
+                ReadBool(use, true),
                 CCsvParser.Get(row, "VALUE"), 
                 ReadDouble(CCsvParser.Get(row, "MIN"), 0.0), 
                 ReadDouble(CCsvParser.Get(row, "MAX"), 0.0), 
                 CCsvParser.Get(row, "DESCRIPTION"), 
                 index + 1, 
-                CCsvParser.GetExtra(row, FormHeaders)
+                CCsvParser.GetExtra(row, FormHeaders),
+                RuntimeSetting: runtimeSetting
             );
         }
 
@@ -208,7 +219,18 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             "1001 송신·1003 수신 배열의 고정 칸 수; Count는 실제 유효 개수; 송신 잔여 칸은 모든 필드 -1; 수신 Count 초과 시 HEAVY 알람 및 검사 중단", 38)).Append(new ST_SETTING_FORM_ITEM(
             "OPTION", "REVIEW", CSettingManager.VisionCameraResolutionKey, CSettingManager.ReviewCameraResolutionKey, EN_RECIPE_DATA_TYPE.Double, "mm/pixel", true, true,
             CSettingManager.DefaultVisionCameraResolution.ToString("R", CultureInfo.InvariantCulture), 0, 0,
-            "리뷰 카메라 1 pixel당 길이(mm); 오차(mm)=이 값 x 수신 nResolution x (Target-Hole); Vision Flip 적용 후 Tolerance 판정; 양의 유한값만 저장", 39)).Concat(CreateAlignFormItems()).Concat(CreateOffsetScaleFormItems()).Concat(CreateReviewLevelFormItems()).Concat(CreateDistortionRunOptionFormItems()))
+            "리뷰 카메라 1 pixel당 길이(mm); 오차(mm)=이 값 x 수신 nResolution x (Target-Hole); Vision Flip 적용 후 Tolerance 판정; 양의 유한값만 저장", 39))
+            .Concat(CreateAlignFormItems())
+            .Concat(CreateOffsetScaleFormItems())
+            .Concat(CreateReviewLevelFormItems())
+            .Concat(CreateDistortionRunOptionFormItems())
+            .Append(new ST_SETTING_FORM_ITEM(
+                "OPTION", "TEST", CSettingManager.AutoRunMofLaserKey, "AutoRun Mof Laser ON OFF", EN_RECIPE_DATA_TYPE.Bool, "", true, true,
+                "OFF", 0, 1, "평가기간 오토런 내 Mof시 Laser ON 여부 ( ON = LASER ON / OFF - LASER OFF)", 57))
+            .Append(new ST_SETTING_FORM_ITEM(
+                "OPTION", "TEST", CSettingManager.ManualMofShiftOffsetRangeKey, CManualMofShiftOffset.RangeName, EN_RECIPE_DATA_TYPE.Double, "mm", true, true,
+                CManualMofShiftOffset.DefaultRange.ToString(CultureInfo.InvariantCulture), 0, double.MaxValue,
+                "Manual MOF 동작시 사용할 Shift Offset의 최대 범위 (+-)", 58)))
         {
             if (existingKeys.Add(CreateKey(item.Tab, item.Name)))
             {
@@ -366,9 +388,10 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
 
     private void WriteSettingValues(IReadOnlyList<ST_SETTING_FORM_ITEM> formItems, IReadOnlyDictionary<string, string> values)
     {
-        bool IsUse(global::Drilling.File.JHMI.CSettingFile.ST_SETTING_FORM_ITEM item)
+        bool ShouldWriteValue(ST_SETTING_FORM_ITEM item)
         {
-            return item.Use;
+            // 사용 중지한 항목은 기존 저장값만 보존하고 새 기본값을 기록하지 않는다.
+            return item.Use || values.ContainsKey(CreateKey(item.Tab, item.Name));
         }
 
         global::System.Collections.Generic.Dictionary<string, string> BuildSettingValueRow(global::Drilling.File.JHMI.CSettingFile.ST_SETTING_FORM_ITEM item)
@@ -381,7 +404,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             };
         }
 
-        var rows = formItems.Where(IsUse).Select(BuildSettingValueRow);
+        var rows = formItems.Where(ShouldWriteValue).Select(BuildSettingValueRow);
         CCsvParser.Write(GetValuePath(), ValueHeaders, rows);
     }
 
@@ -468,6 +491,10 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
 
     private static string ValidateDoubleParameter(ST_SETTING_FORM_ITEM formItem, string value)
     {
+        if (formItem.Tab == "OPTION" && formItem.Name.Equals(CSettingManager.ManualMofShiftOffsetRangeKey, StringComparison.OrdinalIgnoreCase)
+            && !CManualMofShiftOffset.TryParseRange(value, out _))
+            return CManualMofShiftOffset.InvalidRangeMessage;
+
         if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) || !double.IsFinite(parsed))
         {
             return $"Setting save blocked. {formItem.DisplayName} must be numeric.";
@@ -603,6 +630,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
         double Max, 
         string Description, 
         int DisplayOrder, 
-        IReadOnlyDictionary<string, string>? Extra = null
+        IReadOnlyDictionary<string, string>? Extra = null,
+        (string Key, string Value)? RuntimeSetting = null
     );
 }

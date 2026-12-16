@@ -1,34 +1,35 @@
 ﻿using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using Drilling.Common.Managers;
 
 namespace Drilling.UI.Popup;
 public partial class CShiftOffsetDialog : Window
 {
     private readonly Func<double, double, IReadOnlyList<ST_SHIFT_OFFSET_HEAD_ROW>> _headRowsProvider;
     private readonly Func<double, double, string?> _validateApply;
-    private readonly Func<bool, double, double, (double X, double Y)> _totalProvider;
-    private bool _isLoading = true;
+    private readonly double? _range;
+    private bool _isLoading;
     public CShiftOffsetDialog(
         string shiftOffsetX, 
         string shiftOffsetY, 
         Func<double, double, IReadOnlyList<ST_SHIFT_OFFSET_HEAD_ROW>> headRowsProvider, 
         Func<double, double, string?> validateApply,
-        bool isRelative = false,
-        Func<bool, double, double, (double X, double Y)>? totalProvider = null
+        double? range
     )
     {
-        _headRowsProvider = headRowsProvider ?? throw new ArgumentNullException(nameof(headRowsProvider));
-        _validateApply = validateApply ?? throw new ArgumentNullException(nameof(validateApply));
-        _totalProvider = totalProvider ?? ((_, x, y) => (x, y));
         InitializeComponent();
+        _headRowsProvider = headRowsProvider;
+        _validateApply = validateApply;
+        _range = range;
+        ShowRange(range);
+        _isLoading = true;
         ShiftXTextBox.Text = shiftOffsetX;
         ShiftYTextBox.Text = shiftOffsetY;
-        AbsModeRadio.IsChecked = !isRelative;
-        RelModeRadio.IsChecked = isRelative;
         _isLoading = false;
         DataObject.AddPastingHandler(ShiftXTextBox, NumericTextBoxPasting);
         DataObject.AddPastingHandler(ShiftYTextBox, NumericTextBoxPasting);
@@ -42,73 +43,65 @@ public partial class CShiftOffsetDialog : Window
 
     public string ResultShiftOffsetX { get; private set; } = "0";
     public string ResultShiftOffsetY { get; private set; } = "0";
-    public bool ResultIsRelative { get; private set; }
+
+    private void ShowRange(double? range)
+    {
+        static Run Limit(string text)
+        {
+            var number = new Run(text) { FontWeight = FontWeights.Bold, FontSize = 16 };
+            number.SetResourceReference(TextElement.ForegroundProperty, "RangeLimitTextBrush");
+            return number;
+        }
+
+        var line = RangeText.Inlines;
+        if (range is null)
+        {
+            line.Add("Manual MOF 설계좌표 기준 · X, Y ");
+            line.Add(Limit("범위 제한 없음"));
+            line.Add(" · SHOT은 Glass 영역 안에 있어야 합니다.");
+            return;
+        }
+
+        if (range == 0)
+        {
+            line.Add("Manual MOF 설계좌표 기준 · X와 Y 모두 ");
+            line.Add(Limit("0"));
+            line.Add(" mm만 입력할 수 있습니다.");
+            return;
+        }
+
+        var value = range.Value.ToString(CultureInfo.InvariantCulture);
+        line.Add("Manual MOF 설계좌표 기준 · X, Y 각각 ");
+        line.Add(Limit("−" + value));
+        line.Add(" ~ ");
+        line.Add(Limit("+" + value));
+        line.Add(" mm까지 입력할 수 있습니다.");
+    }
 
     private void OnShiftInputChanged(object sender, TextChangedEventArgs e)
     {
+        if (_isLoading)
+        {
+            return;
+        }
+
         RefreshPreview();
     }
 
-    private void OnShiftModeChanged(object sender, RoutedEventArgs e) => RefreshPreview();
-
     private void RefreshPreview()
     {
-        if (_isLoading || ShiftXTextBox is null || ShiftYTextBox is null || AbsModeRadio is null ||
-            RelModeRadio is null || ApplyButton is null || ModeDescriptionText is null || StatusText is null ||
-            HeadRowsControl is null || PreviewCanvas is null || PreviewCaptionText is null) return;
-        var relative = RelModeRadio.IsChecked == true;
-        ModeDescriptionText.Text = relative
-            ? "REL: Add this input to the previous applied total for each run."
-            : "ABS: Use this fixed total from the original for every run.";
-        if (!TryReadInputs(out var inputX, out var inputY, out var error) ||
-            !TryResolveTotal(relative, inputX, inputY, out var totalX, out var totalY, out error))
+        if (!TryReadInputs(out var shiftX, out var shiftY, out var error))
         {
-            ShowPreviewError(error);
+            StatusText.Text = error;
+            HeadRowsControl.ItemsSource = Array.Empty<ST_SHIFT_OFFSET_HEAD_ROW>();
+            DrawPreview(0.0, 0.0, isValid: false);
             return;
         }
-        try
-        {
-            HeadRowsControl.ItemsSource = _headRowsProvider(totalX, totalY);
-            DrawPreview(totalX, totalY, isValid: true);
-            StatusText.Text = $"{(relative ? "REL" : "ABS")} input: X {FormatPreview(inputX)} / Y {FormatPreview(inputY)} mm";
-            ApplyButton.IsEnabled = true;
-        }
-        catch (Exception errorValue)
-        {
-            ShowPreviewError($"Shift preview unavailable: {errorValue.Message}");
-        }
-    }
 
-    private bool TryResolveTotal(bool relative, double inputX, double inputY, out double totalX, out double totalY, out string error)
-    {
-        totalX = totalY = 0.0;
-        error = "";
-        try
-        {
-            // @보호 [수동MOF] 계산 - root의 예정 total만 읽으며 설정/Apply/취소에서 누적값을 소비하지 않는다.
-            var total = _totalProvider(relative, inputX, inputY);
-            if (!double.IsFinite(total.X) || !double.IsFinite(total.Y))
-            {
-                error = "Next total is outside the finite numeric range. Check the input and previous total.";
-                return false;
-            }
-            totalX = total.X; totalY = total.Y;
-            return true;
-        }
-        catch (Exception errorValue)
-        {
-            error = $"Next total unavailable: {errorValue.Message}";
-            return false;
-        }
-    }
-
-    private void ShowPreviewError(string error)
-    {
-        StatusText.Text = error;
-        ApplyButton.IsEnabled = false;
-        HeadRowsControl.ItemsSource = Array.Empty<ST_SHIFT_OFFSET_HEAD_ROW>();
-        PreviewCanvas.Children.Clear();
-        PreviewCaptionText.Text = "Next total from original: unavailable";
+        var rows = _headRowsProvider(shiftX, shiftY);
+        HeadRowsControl.ItemsSource = rows;
+        DrawPreview(shiftX, shiftY, isValid: true);
+        StatusText.Text = $"Design Shift X {Format(shiftX)} mm / Y {Format(shiftY)} mm";
     }
 
     private bool TryReadInputs(out double shiftX, out double shiftY, out string error)
@@ -126,14 +119,23 @@ public partial class CShiftOffsetDialog : Window
             error = "SHIFT OFFSET Y 값을 확인하세요.";
             return false;
         }
-        // @보호 [수동MOF] 조건동결 - 미리보기와 Apply 모두 실제 요청과 같은 소수 6자리 입력을 사용한다.
-        if (!TryParseFinite(Format(shiftX), out shiftX) || !TryParseFinite(Format(shiftY), out shiftY))
+
+        if (GetRangeError(shiftX, shiftY) is { } message)
         {
-            error = "Shift input is outside the supported six-decimal range.";
+            error = message;
             return false;
         }
+        shiftX = RoundForApply(shiftX);
+        shiftY = RoundForApply(shiftY);
         return true;
     }
+
+    private static double RoundForApply(double value) => double.Parse(Format(value), CultureInfo.InvariantCulture);
+
+    // @보호 [수동MOF] 입력 원값과 실제 저장될 소수 셋째 자리 값 모두 범위 안에 있어야 한다.
+    private string? GetRangeError(double x, double y) =>
+        CManualMofShiftOffset.RangeError(x, y, _range)
+        ?? CManualMofShiftOffset.RangeError(RoundForApply(x), RoundForApply(y), _range);
 
     private static bool TryParseFinite(string? text, out double value)
     {
@@ -159,14 +161,10 @@ public partial class CShiftOffsetDialog : Window
             var dy = 0.0;
             if (hasShift)
             {
-                // @보호 [수동MOF] 계산 - 큰 total의 제곱 오버플로를 피하려고 단위 방향을 먼저 구한다.
-                var scale = Math.Max(Math.Abs(shiftX), Math.Abs(shiftY));
-                var normalizedX = shiftX / scale;
-                var normalizedY = shiftY / scale;
-                var normalizedLength = Math.Sqrt(normalizedX * normalizedX + normalizedY * normalizedY);
-                var displayLength = scale >= 82.0 / 45.0 ? 82.0 : Math.Clamp(scale * normalizedLength * 45.0, 24.0, 82.0);
-                dx = normalizedX / normalizedLength * displayLength;
-                dy = -normalizedY / normalizedLength * displayLength;
+                var magnitude = Math.Sqrt((shiftX * shiftX) + (shiftY * shiftY));
+                var displayLength = Math.Clamp(magnitude * 45.0, 24.0, 82.0);
+                dx = shiftX / magnitude * displayLength;
+                dy = -shiftY / magnitude * displayLength;
             }
 
             AddPoint(originX, originY, 11.0, beforeBrush, Brushes.Transparent, 2.0);
@@ -181,14 +179,14 @@ public partial class CShiftOffsetDialog : Window
 
                 AddArrow(originX, originY, afterX, afterY, afterBrush);
                 AddPoint(afterX, afterY, 12.0, afterBrush, afterBrush, 2.0);
-                AddText("ORIGINAL", Math.Clamp(beforeLabelX, 8.0, width - 64.0), Math.Clamp(beforeLabelY, 8.0, height - 32.0), beforeBrush);
-                AddText("NEXT", Math.Clamp(afterLabelX, 8.0, width - 58.0), Math.Clamp(afterLabelY, 8.0, height - 32.0), afterBrush);
+                AddText("BEFORE", Math.Clamp(beforeLabelX, 8.0, width - 64.0), Math.Clamp(beforeLabelY, 8.0, height - 32.0), beforeBrush);
+                AddText("AFTER", Math.Clamp(afterLabelX, 8.0, width - 58.0), Math.Clamp(afterLabelY, 8.0, height - 32.0), afterBrush);
             }
             else
             {
                 AddPoint(originX, originY, 6.0, afterBrush, afterBrush, 1.0);
-                AddText("ORIGINAL", originX - 66.0, originY + 10.0, beforeBrush);
-                AddText("NEXT", originX + 14.0, originY - 26.0, afterBrush);
+                AddText("BEFORE", originX - 66.0, originY + 10.0, beforeBrush);
+                AddText("AFTER", originX + 14.0, originY - 26.0, afterBrush);
             }
         }
 
@@ -196,7 +194,7 @@ public partial class CShiftOffsetDialog : Window
         AddLine(24, height - 26, 24, 24, gridBrush);
         AddText("Design X", width - 78, height - 22, textBrush);
         AddText("Design Y", 8, 28, textBrush);
-        PreviewCaptionText.Text = isValid ? $"Next total from original: X {FormatPreview(shiftX)} mm / Y {FormatPreview(shiftY)} mm" : "Check the input values.";
+        PreviewCaptionText.Text = isValid ? $"Glass 기준 이동: X {Format(shiftX)} mm / Y {Format(shiftY)} mm" : "입력값을 확인하세요.";
     }
 
     private void AddPoint(double centerX, double centerY, double diameter, Brush fill, Brush stroke, double strokeThickness)
@@ -256,15 +254,35 @@ public partial class CShiftOffsetDialog : Window
             return;
         }
 
-        e.Handled = !IsValidNumericInput(CreateProspectiveValue(textBox, e.Text));
+        e.Handled = !CanEnterValue(textBox, e.Text);
     }
 
     private void NumericTextBoxPasting(object sender, DataObjectPastingEventArgs e)
     {
-        if (sender is not TextBox textBox || !e.DataObject.GetDataPresent(DataFormats.UnicodeText) || e.DataObject.GetData(DataFormats.UnicodeText)is not string pastedText || !IsValidNumericInput(CreateProspectiveValue(textBox, pastedText)))
+        if (sender is not TextBox textBox || !e.DataObject.GetDataPresent(DataFormats.UnicodeText) || e.DataObject.GetData(DataFormats.UnicodeText) is not string pastedText || !CanEnterValue(textBox, pastedText))
         {
             e.CancelCommand();
         }
+    }
+
+    private bool CanEnterValue(TextBox field, string input)
+    {
+        var text = CreateProspectiveValue(field, input);
+        if (!IsValidNumericInput(text))
+            return false;
+        if (text is "" or "-" or "." or "-.")
+            return true;
+        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value))
+            return false;
+
+        var error = field == ShiftXTextBox ? GetRangeError(value, 0) : GetRangeError(0, value);
+        if (error is null)
+            return true;
+
+        CRecipeConfirmDialog.ShowWarning("Shift Offset 범위 초과", error, this);
+        field.Focus();
+        field.SelectAll();
+        return false;
     }
 
     private static string CreateProspectiveValue(TextBox textBox, string input)
@@ -304,37 +322,22 @@ public partial class CShiftOffsetDialog : Window
 
     private void OnApplyClicked(object sender, RoutedEventArgs e)
     {
-        var relative = RelModeRadio.IsChecked == true;
-        if (!TryReadInputs(out var inputX, out var inputY, out var error) ||
-            !TryResolveTotal(relative, inputX, inputY, out var totalX, out var totalY, out error))
+        if (!TryReadInputs(out var shiftX, out var shiftY, out var error))
         {
-            ShowPreviewError(error);
             MessageBox.Show(this, error, "입력값 오류", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        try
+
+        var validationMessage = _validateApply(shiftX, shiftY);
+        if (!string.IsNullOrWhiteSpace(validationMessage))
         {
-            var rows = _headRowsProvider(totalX, totalY);
-            var validationMessage = _validateApply(totalX, totalY);
-            if (!string.IsNullOrWhiteSpace(validationMessage))
-            {
-                StatusText.Text = validationMessage;
-                ApplyButton.IsEnabled = false;
-                MessageBox.Show(this, validationMessage, "Shift Offset 적용 불가", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-            HeadRowsControl.ItemsSource = rows;
-            DrawPreview(totalX, totalY, isValid: true);
-            ResultShiftOffsetX = Format(inputX);
-            ResultShiftOffsetY = Format(inputY);
-            ResultIsRelative = relative;
-            DialogResult = true;
+            MessageBox.Show(this, validationMessage, "Shift Offset 적용 불가", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
         }
-        catch (Exception errorValue)
-        {
-            ShowPreviewError($"Shift apply unavailable: {errorValue.Message}");
-            MessageBox.Show(this, StatusText.Text, "Shift Offset 적용 불가", MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
+
+        ResultShiftOffsetX = Format(shiftX);
+        ResultShiftOffsetY = Format(shiftY);
+        DialogResult = true;
     }
 
     private void OnCloseClicked(object sender, RoutedEventArgs e)
@@ -353,13 +356,7 @@ public partial class CShiftOffsetDialog : Window
 
     private static string Format(double value)
     {
-        return value.ToString("0.######", CultureInfo.InvariantCulture);
-    }
-
-    private static string FormatPreview(double value)
-    {
-        var text = Format(value);
-        return text.Length <= 20 ? text : value.ToString("G6", CultureInfo.InvariantCulture);
+        return value.ToString("0.###", CultureInfo.InvariantCulture);
     }
 }
 

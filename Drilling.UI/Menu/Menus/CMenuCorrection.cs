@@ -225,7 +225,7 @@ namespace Drilling.UI.Menu.Menus
                     "시작");
             }
 
-            var choice = CReviewShiftOffsetDialog.Show(completion, context, _selectedRecipeIdProvider());
+            var choice = CReviewShiftOffsetDialog.Show(completion, context);
             if (choice == EN_REVIEW_SHIFT_OFFSET_CHOICE.Cancel)
                 return false;
             if (choice == EN_REVIEW_SHIFT_OFFSET_CHOICE.Apply)
@@ -3425,7 +3425,7 @@ namespace Drilling.UI.Menu.Menus
                 {
                     if (run.Applied || run.Candidate is null) throw new InvalidOperationException("새로운 추천 계산을 먼저 실행해 주세요.");
                     if (!DefaultConfirmation("Default 일괄 적용", $"{recipe.Name}\nUSE인 {CDefaultOffsetCalibration.ActiveHeads(run.Values).Length}개 Head의 Default를 추천값으로 한 번에 변경하시겠습니까?\n검사 모드: {DefaultSourceMode(run)}\n적용 후에는 새 가공 검증이 필요합니다.")) return;
-                    await ApplyDefaultValues(run, run.Candidate, "APPLY", token);
+                    await ApplyDefaultValues(run, run.Candidate, token);
                     DefaultOffset.SetMessage("USE Head 일괄 적용 완료 · 새 가공 검증을 실행해 주세요.", 5, true);
                     return;
                 }
@@ -3492,17 +3492,15 @@ namespace Drilling.UI.Menu.Menus
                         DefaultOffset.SelectHeadForRun(head);
                         await EnsureDefaultSource(run, token);
                         var result = await MeasureDefaultCenter(run, head, token);
+                        token.ThrowIfCancellationRequested();
                         if (verify)
                         {
                             verified[head] = result;
-                            await SaveDefaultLog(run, "VERIFY_HEAD", null, token, verified);
                             if (Math.Abs(result.CenterErrorX) > run.Options.Tolerance || Math.Abs(result.CenterErrorY) > run.Options.Tolerance) throw new InvalidOperationException($"HEAD {head:00} 글래스 기준 목표 대비 새 가공 중심 오차가 허용값을 초과했습니다.");
                         }
                         else
                         {
                             run.Results[head] = result;
-                            try { await SaveDefaultLog(run, "MEASURE_HEAD", null, token); }
-                            catch { run.Results.Remove(head); throw; }
                         }
                         run.Candidate = null;
                         DefaultOffset.ShowResults(verify ? verified : run.Results, null, verify ? "새 가공 검증 중" : "측정 완료 · 전체 Head 측정 후 추천 계산을 실행하세요.", verify ? verified.Keys.ToHashSet() : null);
@@ -3521,12 +3519,12 @@ namespace Drilling.UI.Menu.Menus
                     if (verify)
                     {
                         await EnsureDefaultSource(run, token);
+                        await SaveVerifiedDefaultOffsets(run, "VERIFIED", run.Original, verified, token);
                         run.Verified = true;
                         foreach (var result in verified) run.VerifiedResults[result.Key] = result.Value;
                         DefaultOffset.ShowResults(verified, null, $"USE {heads.Length}개 Head 새 가공 검증 완료", verified.Keys.ToHashSet());
-                        DefaultOffset.SetVerificationCount(verified.Count);
+                        DefaultOffset.SetVerificationCount(verified.Count, completed: run.Verified);
                         DefaultOffset.SetMessage($"USE {heads.Length}개 Head 새 가공 검증 완료", 6, true);
-                        await SaveDefaultLog(run, "VERIFIED", null, token, verified);
                     }
                 }
                 catch when (verify && run.Applied)
@@ -3588,9 +3586,8 @@ namespace Drilling.UI.Menu.Menus
                     token.ThrowIfCancellationRequested();
                     DefaultOffset.SelectHeadForRun(head);
                     var result = await MeasureDefaultCenter(run, head, token);
+                    token.ThrowIfCancellationRequested();
                     run.Results[head] = result;
-                    try { await SaveDefaultLog(run, "MEASURE_HEAD", null, token); }
-                    catch { run.Results.Remove(head); throw; }
                     DefaultOffset.ShowResults(run.Results, run.Candidate, $"{label} 측정 중 · USE {run.Results.Count}/{heads.Length} Head 측정 완료", run.VerifiedResults.Keys.ToHashSet());
                 }
                 var changes = CDefaultOffsetCalibration.Recommend(run.Values, run.Options, pair.Select(head => run.Results[head]).ToArray(), pair);
@@ -3599,7 +3596,7 @@ namespace Drilling.UI.Menu.Menus
                 try
                 {
                     DefaultOffset.SetMessage($"{label} 추천값 적용 중", 5);
-                    await ApplyDefaultValues(run, changes, action, token);
+                    await ApplyDefaultValues(run, changes, token);
                     DefaultOffset.SetMessage($"{label} 적용 후 새 CENTER 재가공 시작", 6);
                     foreach (var head in pair)
                     {
@@ -3613,8 +3610,8 @@ namespace Drilling.UI.Menu.Menus
                         token.ThrowIfCancellationRequested();
                         DefaultOffset.SelectHeadForRun(head);
                         var result = await MeasureDefaultCenter(run, head, token);
+                        token.ThrowIfCancellationRequested();
                         run.Results[head] = result;
-                        await SaveDefaultLog(run, action + "_VERIFY_HEAD", run.Values, token);
                         DefaultOffset.ShowResults(run.Results, run.AppliedDefaults, $"{label} 적용 후 재검증 중 · HEAD {head:00}", run.VerifiedResults.Keys.ToHashSet());
                         if (Math.Abs(result.CenterErrorX) > run.Options.Tolerance || Math.Abs(result.CenterErrorY) > run.Options.Tolerance)
                         {
@@ -3624,7 +3621,7 @@ namespace Drilling.UI.Menu.Menus
                         verified[head] = result;
                     }
                     await EnsureDefaultSource(run, token);
-                    await SaveDefaultLog(run, action + "_VERIFIED", run.Values, token);
+                    await SaveVerifiedDefaultOffsets(run, action + "_VERIFIED", before, verified, token);
                     foreach (var result in verified) run.VerifiedResults[result.Key] = result.Value;
                     run.Candidate = new Dictionary<string, string>(run.AppliedDefaults, StringComparer.OrdinalIgnoreCase);
                     DefaultOffset.ShowResults(run.Results, run.Candidate, $"{label} 재검증 통과 · {run.VerifiedResults.Count}/{heads.Length} USE Head 검증 완료", run.VerifiedResults.Keys.ToHashSet());
@@ -3638,30 +3635,26 @@ namespace Drilling.UI.Menu.Menus
                         // Restore only this unverified group. Previously verified
                         // groups keep their committed Default values and evidence.
                         using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(7));
-                        try { await RestoreDefaultValues(run, before, action + "_ROLLED_BACK", cleanup.Token); }
+                        try { await RestoreDefaultValues(run, before, cleanup.Token); }
                         catch (Exception restoreError) { throw new AggregateException($"{label} 검증 실패/중단 후 적용 전 값 복원을 확인하지 못했습니다.", failure, restoreError); }
                         foreach (var head in pair)
                             if (run.Results.TryGetValue(head, out var result) &&
                                 (Math.Abs(result.CenterErrorX) > run.Options.Tolerance || Math.Abs(result.CenterErrorY) > run.Options.Tolerance))
                                 DefaultOffset.Heads.Single(h => h.HeadNo == head).SetResult(result, run.Candidate, "검증 NG");
-                        try { await SaveDefaultLog(run, action + "_VERIFY_FAILED", run.Values, CancellationToken.None); }
-                        catch (Exception logError) { System.Diagnostics.Trace.TraceError("Default group verification failure log: " + logError); }
                     }
                     throw;
                 }
             }
             run.AllInterrupted = false;
             run.Verified = run.VerifiedResults.Count == heads.Length;
+            DefaultOffset.SetVerificationCount(run.VerifiedResults.Count, completed: run.Verified);
             DefaultOffset.SetMessage($"USE {heads.Length}개 Head 짝별 가공·검사·적용·재검증 완료", 6, true);
         }
 
-        private async Task ApplyDefaultValues(CDefaultSetupRun run, IReadOnlyDictionary<string, string> changes, string action, CancellationToken token)
+        private async Task ApplyDefaultValues(CDefaultSetupRun run, IReadOnlyDictionary<string, string> changes, CancellationToken token)
         {
             await EnsureDefaultSource(run, token);
-            var before = run.Values;
-            var after = new Dictionary<string, string>(before, StringComparer.OrdinalIgnoreCase);
-            foreach (var p in changes) after[p.Key] = p.Value;
-            await SaveDefaultLog(run, action + "_REQUEST", after, token, before: before);
+            token.ThrowIfCancellationRequested();
             var saved = await _recipeManager.SaveParametersIfUnchanged(run.Recipe, changes, token);
             run.Recipe = saved;
             run.Values = CDefaultOffsetCalibration.Parameters(saved, run.Settings);
@@ -3679,8 +3672,6 @@ namespace Drilling.UI.Menu.Menus
             DefaultOffset.ShowResults(run.Results, run.Candidate, "USE Head Default 저장 완료", run.VerifiedResults.Keys.ToHashSet());
             DefaultOffset.SetRunState(true, true, run.AppliedDefaults.Count / 2);
             DefaultOffset.SetVerificationCount(run.VerifiedResults.Count);
-            try { await SaveDefaultLog(run, action + "_APPLIED", run.Values, CancellationToken.None, before: before); }
-            catch (Exception error) { throw new IOException("Default 저장·읽기검증은 완료됐지만 적용 이력 저장에 실패했습니다. 새 가공 검증 또는 이전값 복원이 필요합니다.\n" + error.Message, error); }
         }
         private static void ValidateDefaultOptions(ST_DEFAULT_OFFSET_OPTIONS o)
         {
@@ -4023,11 +4014,10 @@ namespace Drilling.UI.Menu.Menus
         private async Task RestoreDefault(CDefaultSetupRun run)
         {
             var before = run.Original.Where(p => run.AppliedDefaults.ContainsKey(p.Key)).ToDictionary(p => p.Key, p => p.Value);
-            await RestoreDefaultValues(run, before, "ROLLED_BACK", CancellationToken.None);
+            await RestoreDefaultValues(run, before, CancellationToken.None);
         }
-        private async Task RestoreDefaultValues(CDefaultSetupRun run, IReadOnlyDictionary<string, string> before, string action, CancellationToken token)
+        private async Task RestoreDefaultValues(CDefaultSetupRun run, IReadOnlyDictionary<string, string> before, CancellationToken token)
         {
-            var prior = run.Values;
             var restored = await _recipeManager.SaveParametersIfUnchanged(run.Recipe, before, token);
             run.Recipe = restored; run.Values = CDefaultOffsetCalibration.Parameters(restored, run.Settings);
             foreach (var key in before.Keys)
@@ -4042,11 +4032,14 @@ namespace Drilling.UI.Menu.Menus
             try { DefaultOffset.Update(restored, run.Settings); } finally { _defaultOwnSave = false; }
             DefaultOffset.SetRunState(run.Candidate is not null, run.Applied, run.AppliedDefaults.Count / 2);
             DefaultOffset.ShowResults(run.Results, run.Candidate, run.Applied ? "실패한 그룹은 적용 전 값으로 복원했습니다. 앞서 검증한 그룹은 유지합니다." : "측정 조건 적용 시점의 Default로 복원했습니다. 다시 측정해 주세요.", run.VerifiedResults.Keys.ToHashSet());
-            DefaultOffset.SetVerificationCount(run.VerifiedResults.Count);
-            await SaveDefaultLog(run, action, run.Values, CancellationToken.None, before: prior);
+            DefaultOffset.SetVerificationCount(run.VerifiedResults.Count, completed: run.Verified);
         }
-        private Task<string> SaveDefaultLog(CDefaultSetupRun run, string action, IReadOnlyDictionary<string, string>? after, CancellationToken token, IReadOnlyDictionary<int, ST_DEFAULT_OFFSET_HEAD_RESULT>? results = null, IReadOnlyDictionary<string, string>? before = null) =>
-            new Drilling.File.Correction.CDefaultOffsetLogFile(_defaultManager!.ConfigRoot).Save(new(run.Id, run.Recipe.Name, action, DateTimeOffset.Now, run.Options, (results ?? run.Results).Values.ToArray(), before ?? run.Original, after ?? run.Values), token);
+        // 일괄 실행은 전체 검증 후 한 번, 짝별 실행은 이번 그룹이 검증된 직후 한 번만 저장한다.
+        private Task<string> SaveVerifiedDefaultOffsets(CDefaultSetupRun run, string action,
+            IReadOnlyDictionary<string, string> before, IReadOnlyDictionary<int, ST_DEFAULT_OFFSET_HEAD_RESULT> verified,
+            CancellationToken token) =>
+            new Drilling.File.Correction.CDefaultOffsetLogFile(_defaultManager!.ConfigRoot).Save(
+                new(run.Id, run.Recipe.Name, action, DateTimeOffset.Now, run.Options, verified.Values.ToArray(), before, run.Values), token);
         private static string DefaultSourceMode(CDefaultSetupRun run) => run.Results.Values.Any(r => r.VisionSimulation || r.StageSimulation || r.AutomationSimulation) ? "SIMULATION 포함" : "실장비";
         private sealed record CDefaultTest(Guid Id, double Q, bool Simulation, IReadOnlyDictionary<string, string> Defaults);
         private sealed class CDefaultSetupRun(ST_RECIPE_DEFINITION recipe, ST_SYSTEM_PARAMETER[] settings, IReadOnlyDictionary<string, string> values, ST_DEFAULT_OFFSET_OPTIONS options, int model, double pitch)
@@ -4596,8 +4589,9 @@ namespace Drilling.UI.Menu.Menus
         public bool IsApplied { get; private set; }
         public int AppliedHeadCount { get; private set; }
         public int VerifiedHeadCount { get; private set; }
+        private bool _verificationComplete;
         public int ActiveHeadCount => RecipeName == "-" ? 0 : Heads.Count(h => h.IsUsed);
-        public bool CanSelect => !IsBusy && !IsApplied;
+        public bool CanSelect => !IsBusy && (!IsApplied || _verificationComplete);
         public IReadOnlyList<string> ExecutionModes { get; } = ["전체 일괄", "두 Head씩 적용"];
         private string _executionMode = "전체 일괄";
         public string ExecutionMode
@@ -4641,7 +4635,7 @@ namespace Drilling.UI.Menu.Menus
         public string BoardReference => Options is null
             ? "측정 조건 적용 전"
             : Options.BoardCenterX.ToString("0.000", CultureInfo.InvariantCulture);
-        public string State => IsBusy ? "진행 중" : IsApplied ? VerifiedHeadCount == ActiveHeadCount ? "검증 완료" : AppliedHeadCount < ActiveHeadCount ? $"부분 적용 {AppliedHeadCount}/{ActiveHeadCount}" : "적용됨" : _results.Count > 0 ? "측정됨" : "미측정";
+        public string State => IsBusy ? "진행 중" : IsApplied ? _verificationComplete ? "검증 완료" : AppliedHeadCount < ActiveHeadCount ? $"부분 적용 {AppliedHeadCount}/{ActiveHeadCount}" : "적용됨" : _results.Count > 0 ? "측정됨" : "미측정";
         public string MeasuredCenter => _results.TryGetValue(SelectedHead.HeadNo, out var r) ? $"X {r.CenterReviewX:0.000} / Y {r.CenterStageY:0.000}" : "X -  /  Y -";
         public string CenterError => _results.TryGetValue(SelectedHead.HeadNo, out var r) ? $"X {r.CenterErrorX:0.000} / Y {r.CenterErrorY:0.000}" : "X -  /  Y -";
         public string HeadMeasurementSummary => $"{_results.Count} / {ActiveHeadCount} USE Heads 측정" + (IsApplied ? $" · {AppliedHeadCount} 적용 / {VerifiedHeadCount} 검증" : "");
@@ -4746,7 +4740,7 @@ namespace Drilling.UI.Menu.Menus
 
         public bool CanExecute(string action) => ExecuteAction is not null && (action == "STOP" ? IsBusy : !IsBusy && action switch
         {
-            "CONDITIONS" => !IsApplied && RecipeName != "-" && ActiveHeadCount > 0,
+            "CONDITIONS" => CanSelect && ActiveHeadCount > 0,
             "FIRE" => HasSetup && !IsApplied && SelectedHead.IsUsed,
             "ALL" => HasSetup && ActiveHeadCount > 0 && (!IsApplied || IsPairMode && AppliedHeadCount < ActiveHeadCount),
             "MEASURE" => HasSetup && !IsApplied && SelectedHead.IsUsed && _fired.ContainsKey(SelectedHead.HeadNo),
@@ -4759,6 +4753,7 @@ namespace Drilling.UI.Menu.Menus
         private void Invalidate()
         {
             HasSetup = false; HasCandidate = false; IsApplied = false; AppliedHeadCount = 0; VerifiedHeadCount = 0;
+            _verificationComplete = false;
             _fired.Clear(); _marks.Clear(); _results.Clear();
             foreach (var head in Heads) head.SetResult(null, null);
             foreach (var step in Steps) step.Set("WAIT");
@@ -4792,12 +4787,15 @@ namespace Drilling.UI.Menu.Menus
         public void SetRunState(bool candidate, bool applied, int? appliedHeadCount = null)
         {
             HasSetup = true; HasCandidate = candidate; IsApplied = applied; AppliedHeadCount = applied ? appliedHeadCount ?? ActiveHeadCount : 0;
+            _verificationComplete = false;
             if (applied) foreach (var step in Steps.Take(5)) step.Set("DONE");
             NotifyRun();
         }
-        public void SetVerificationCount(int count)
+        public void SetVerificationCount(int count, bool completed = false)
         {
             VerifiedHeadCount = count;
+            // 전체 측정 직후에도 검증 결과 저장이 남아 있다. 저장까지 성공한 작업만 새 조건을 허용한다.
+            _verificationComplete = completed && IsApplied && count > 0 && count == AppliedHeadCount && count == ActiveHeadCount;
             NotifyRun();
         }
         public void MarkFired(int head, double q) { _fired[head] = q; HasCandidate = false; _results.Remove(head); _marks.Remove(head); Heads.Single(h => h.HeadNo == head).SetResult(null, null, "가공 완료"); NotifyRun(); RefreshPreview(); }

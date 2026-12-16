@@ -65,23 +65,11 @@
             </Grid.RowDefinitions>
 
             <StackPanel Grid.Row="0">
-                <DockPanel>
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                        <TextBlock Text="MODE" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"
-                                   Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,14,0" />
-                        <RadioButton x:Name="AbsModeRadio" GroupName="ShiftMode" Content="ABS (From original)"
-                                     FontSize="14" VerticalContentAlignment="Center" Margin="0,0,18,0"
-                                     Foreground="{DynamicResource TextPrimaryBrush}" Checked="OnShiftModeChanged" />
-                        <RadioButton x:Name="RelModeRadio" GroupName="ShiftMode" Content="REL (Add per run)"
-                                     FontSize="14" VerticalContentAlignment="Center"
-                                     Foreground="{DynamicResource TextPrimaryBrush}" Checked="OnShiftModeChanged" />
-                    </StackPanel>
-                    <TextBlock Text="Shift Offset"
-                               FontSize="24"
-                               FontWeight="SemiBold"
-                               Foreground="{DynamicResource TextPrimaryBrush}" />
-                </DockPanel>
-                <TextBlock x:Name="ModeDescriptionText"
+                <TextBlock Text="Shift Offset"
+                           FontSize="24"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextPrimaryBrush}" />
+                <TextBlock x:Name="RangeText"
                            Margin="0,6,0,0"
                            FontSize="14"
                            Foreground="{DynamicResource TextSecondaryBrush}" />
@@ -227,15 +215,13 @@
 
                 <TextBlock x:Name="StatusText"
                            VerticalAlignment="Center"
+                           TextWrapping="Wrap"
                            FontSize="14"
                            FontWeight="SemiBold"
                            Foreground="{DynamicResource TextSecondaryBrush}"
-                           TextTrimming="CharacterEllipsis"
-                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
                            Text="Ready" />
-                <Button x:Name="ApplyButton" Grid.Column="1"
+                <Button Grid.Column="1"
                         Content="APPLY"
-                        IsEnabled="False"
                         Style="{StaticResource DialogButton}"
                         Background="{DynamicResource ButtonSuccessBrush}"
                         BorderBrush="{DynamicResource ButtonSuccessBorderBrush}"

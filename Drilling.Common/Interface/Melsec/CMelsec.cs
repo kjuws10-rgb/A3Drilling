@@ -1,4 +1,4 @@
-﻿namespace Drilling.Common.Interface
+namespace Drilling.Common.Interface
 {
     using System.Globalization;
     using System.Buffers.Binary;
@@ -28,6 +28,7 @@
         private readonly object _simulationLock = new object ();
         private readonly Dictionary<string, ushort> _simulationWords = new(StringComparer.OrdinalIgnoreCase);
         private readonly Queue<CMelsecThreadRequest> _requestQueue = new Queue<CMelsecThreadRequest>();
+        private readonly object _requestCompletionSync = new();
         private readonly Queue<CMelsecWriteCommand> _writeQueue = new Queue<CMelsecWriteCommand>();
         private readonly Dictionary<int, CMelsecWriteCommand> _writeStatus = new Dictionary<int, CMelsecWriteCommand>();
         private readonly Dictionary<string, CMelsecReadSnapshot> _readSnapshots = new Dictionary<string, CMelsecReadSnapshot>(StringComparer.OrdinalIgnoreCase);
@@ -330,87 +331,87 @@
 
         public bool ReadBit(string id, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.ReadBit, id, null, cancellationToken);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.ReadBit, id, null, cancellationToken);
             ExecuteThreadRequest(request);
             return request.Result is bool result && result;
         }
 
         public bool ReadBitNoLog(string id, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.ReadBit, id, null, cancellationToken, suppressLog: true);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.ReadBit, id, null, cancellationToken, suppressLog: true);
             ExecuteThreadRequest(request);
             return request.Result is bool result && result;
         }
 
         public void Open(int deviceNo = 0, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.Open, "MELSEC_" + deviceNo.ToString(CultureInfo.InvariantCulture), deviceNo, cancellationToken);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.Open, "MELSEC_" + deviceNo.ToString(CultureInfo.InvariantCulture), deviceNo, cancellationToken);
             ExecuteThreadRequest(request);
         }
 
         public void WriteBit(string id, bool value, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.WriteBit, id, value, cancellationToken);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.WriteBit, id, value, cancellationToken);
             ExecuteThreadRequest(request);
         }
 
         public double ReadWord(string id, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.ReadWord, id, null, cancellationToken);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.ReadWord, id, null, cancellationToken);
             ExecuteThreadRequest(request);
             return (double)request.Result!;
         }
 
         public double ReadWordNoLog(string id, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.ReadWord, id, null, cancellationToken, suppressLog: true);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.ReadWord, id, null, cancellationToken, suppressLog: true);
             ExecuteThreadRequest(request);
             return (double)request.Result!;
         }
 
         public void WriteWord(string id, double value, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.WriteWord, id, value, cancellationToken);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.WriteWord, id, value, cancellationToken);
             ExecuteThreadRequest(request);
         }
 
         public double ReadDouble(string id, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.ReadDouble, id, null, cancellationToken);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.ReadDouble, id, null, cancellationToken);
             ExecuteThreadRequest(request);
             return request.Result is double result ? result : 0.0;
         }
 
         public double ReadDoubleNoLog(string id, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.ReadDouble, id, null, cancellationToken, suppressLog: true);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.ReadDouble, id, null, cancellationToken, suppressLog: true);
             ExecuteThreadRequest(request);
             return request.Result is double result ? result : 0.0;
         }
 
         public void WriteDouble(string id, double value, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.WriteDouble, id, value, cancellationToken);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.WriteDouble, id, value, cancellationToken);
             ExecuteThreadRequest(request);
         }
 
         public string ReadString(string id, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.ReadString, id, null, cancellationToken);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.ReadString, id, null, cancellationToken);
             ExecuteThreadRequest(request);
             return request.Result as string ?? "";
         }
 
         public string ReadStringNoLog(string id, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.ReadString, id, null, cancellationToken, suppressLog: true);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.ReadString, id, null, cancellationToken, suppressLog: true);
             ExecuteThreadRequest(request);
             return request.Result as string ?? "";
         }
 
         public void WriteString(string id, string value, CancellationToken cancellationToken = default)
         {
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.WriteString, id, value, cancellationToken);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.WriteString, id, value, cancellationToken);
             ExecuteThreadRequest(request);
         }
 
@@ -627,7 +628,7 @@
             }
 
             Initialize();
-            while (!request.Completed.WaitOne(20))
+            while (!request.Completed.Wait(20))
             {
                 request.CancellationToken.ThrowIfCancellationRequested();
                 if (!IsRunning)
@@ -710,7 +711,7 @@
             }
             finally
             {
-                request.Completed.Set();
+                request.Completed.Complete();
             }
         }
 
@@ -775,13 +776,13 @@
                 return;
             }
 
-            CMelsecThreadRequest request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.Close, "", null, CancellationToken.None);
+            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.Close, "", null, CancellationToken.None);
             lock (_requestLock)
             {
                 _requestQueue.Enqueue(request);
             }
 
-            if (!request.Completed.WaitOne(3000))
+            if (!request.Completed.Wait(3000))
             {
                 _logManager?.WriteInterfaceError(EN_EQP_MODULE.Melsec, "MELSEC_CONTROL", "[I/F][COMM_ERROR] mdClose", "MELSECNET close request did not complete within 3000 ms.");
                 return;
@@ -887,7 +888,7 @@
                 {
                     CMelsecThreadRequest request = _requestQueue.Dequeue();
                     request.Error = new OperationCanceledException(message);
-                    request.Completed.Set();
+                    request.Completed.Complete();
                 }
             }
         }
@@ -2269,15 +2270,55 @@
             WriteString
         }
 
+        private sealed class CThreadRequestCompletion
+        {
+            private readonly object _sync;
+            private bool _completed;
+
+            public CThreadRequestCompletion(object sync)
+            {
+                // @성능 [MELSEC] 응답대기 - 요청별 Monitor 대기 리소스가 쌓이지 않도록 같은 제어 객체의 신호 Lock을 재사용한다.
+                _sync = sync;
+            }
+
+            public bool Wait(int timeoutMs)
+            {
+                var started = Environment.TickCount64;
+                lock (_sync)
+                {
+                    while (!_completed)
+                    {
+                        var remaining = timeoutMs - (Environment.TickCount64 - started);
+                        if (remaining <= 0)
+                            return false;
+                        Monitor.Wait(_sync, (int)remaining);
+                    }
+
+                    return true;
+                }
+            }
+
+            public void Complete()
+            {
+                // @스레드 [MELSEC] 완료 - Result/Error를 게시하고, 취소·시간초과로 호출자가 떠난 뒤에도 안전하게 완료한다.
+                lock (_sync)
+                {
+                    _completed = true;
+                    Monitor.PulseAll(_sync);
+                }
+            }
+        }
+
         private sealed class CMelsecThreadRequest
         {
-            public CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND command, string id, object? value, CancellationToken cancellationToken, bool suppressLog = false)
+            public CMelsecThreadRequest(object completionSync, EN_MELSEC_THREAD_COMMAND command, string id, object? value, CancellationToken cancellationToken, bool suppressLog = false)
             {
                 Command = command;
                 Id = id;
                 Value = value;
                 CancellationToken = cancellationToken;
                 SuppressLog = suppressLog;
+                Completed = new CThreadRequestCompletion(completionSync);
             }
 
             public EN_MELSEC_THREAD_COMMAND Command { get; }
@@ -2286,7 +2327,8 @@
             public object? Value { get; }
             public CancellationToken CancellationToken { get; }
             public bool SuppressLog { get; }
-            public ManualResetEvent Completed { get; } = new ManualResetEvent(false);
+            // @성능 [MELSEC] 응답대기 - SIM/실통신 공통 요청마다 커널 Event를 만들지 않아 GC까지 핸들이 쌓이지 않게 한다.
+            public CThreadRequestCompletion Completed { get; }
             public object? Result { get; set; }
             public Exception? Error { get; set; }
         }
@@ -2362,7 +2404,7 @@
                     if (ids.Contains(pending.Id) || (pending.Command == EN_MELSEC_THREAD_COMMAND.Open && Equals(pending.Value, deviceNo)))
                     {
                         pending.Error = new OperationCanceledException(message);
-                        pending.Completed.Set();
+                        pending.Completed.Complete();
                     }
                     else
                         _requestQueue.Enqueue(pending);
@@ -2382,7 +2424,7 @@
             }
 
             if (IsRunning)
-                ExecuteThreadRequest(new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.Close, "MELSEC_" + deviceNo.ToString(CultureInfo.InvariantCulture), deviceNo, cancellationToken));
+                ExecuteThreadRequest(new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.Close, "MELSEC_" + deviceNo.ToString(CultureInfo.InvariantCulture), deviceNo, cancellationToken));
             else
                 CloseDeviceCore(deviceNo);
         }
@@ -2456,13 +2498,13 @@
         /// <summary>Logical values, each encoded as a signed 32-bit pair using the map's scale. Single communication owner.</summary>
         public void WriteDoubleArray(string id, IReadOnlyList<double> values, CancellationToken token = default)
         {
-            var request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.WriteDoubleArray, id, values.ToArray(), token);
+            var request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.WriteDoubleArray, id, values.ToArray(), token);
             ExecuteThreadRequest(request);
         }
 
         public IReadOnlyList<double> ReadDoubleArray(string id, int count, CancellationToken token = default)
         {
-            var request = new CMelsecThreadRequest(EN_MELSEC_THREAD_COMMAND.ReadDoubleArray, id, count, token, suppressLog: true);
+            var request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.ReadDoubleArray, id, count, token, suppressLog: true);
             ExecuteThreadRequest(request);
             return (double[])request.Result!;
         }

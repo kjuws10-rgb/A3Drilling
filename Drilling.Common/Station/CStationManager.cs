@@ -327,7 +327,10 @@
         IReadOnlyList<ST_HEAD_PROCESS_PLAN> HeadPlans, 
         IReadOnlyDictionary<string, string> Parameters, 
         DateTimeOffset CreatedAt
-    );
+    )
+    {
+        public bool IsAutoRun { get; init; }
+    }
     public sealed record ST_HEAD_PREVIEW_DATA(int HeadNo, EN_HEAD_PROCESS_STATUS Status, int ShotCount);
     public sealed record ST_PROCESS_RESULT(bool IsSuccess, string Message, DateTimeOffset CompletedAt, string ResultCode = "");
     public sealed record ST_PROCESS_DISPLAY_ITEM(string Name, string Value, string Detail = "");

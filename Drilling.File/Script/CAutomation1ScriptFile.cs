@@ -1,6 +1,7 @@
 ﻿using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using Drilling.Common.Managers;
 using Drilling.Common.Recipe;
 using Drilling.Common.Automation;
 using Drilling.Common.Station;
@@ -13,6 +14,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
     public const string ProcessShotCoordinateCsvFileName = "PROCESS_COORDINATES.csv";
     private const string StandardDirectoryName = "Standard";
     private const string BufferedRunDirectoryName = "BufferedRun";
+    private const string SuppressedShotLines = "SuppressedMofShotLines=";
+    private const string SimulatorHeader = "// Automation1 simulator mode: scanner motion only";
     private const string Automation1SimulatorUseKey = "AUTOMATION1_SIMULATOR_USE";
     private const int Automation1SimulatorWaitMilliseconds = 5;
     private const double MinimumEncoderScaleMagnitude = 0.000001;
@@ -77,6 +80,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         ValidateActiveHeads(activeHeads);
         var targetDirectory = ResolveScriptBuildDirectory(subDirectoryName, createdAt, processModel.GlassId);
         var isBufferedRun = IsBufferedRunDirectory(subDirectoryName);
+        var laserEnabled = IsMofLaserEnabled(processModel);
+        var suppressedByHead = new Dictionary<int, List<int>>();
         Directory.CreateDirectory(targetDirectory);
         var headScripts = new List<ST_HEAD_SCRIPT_RESULT>();
 
@@ -89,13 +94,14 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         foreach (var head in activeHeads)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var headLines = BuildHeadLines(processModel, head, createdAt, isBufferedRun, readyRunId);
+            var headLines = BuildHeadLines(processModel, head, createdAt, isBufferedRun, readyRunId, laserEnabled, out var suppressed);
+            if (suppressed.Count > 0) suppressedByHead.Add(head.HeadNo, suppressed);
             var headFilePath = Path.Combine(targetDirectory, head.ScriptFileName);
             System.IO.File.WriteAllLines(headFilePath, headLines, Encoding.UTF8);
             headScripts.Add(new ST_HEAD_SCRIPT_RESULT(head.HeadNo, head.AutomationNo, head.TaskNo, head.ScriptFileName, headFilePath, head.Shots.Count, headLines.Count, createdAt));
         }
 
-        var lines = BuildCoordinateListLines(processModel, createdAt, activeHeads, headScripts);
+        var lines = BuildCoordinateListLines(processModel, createdAt, activeHeads, headScripts, suppressedByHead);
         var filePath = Path.Combine(targetDirectory, ProcessCoordinateListFileName);
         cancellationToken.ThrowIfCancellationRequested();
         System.IO.File.WriteAllLines(filePath, lines, Encoding.UTF8);
@@ -130,6 +136,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             throw new InvalidDataException($"마지막 스크립트의 Recipe({Header("RecipeId")})가 현재 Recipe({processModel.RecipeId})와 다릅니다. {manifest}");
         var createdAt = DateTimeOffset.ParseExact(Header("CreatedAt"), "yyyy-MM-dd HH:mm:ss.fff zzz", CultureInfo.InvariantCulture);
         var heads = new List<ST_HEAD_SCRIPT_RESULT>();
+        var laserEnabled = IsMofLaserEnabled(processModel);
+        var simulatorMode = ReadBool(processModel.Parameters, false, Automation1SimulatorUseKey);
         long? readyRunId = null;
         for (var i = 0; i < lines.Length; i++)
         {
@@ -149,19 +157,26 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
                 throw new InvalidDataException($"HEAD {headNo:00}의 현재 Controller/Task와 저장 스크립트 정보를 확인해 주세요.");
             var filePath = Path.Combine(directory, fileName);
             long? headRunId = null;
-            var lineCount = 0;
-            foreach (var line in System.IO.File.ReadLines(filePath))
+            using var reader = new StreamReader(filePath, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: true);
+            var text = reader.ReadToEnd();
+            cancellationToken.ThrowIfCancellationRequested();
+            var newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+            var script = text.Split(newline, StringSplitOptions.None);
+            var lineCount = script.Length - (script[^1].Length == 0 ? 1 : 0);
+            if (script.Take(16).Contains(SimulatorHeader) != simulatorMode)
+                throw new InvalidDataException($"HEAD {headNo:00}의 저장 스크립트와 Automation1 시뮬레이터 설정이 다릅니다. DoReady를 다시 진행해 주세요.");
+            foreach (var line in script.Take(16))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                lineCount++;
-                if (lineCount > 16) continue;
                 var marker = Regex.Match(line, @"^// MOF Ready: GlobalInteger\[\d+\], RunId=(\d+)$");
                 if (marker.Success) headRunId = long.Parse(marker.Groups[1].Value, CultureInfo.InvariantCulture);
             }
             if (headRunId is not > 0 || readyRunId is not null && readyRunId != headRunId)
                 throw new InvalidDataException($"HEAD {headNo:00}의 MOF 실행번호가 없거나 다른 회차와 섞였습니다: {filePath}");
             readyRunId = headRunId;
-            heads.Add(new(headNo, controller, task, fileName, filePath, shots, lineCount, createdAt));
+            var suppressed = i + 1 < lines.Length && lines[i + 1].StartsWith(SuppressedShotLines, StringComparison.Ordinal)
+                ? lines[++i][SuppressedShotLines.Length..] : "";
+            var replayPath = PrepareMofReplay(filePath, script, laserEnabled, suppressed, newline, reader.CurrentEncoding, cancellationToken);
+            heads.Add(new(headNo, controller, task, fileName, replayPath, shots, lineCount, createdAt));
         }
         var expectedHeads = processModel.HeadPlans.Where(head => ReadBool(processModel.Parameters, true, CreateHeadKeys(head.HeadNo, "USE")) && head.Shots.Count > 0).Select(head => head.HeadNo).Order().ToArray();
         if (heads.Count != int.Parse(Header("HeadScriptCount"), CultureInfo.InvariantCulture) || heads.Count == 0
@@ -170,6 +185,49 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             throw new InvalidDataException("마지막 스크립트 세트의 Head/Task 구성이 현재 가공 대상과 일치하지 않습니다: " + manifest);
         // @보호 [스크립트] 구성검증 - 현재 Head/Controller/Task와 MOF RunId가 모두 일치해야 저장 Script를 재실행한다.
         return new(ProcessCoordinateListFileName, manifest, heads.Sum(head => head.TotalShots), createdAt, heads) { MofReadyRunId = readyRunId!.Value };
+    }
+
+    private static string PrepareMofReplay(string path, string[] lines, bool laserEnabled, string suppressed,
+        string newline, Encoding encoding, CancellationToken token)
+    {
+        // @파일 [스크립트] Process 단독 - 직전 회차의 좌표와 RunId를 보존하고, 출력 변경이 필요할 때만 실행용 사본을 만든다.
+        if (laserEnabled)
+        {
+            if (suppressed.Length == 0) return path;
+            // @보호 [스크립트] 조사복원 - OFF로 생성할 때 기록한 조사 시작만 복원한다. 마스킹, 일반 OFF, 종료 OFF는 그대로 둔다.
+            foreach (var entry in suppressed.Split(','))
+            {
+                token.ThrowIfCancellationRequested();
+                if (!int.TryParse(entry, NumberStyles.None, CultureInfo.InvariantCulture, out var n) || n < 1 || n > lines.Length - 2
+                    || !Regex.IsMatch(lines[n - 1], @"^GalvoLaserOutput\(\w+,GalvoLaser\.Off\)$")
+                    || !lines[n].StartsWith("MoveDelay([", StringComparison.Ordinal) || lines[n + 1] != lines[n - 1])
+                    throw new InvalidDataException($"저장된 MOF 조사 구간이 올바르지 않습니다. DoReady를 다시 진행해 주세요. {path} ({entry})");
+                lines[n - 1] = lines[n - 1].Replace("GalvoLaser.Off)", "GalvoLaser.On)", StringComparison.Ordinal);
+            }
+        }
+        else
+        {
+            var changed = false;
+            for (var i = 0; i < lines.Length; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var line = lines[i];
+                if (!line.Contains("GalvoLaserOutput", StringComparison.OrdinalIgnoreCase) || line.TrimStart().StartsWith("//", StringComparison.Ordinal)) continue;
+                var output = Regex.Match(line, @"^\s*GalvoLaserOutput\s*\(\s*(\w+)\s*,\s*GalvoLaser\.(On|Off)\s*\)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+                if (!output.Success)
+                    throw new InvalidDataException($"저장된 MOF 출력 명령을 확인할 수 없습니다. DoReady를 다시 진행해 주세요. {path} ({i + 1})");
+                if (output.Groups[2].Value.Equals("Off", StringComparison.OrdinalIgnoreCase)) continue;
+                lines[i] = $"GalvoLaserOutput({output.Groups[1].Value},GalvoLaser.Off)";
+                changed = true;
+            }
+            if (!changed) return path;
+        }
+
+        var folder = Path.Combine(Path.GetDirectoryName(path)!, laserEnabled ? "ReplayLaserOn" : "ReplayLaserOff");
+        Directory.CreateDirectory(folder);
+        var copy = Path.Combine(folder, Path.GetFileName(path));
+        System.IO.File.WriteAllText(copy, string.Join(newline, lines), encoding);
+        return copy;
     }
 
     private static IReadOnlyList<string> BuildShotCoordinateCsvLines(ST_PROCESS_MODEL processModel, DateTimeOffset createdAt, IReadOnlyList<ST_HEAD_PROCESS_PLAN> activeHeads)
@@ -351,7 +409,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             : defaultValue;
     }
 
-    private static IReadOnlyList<string> BuildCoordinateListLines(ST_PROCESS_MODEL processModel, DateTimeOffset createdAt, IReadOnlyList<ST_HEAD_PROCESS_PLAN> activeHeads, IReadOnlyList<ST_HEAD_SCRIPT_RESULT> headScripts)
+    private static IReadOnlyList<string> BuildCoordinateListLines(ST_PROCESS_MODEL processModel, DateTimeOffset createdAt, IReadOnlyList<ST_HEAD_PROCESS_PLAN> activeHeads, IReadOnlyList<ST_HEAD_SCRIPT_RESULT> headScripts, IReadOnlyDictionary<int, List<int>> suppressedByHead)
     {
         var lines = new List<string>();
         int SelectHeadNo(global::Drilling.Common.Station.ST_HEAD_SCRIPT_RESULT script)
@@ -380,6 +438,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             var script = scriptByHead[head.HeadNo];
             lines.Add($"[H{head.HeadNo:00}]");
             lines.Add($"Automation={script.AutomationNo} Task={script.TaskNo} Script={script.FileName} Shots={script.TotalShots}");
+            if (suppressedByHead.TryGetValue(head.HeadNo, out var suppressed))
+                lines.Add(SuppressedShotLines + string.Join(",", suppressed));
             AppendHeadShotList(lines, head);
             lines.Add("");
         }
@@ -387,9 +447,16 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return lines;
     }
 
-    private static IReadOnlyList<string> BuildHeadLines(ST_PROCESS_MODEL processModel, ST_HEAD_PROCESS_PLAN head, DateTimeOffset createdAt, bool bufferedRun, long readyRunId)
+    private static bool IsMofLaserEnabled(ST_PROCESS_MODEL model)
+    {
+        return !model.IsAutoRun || ReadOnOff(model.Parameters, false, [CSettingManager.AutoRunMofLaserKey]);
+    }
+
+    private static IReadOnlyList<string> BuildHeadLines(ST_PROCESS_MODEL processModel, ST_HEAD_PROCESS_PLAN head,
+        DateTimeOffset createdAt, bool bufferedRun, long readyRunId, bool laserEnabled, out List<int> suppressedShotLines)
     {
         // @흐름 [스크립트] Head생성 - Head별 축, Encoder, Laser 지연, Shot 순서와 MOF 준비번호를 한 Script로 고정한다.
+        suppressedShotLines = [];
         var lines = new List<string>();
         var common = new Dictionary<string, string>(processModel.Parameters, StringComparer.OrdinalIgnoreCase);
         var simulatorMode = ReadBool(common, false, Automation1SimulatorUseKey);
@@ -448,7 +515,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
 
         if (simulatorMode)
         {
-            lines.Add("// Automation1 simulator mode: scanner motion only");
+            lines.Add(SimulatorHeader);
         }
 
         if (!bufferedRun)
@@ -548,7 +615,9 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
                 if (!maskingState.ShouldSkipLaser)
                 {
                     AppendSingleAxisMoveDelay(lines, xAxis, laserOnDelayMsec);
-                    lines.Add($"GalvoLaserOutput({laserAxis},GalvoLaser.On)");
+                    // @보호 [스크립트] 모의조사 - 시작 명령만 OFF로 대체한다. 행 번호는 Manifest에만 기록해 Buffered 큐의 줄 수와 지연을 유지한다.
+                    if (!laserEnabled) suppressedShotLines.Add(lines.Count + 1);
+                    lines.Add($"GalvoLaserOutput({laserAxis},GalvoLaser.{(laserEnabled ? "On" : "Off")})");
                     lines.Add($"MoveDelay([{xAxis},{yAxis}], {Format(shotDelaySeconds)})");
                     lines.Add($"GalvoLaserOutput({laserAxis},GalvoLaser.Off)");
                     AppendSingleAxisMoveDelay(lines, xAxis, laserOffDelayMsec);
