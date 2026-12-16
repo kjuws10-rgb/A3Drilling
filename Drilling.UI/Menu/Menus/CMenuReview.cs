@@ -581,22 +581,15 @@
         private async Task<ST_RECIPE_DEFINITION?> LoadSelectedRecipe(CancellationToken cancellationToken)
         {
             var recipes = await _recipeManager.LoadRecipes(cancellationToken);
-            if (recipes.Count == 0)
-            {
-                return null;
-            }
-
+            cancellationToken.ThrowIfCancellationRequested();
             var selectedRecipeId = _selectedRecipeIdProvider();
             if (!string.IsNullOrWhiteSpace(selectedRecipeId))
             {
-                var selectedRecipe = recipes.FirstOrDefault(recipe => recipe.Id.Equals(selectedRecipeId, StringComparison.OrdinalIgnoreCase));
-                if (selectedRecipe is not null)
-                {
-                    return selectedRecipe;
-                }
+                return recipes.FirstOrDefault(recipe => recipe.Id.Equals(selectedRecipeId, StringComparison.OrdinalIgnoreCase))
+                    ?? throw new InvalidOperationException($"적용된 Recipe를 찾을 수 없습니다. {selectedRecipeId}");
             }
 
-            return recipes.FirstOrDefault(recipe => recipe.Id.Equals("DRILL_A01", StringComparison.OrdinalIgnoreCase)) ?? recipes[0];
+            return recipes.FirstOrDefault(recipe => recipe.Id.Equals("DRILL_A01", StringComparison.OrdinalIgnoreCase)) ?? recipes.FirstOrDefault();
         }
 
         private IReadOnlyList<ST_SYSTEM_PARAMETER> LoadCoordinatePreviewSettings()
@@ -639,6 +632,7 @@
                     NotifyOneShot();
                 }
 
+                InvalidateBeamInspectionResultLoad(clearLoaded: true);
                 ResetBeamInspectionResults();
                 _selectedSampleShotKeys.Clear();
                 _selectedInspectionShotKeys.Clear();
@@ -2554,7 +2548,7 @@
             }
             else if (_stationManager.LastCompletedManualMof is { } completion)
             {
-                var choice = CReviewShiftOffsetDialog.Show(completion, $"Recipe: {_recipeId} / {_selectedMode} / {detail}");
+                var choice = CReviewShiftOffsetDialog.Show(completion, $"Recipe: {_recipeId} / {_selectedMode} / {detail}", _recipeId);
                 if (choice == EN_REVIEW_SHIFT_OFFSET_CHOICE.Cancel)
                     return;
                 if (choice == EN_REVIEW_SHIFT_OFFSET_CHOICE.Apply)
@@ -5597,6 +5591,8 @@
             var reviewX = review?.Position ?? "-";
             var stageYSpeed = stage?.Speed ?? "-";
             var reviewXSpeed = review?.Speed ?? "-";
+            var stageYF = stage?.FPosition ?? "-";
+            var reviewXF = review?.FPosition ?? "-";
             var mode = state == EN_COMM_STATE.Simulation ? "SIMULATION" : state == EN_COMM_STATE.Online ? "ONLINE" : "OFFLINE";
 
             if (viewportWidth > 0 && viewportHeight > 0)
@@ -5617,7 +5613,7 @@
                     _cameraProjectionCanvasSize = _cameraCanvasSize;
                 }
 
-                Camera.UpdateFeedback(stageY, reviewX, mode, stageYSpeed, reviewXSpeed);
+                Camera.UpdateFeedback(stageY, reviewX, mode, stageYSpeed, reviewXSpeed, stageYF, reviewXF);
             }
             else
             {
@@ -6043,8 +6039,10 @@
         public double? DesignX { get; private set; }
         public double? DesignY { get; private set; }
         public string StageY { get; private set; } = "-";
+        public string StageYF { get; private set; } = "-";
         public string StageYSpeed { get; private set; } = "-";
         public string ReviewX { get; private set; } = "-";
+        public string ReviewXF { get; private set; } = "-";
         public string ReviewXSpeed { get; private set; } = "-";
         public string Mode { get; private set; } = "OFFLINE";
         public int ProjectionVersion { get; private set; }
@@ -6083,7 +6081,7 @@
             Project(forceNotify: true);
         }
 
-        public void UpdateFeedback(string stageY, string reviewX, string mode, string stageYSpeed = "-", string reviewXSpeed = "-")
+        public void UpdateFeedback(string stageY, string reviewX, string mode, string stageYSpeed = "-", string reviewXSpeed = "-", string stageYF = "-", string reviewXF = "-")
         {
             var isConnected = mode is "ONLINE" or "SIMULATION";
             _hasFeedback = isConnected && double.TryParse(stageY, NumberStyles.Float, CultureInfo.InvariantCulture, out _stageY) && double.IsFinite(_stageY) && double.TryParse(reviewX, NumberStyles.Float, CultureInfo.InvariantCulture, out _reviewX) && double.IsFinite(_reviewX);
@@ -6091,11 +6089,15 @@
             var nextReviewX = _hasFeedback ? _reviewX.ToString("0.000", CultureInfo.InvariantCulture) : "-";
             var nextStageYSpeed = FormatFeedback(stageYSpeed, isConnected);
             var nextReviewXSpeed = FormatFeedback(reviewXSpeed, isConnected);
-            var displayChanged = StageY != nextStageY || StageYSpeed != nextStageYSpeed || ReviewX != nextReviewX || ReviewXSpeed != nextReviewXSpeed || Mode != mode;
+            var nextStageYF = FormatFeedback(stageYF, isConnected);
+            var nextReviewXF = FormatFeedback(reviewXF, isConnected);
+            var displayChanged = StageY != nextStageY || StageYSpeed != nextStageYSpeed || ReviewX != nextReviewX || ReviewXSpeed != nextReviewXSpeed || StageYF != nextStageYF || ReviewXF != nextReviewXF || Mode != mode;
             StageY = nextStageY;
             StageYSpeed = nextStageYSpeed;
             ReviewX = nextReviewX;
             ReviewXSpeed = nextReviewXSpeed;
+            StageYF = nextStageYF;
+            ReviewXF = nextReviewXF;
             Mode = mode;
             Project(forceNotify: displayChanged);
         }
@@ -6107,8 +6109,10 @@
                 && Bounds.IsEmpty
                 && StageY == "-"
                 && StageYSpeed == "-"
+                && StageYF == "-"
                 && ReviewX == "-"
                 && ReviewXSpeed == "-"
+                && ReviewXF == "-"
                 && Mode == "OFFLINE")
             {
                 return;
@@ -6119,8 +6123,10 @@
             Bounds = Rect.Empty;
             StageY = "-";
             StageYSpeed = "-";
+            StageYF = "-";
             ReviewX = "-";
             ReviewXSpeed = "-";
+            ReviewXF = "-";
             Mode = "OFFLINE";
             ProjectionVersion++;
             Project(forceNotify: true);

@@ -14,19 +14,39 @@ public enum EN_REVIEW_SHIFT_OFFSET_CHOICE
 public partial class CReviewShiftOffsetDialog : Window
 {
     private EN_REVIEW_SHIFT_OFFSET_CHOICE _choice = EN_REVIEW_SHIFT_OFFSET_CHOICE.Cancel;
+    private readonly bool _canApplyHistory;
 
-    private CReviewShiftOffsetDialog(ST_MANUAL_MOF_COMPLETION completion, string context)
+    private CReviewShiftOffsetDialog(ST_MANUAL_MOF_COMPLETION completion, string context, string? recipeId)
     {
         InitializeComponent();
-        ContextText.Text = context;
+        var sourceRecipe = completion.RecipeId?.Trim() ?? "";
+        var selectedRecipe = recipeId?.Trim() ?? "";
+        var sourceKnown = sourceRecipe.Length > 0;
+        var selectedKnown = selectedRecipe.Length > 0;
+        var mismatch = sourceKnown && selectedKnown && !string.Equals(sourceRecipe, selectedRecipe, StringComparison.OrdinalIgnoreCase);
+        _canApplyHistory = !mismatch;
+        ApplyShiftButton.IsEnabled = _canApplyHistory;
+        var recipeContext = $"가공 Recipe  {(sourceKnown ? sourceRecipe : "기록 없음")}\n" +
+                            $"검사 Recipe  {(selectedKnown ? selectedRecipe : "미선택")}";
+        var historyNotice = !sourceKnown
+            ? "이전 가공 이력에는 Recipe가 없어 일치 여부를 확인할 수 없습니다. 적용 전에 확인해 주세요."
+            : mismatch
+                ? "가공 Recipe와 검사 Recipe가 달라 해당 Shift를 적용할 수 없습니다."
+                : !selectedKnown
+                    ? "검사 Recipe가 없어 일치 여부를 확인할 수 없습니다."
+                    : "가공 Recipe와 검사 Recipe가 일치합니다.";
+        ContextText.Text = $"{context}\n\n{recipeContext}\n{historyNotice}";
+        ApplyShiftButton.ToolTip = mismatch
+            ? "미적용 검사를 선택하거나 취소해 주세요."
+            : "최근 완료한 수동 가공의 누적 Shift를 검사에 적용합니다.";
         CompletedAtText.Text = completion.CompletedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
         ShiftXText.Text = $"{completion.ShiftOffsetX:+0.000000;-0.000000;0.000000} mm";
         ShiftYText.Text = $"{completion.ShiftOffsetY:+0.000000;-0.000000;0.000000} mm";
     }
 
-    public static EN_REVIEW_SHIFT_OFFSET_CHOICE Show(ST_MANUAL_MOF_COMPLETION completion, string context)
+    public static EN_REVIEW_SHIFT_OFFSET_CHOICE Show(ST_MANUAL_MOF_COMPLETION completion, string context, string? recipeId = null)
     {
-        var dialog = new CReviewShiftOffsetDialog(completion, context)
+        var dialog = new CReviewShiftOffsetDialog(completion, context, recipeId)
         {
             Owner = Application.Current?.MainWindow
         };
@@ -36,6 +56,8 @@ public partial class CReviewShiftOffsetDialog : Window
 
     private void OnApplyClicked(object sender, RoutedEventArgs e)
     {
+        // @보호 [리뷰검사] 검증 - 알려진 다른 레시피 이력은 UI 상태와 무관하게 적용 선택을 차단한다.
+        if (!_canApplyHistory) return;
         _choice = EN_REVIEW_SHIFT_OFFSET_CHOICE.Apply;
         DialogResult = true;
     }

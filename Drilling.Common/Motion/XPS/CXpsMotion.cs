@@ -56,7 +56,7 @@ internal sealed class CXpsMotion(CInterfaceManager? interfaceManager, int device
         }
 
         var statusText = ReadTokenValue(tokens, "GROUP_STATUS_TEXT");
-        if (string.IsNullOrWhiteSpace(statusText) || !TryReadTokenInt(tokens, "MOTION_STATUS", out var motionStatus) || motionStatus is not (0 or 1) || !TryReadTokenInt(tokens, "HARDWARE_STATUS", out var hardwareStatus))
+        if (string.IsNullOrWhiteSpace(statusText) || !TryReadTokenInt(tokens, "MOTION_STATUS", out var motionStatus) || !TryReadTokenInt(tokens, "HARDWARE_STATUS", out var hardwareStatus))
         {
             return null;
         }
@@ -66,10 +66,16 @@ internal sealed class CXpsMotion(CInterfaceManager? interfaceManager, int device
             return null;
         }
 
+        var notInitialized = ContainsAny(statusText, "NOTINIT", "NOT INIT", "KILLED");
+        var disabled = statusText.TrimStart().StartsWith("DISABLE", StringComparison.OrdinalIgnoreCase);
         var alarmOn = ContainsAny(statusText, "FAULT", "ERROR", "ALARM", "KILLED");
-        var servoOn = !ContainsAny(statusText, "DISABLE", "NOT INITIALIZED", "KILLED");
-        var homeCompleted = !ContainsAny(statusText, "NOT REFERENCED", "NOT INITIALIZED", "HOMING");
-        var moving = motionStatus == 1;
+        var servoOn = !(notInitialized || disabled);
+        var homeCompleted = !(notInitialized
+            || ContainsAny(statusText, "NOT REF")
+            || statusText.TrimStart().StartsWith("HOMING", StringComparison.OrdinalIgnoreCase)
+            || statusText.TrimStart().StartsWith("REFERENCING", StringComparison.OrdinalIgnoreCase)
+            || statusText.TrimStart().StartsWith("MOTOR INIT", StringComparison.OrdinalIgnoreCase));
+        var moving = (motionStatus & 1) != 0;
         var limitMinusOn = (hardwareStatus & MinusEndOfRunMask) != 0;
         var limitPlusOn = (hardwareStatus & PlusEndOfRunMask) != 0;
         var axisId = axis.Name.Trim().ToUpperInvariant();

@@ -4,6 +4,8 @@ using Drilling.File.Parser;
 namespace Drilling.File.JHMI;
 public sealed class CConfigStructureFile(string configRoot) : CConfigStructureFileBase
 {
+    public IReadOnlyList<ST_CONFIG_FILE_STATUS> LastValidation { get; private set; } = [];
+
     private static readonly IReadOnlyList<ST_REQUIRED_CSV> RequiredCsvFiles =
     [
 
@@ -94,6 +96,7 @@ public sealed class CConfigStructureFile(string configRoot) : CConfigStructureFi
 
         statuses.Add(CheckRecipeValueFiles(cancellationToken));
         statuses.Add(CheckManualValueFiles(cancellationToken));
+        LastValidation = statuses;
         return Task.FromResult<IReadOnlyList<ST_CONFIG_FILE_STATUS>>(statuses);
     }
 

@@ -69,6 +69,7 @@
         private string _targetGx = "";
         private string _targetGy = "";
         private string _targetGz = "";
+        private string? _targetGzDefaultRecipeId;
         private int _lastBuiltHeadNo;
         private string _laserState = "OFF";
         private string _centerState = "OFF";
@@ -144,6 +145,8 @@
             || IsManualShapeScanActive;
         private CManualMofRunPanel? _mofRun;
         private readonly Func<(double X, double Y)> _manualMofShiftOffsetProvider;
+        private readonly Func<ST_RECIPE_DEFINITION, ST_MANUAL_SHIFT_OFFSET_RUN> _beginManualShift;
+        private readonly Action<ST_MANUAL_SHIFT_OFFSET_RUN, bool> _finishManualShift;
         private CManualMotionPanel? _motionPanel;
         private CManualMotionSession? _motionSession;
         private readonly HashSet<(int Controller, string Axis)> _manualMotionTargets = [];
@@ -181,11 +184,23 @@
             Action<string> setStatusMessage, 
             Action refreshShellStatus, 
             Func<Task> refreshCurrentScreen, 
-            Func<(double X, double Y)>? manualMofShiftOffsetProvider = null
+            Func<(double X, double Y)>? manualMofShiftOffsetProvider = null,
+            Func<ST_RECIPE_DEFINITION, ST_MANUAL_SHIFT_OFFSET_RUN>? beginManualShift = null,
+            Action<ST_MANUAL_SHIFT_OFFSET_RUN, bool>? finishManualShift = null
         )
         {
             _manager = manager;
             _manualMofShiftOffsetProvider = manualMofShiftOffsetProvider ?? (() => (0, 0));
+            var fallbackShiftState = new CManualShiftOffsetState();
+            _beginManualShift = beginManualShift ?? (recipe =>
+            {
+                var shift = _manualMofShiftOffsetProvider();
+                return fallbackShiftState.Begin(recipe.Id, false, shift.X, shift.Y);
+            });
+            _finishManualShift = finishManualShift ?? ((run, success) =>
+            {
+                if (success) fallbackShiftState.Commit(run); else fallbackShiftState.Cancel(run);
+            });
             _scanFile = scanFile;
             _scriptFile = scriptFile;
             _scannerStatusSnapshotReader = new CManualScannerSnapshotReader(_manager.Automation());
@@ -378,7 +393,7 @@
                 new("1002  |  Flying Move Done", "FLYING_MOVE_DONE", "Flying 이동 완료를 Vision에 알립니다. 입력값이 없습니다."), 
                 new("1003  |  Mark Find Line", "MARK_FIND_LINE", "한 Line의 Mark 검사 결과를 요청합니다. 입력값이 없습니다."), 
                 new("1010  |  Mark Find Setting Single", "MARK_FIND_SETTING_SINGLE", "Setup 시 등록된 Single Mark를 확인합니다. 입력값이 없습니다."), 
-                new("1900  |  Keep-Alive Request", "KEEP_ALIVE_REQUEST", "Vision 연결 확인용 Keep-Alive 요청을 전송합니다. 입력값이 없으며 UID는 0입니다.")
+                new("1900  |  Heartbeat Ping", "KEEP_ALIVE_REQUEST", "Vision 연결 확인용 Heartbeat Ping 요청을 전송합니다. 입력값이 없으며 UID는 0입니다.")
             ];
             _selectedVisionProtocolCommand = VisionProtocolCommands[0];
             async void SendVisionProtocolCallback(object? _)
@@ -485,6 +500,7 @@
 
             set
             {
+                _targetGzDefaultRecipeId = null;
                 SetProperty(ref _targetGz, value);
             }
         }
@@ -1120,9 +1136,13 @@
             {
                 TargetGz = "NOT USE";
             }
-            else if (shouldRefreshPositionTargets || string.IsNullOrWhiteSpace(TargetGz) || TargetGz.Equals("NOT USE", StringComparison.OrdinalIgnoreCase))
+            else if (shouldRefreshPositionTargets || string.IsNullOrWhiteSpace(TargetGz) || TargetGz.Equals("NOT USE", StringComparison.OrdinalIgnoreCase)
+                || (_targetGzDefaultRecipeId is not null && !_targetGzDefaultRecipeId.Equals(selectedRecipe?.Id ?? "", StringComparison.OrdinalIgnoreCase)))
             {
-                TargetGz = ReadScannerAxisTarget(scannerAxes, "Z", zTargetDefault);
+                // Only a fallback copied from the previous recipe is stale. Preserve operator input and live targets.
+                var actualZ = ReadScannerAxisTarget(scannerAxes, "Z", "");
+                TargetGz = actualZ.Length != 0 ? actualZ : zTargetDefault;
+                if (actualZ.Length == 0) _targetGzDefaultRecipeId = selectedRecipe?.Id ?? "";
             }
 
             if (!_lastLoadedSettingName.Equals(selectedSettingName, StringComparison.OrdinalIgnoreCase))
@@ -2115,7 +2135,8 @@
             {
                 TargetGx = ReadScannerAxisTarget(scannerAxes, "X");
                 TargetGy = ReadScannerAxisTarget(scannerAxes, "Y");
-                TargetGz = ReadScannerAxisTarget(scannerAxes, "Z", IsScannerAxisAvailable(scannerAxes, "Z") ? TargetGz : "NOT USE");
+                var actualZ = ReadScannerAxisTarget(scannerAxes, "Z", IsScannerAxisAvailable(scannerAxes, "Z") ? "" : "NOT USE");
+                if (actualZ.Length != 0) TargetGz = actualZ;
                 _hasScannerTargetSnapshot = true;
             }
 
@@ -3344,6 +3365,8 @@
             }
 
             var heads = SelectedManualHeadNos.ToHashSet();
+            ST_MANUAL_SHIFT_OFFSET_RUN? shiftRun = null;
+            var shiftCompleted = false;
             MofRun.SetRequesting(true);
             SelectHeadCommand.NotifyCanExecuteChanged();
             SelectManualHeadsCommand.NotifyCanExecuteChanged();
@@ -3356,12 +3379,23 @@
                 MofRun.Refresh();
                 if (MofRun.State != "OK")
                     throw new InvalidOperationException("Interlock/Safety를 확인해 주세요.");
-                var shift = _manualMofShiftOffsetProvider();
+                shiftRun = _beginManualShift(recipe);
                 var parameters = recipe.Parameters.Where(item => !string.IsNullOrWhiteSpace(item.Key)).GroupBy(item => item.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(group => group.Key, group => group.Last().Value, StringComparer.OrdinalIgnoreCase);
-                parameters["SHIFT_OFFSET_X"] = shift.X.ToString("0.000000", CultureInfo.InvariantCulture);
-                parameters["SHIFT_OFFSET_Y"] = shift.Y.ToString("0.000000", CultureInfo.InvariantCulture);
-                if (!CRecipeConfirmDialog.ShowConfirmation("MOF Run", $"선택한 Head {string.Join(", ", heads.Order())}의 MOF 가공을 실행하시겠습니까?\n\nRecipe: {recipe.Name}\nTask 준비 완료 후 현재 Stage Y 위치에서 Glass Size Y만큼 설정 방향으로 이동합니다."))
+                parameters["SHIFT_OFFSET_X"] = shiftRun.TotalX.ToString("0.000000", CultureInfo.InvariantCulture);
+                parameters["SHIFT_OFFSET_Y"] = shiftRun.TotalY.ToString("0.000000", CultureInfo.InvariantCulture);
+                parameters[CManualShiftOffsetState.RunIdParameter] = shiftRun.RunId.ToString("N");
+                var shiftText = $"\nShift 모드  {(shiftRun.IsRelative ? "REL (완료 시 누적)" : "ABS (원점 기준)")}\n" +
+                    $"입력 X/Y  {shiftRun.InputX:G} / {shiftRun.InputY:G} mm\n" +
+                    $"이전 가공 완료값 X/Y  {shiftRun.BaseX:G} / {shiftRun.BaseY:G} mm\n" +
+                    $"이번 가공 적용값 X/Y  {shiftRun.TotalX:0.######} / {shiftRun.TotalY:0.######} mm\n";
+                if (!CRecipeConfirmDialog.ShowConfirmation("MOF Run", $"선택한 Head {string.Join(", ", heads.Order())}의 MOF 가공을 실행하시겠습니까?\n\nRecipe: {recipe.Name}\n{shiftText}\nTask 준비 완료 후 현재 Stage Y 위치에서 Glass Size Y만큼 설정 방향으로 이동합니다."))
                     return;
+                if (!recipe.Id.Equals(_selectedRecipeIdProvider(), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("확인 후 레시피가 변경됐습니다. 현재 레시피를 다시 확인해 주세요.");
+                if (!heads.SetEquals(SelectedManualHeadNos))
+                    throw new InvalidOperationException("선택한 HEAD가 변경됐습니다. 다시 확인해 주세요.");
+                var options = _manager.Setting().LoadSection(EN_SETTING_TAB.Option);
+                CManualMofShiftOffset.ValidateRequest(shiftRun, options);
                 if (TryBlockManualAutomationCommand("MANUAL_MOF_RUN"))
                     return;
                 var request = new ST_STAGE_PROCESS_REQUEST($"MANUAL_MOF_{DateTime.Now:yyyyMMdd_HHmmss_fff}", recipe.Id, recipe.Name, "", parameters);
@@ -3369,6 +3403,7 @@
                 MofRun.RefreshExecution();
                 _refreshShellStatus();
                 await execution;
+                shiftCompleted = true;
                 _setStatusMessage("MOF 가공이 완료되었습니다.");
             }
             catch (OperationCanceledException)
@@ -3385,10 +3420,14 @@
             }
             finally
             {
-                MofRun.SetRequesting(false);
-                SelectHeadCommand.NotifyCanExecuteChanged();
-                SelectManualHeadsCommand.NotifyCanExecuteChanged();
-                _refreshShellStatus();
+                try { if (shiftRun is not null) _finishManualShift(shiftRun, shiftCompleted); }
+                finally
+                {
+                    MofRun.SetRequesting(false);
+                    SelectHeadCommand.NotifyCanExecuteChanged();
+                    SelectManualHeadsCommand.NotifyCanExecuteChanged();
+                    _refreshShellStatus();
+                }
             }
         }
 
@@ -6310,7 +6349,7 @@
                     runMeasurement: async (targets, token) =>
                     {
                         var recipe = await LoadSelectedRecipe(token) ?? throw new InvalidOperationException("선택된 Recipe가 없습니다.");
-                        await CPowerTableFile.CreateRun(_manager, recipe, targets, automatic: false).Execute(token);
+                        await CPowerTableFile.CreateRun(_manager, recipe, targets, automatic: false, onLogWarning: CRecipeConfirmDialog.PostPowerLogWarning).Execute(token);
                     }
                 );
                 _powerMeasurePanel.StartAllowed = () =>
@@ -6676,11 +6715,12 @@
                 AppendVisionProtocolLog(trace.Direction, $"{trace.NickName}[{trace.Number}] {trace.Message}");
             }
 
-            if (trace.Message.Contains("Code : 1999", StringComparison.OrdinalIgnoreCase) || trace.Message.Contains("CMD=1999", StringComparison.OrdinalIgnoreCase))
+            if (trace.Direction == "PACKET" && trace.Message.Contains("[HEAD] Code : 1900 /", StringComparison.Ordinal))
             {
-                VisionProtocolKeepAlive = trace.Message.Contains("[RECV]", StringComparison.OrdinalIgnoreCase) || trace.Direction.Equals("RX", StringComparison.OrdinalIgnoreCase) ? $"{trace.OccurredAt.LocalDateTime:HH:mm:ss.fff} RECEIVED" : $"{trace.OccurredAt.LocalDateTime:HH:mm:ss.fff} ACK SENT";
+                var state = trace.Message.Contains("[RECV]", StringComparison.Ordinal) ? "RECEIVED" : "SENT";
+                VisionProtocolKeepAlive = $"{trace.OccurredAt.LocalDateTime:HH:mm:ss.fff} {state}";
             }
-            else if (trace.Message.Contains("KEEP-ALIVE TIMEOUT", StringComparison.OrdinalIgnoreCase))
+            else if (trace.Message == "HEARTBEAT_TIMEOUT")
             {
                 VisionProtocolKeepAlive = "TIMEOUT";
             }
@@ -7297,6 +7337,7 @@
         public string TargetSpeed { get; private set; } = "미설정";
         public string TargetSpeedSource { get; private set; } = "선택된 레시피 없음";
         public ST_MANUAL_MOF_STAGE_VALUE CurrentPosition { get; private set; } = Missing;
+        public ST_MANUAL_MOF_STAGE_VALUE CurrentFPosition { get; private set; } = Missing;
         public ST_MANUAL_MOF_STAGE_VALUE CurrentSpeed { get; private set; } = Missing;
         public ST_MANUAL_MOF_STAGE_VALUE Busy { get; private set; } = Missing;
         public ST_MANUAL_MOF_STAGE_VALUE AlarmCode { get; private set; } = Missing;
@@ -7358,15 +7399,16 @@
         public void UpdateSnapshot(IReadOnlyList<ST_MELSEC_MAP_DATA> map, IReadOnlyDictionary<string, ST_MELSEC_CACHED_VALUE> snapshot)
         {
             var position = Read("MOTOR_STAGE_Y_CUR_POS", ValueKind.Number);
+            var fPosition = Read("MOTOR_STAGE_Y_CUR_FPOS", ValueKind.Number);
             var speed = Read("MOTOR_STAGE_Y_CUR_SPEED", ValueKind.Number);
             var busy = Read("MOTOR_STAGE_Y_BUSY", ValueKind.Flag);
             var alarm = Read("MOTOR_STAGE_Y_SERVO_ALARM_CODE", ValueKind.Code);
             var warning = Read("MOTOR_STAGE_Y_SERVO_WARNING_CODE", ValueKind.Code);
             var connection = _readConnectionState();
-            if (CurrentPosition == position && CurrentSpeed == speed && Busy == busy && AlarmCode == alarm && WarningCode == warning && _connectionState == connection)
+            if (CurrentPosition == position && CurrentFPosition == fPosition && CurrentSpeed == speed && Busy == busy && AlarmCode == alarm && WarningCode == warning && _connectionState == connection)
                 return;
             _connectionState = connection;
-            (CurrentPosition, CurrentSpeed, Busy, AlarmCode, WarningCode) = (position, speed, busy, alarm, warning);
+            (CurrentPosition, CurrentFPosition, CurrentSpeed, Busy, AlarmCode, WarningCode) = (position, fPosition, speed, busy, alarm, warning);
             NotifyStateChanged();
             ST_MANUAL_MOF_STAGE_VALUE Read(string id, ValueKind kind)
             {

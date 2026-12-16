@@ -53,8 +53,8 @@ namespace Drilling.UI.Menu.Menus
         private int _outputViewerPreviewSelectedCellNo;
         private ST_CORRECTION_OFFSET_VIEWER_PREVIEW? _outputViewerPreviewCache;
         private IReadOnlyDictionary<string, string>? _outputViewerShotParameters;
-        private int _outputViewerShotCellNo;
-        private IReadOnlyList<ST_HEAD_SHOT_POINT> _outputViewerShotCache = [];
+        private string? _outputViewerShotRevision;
+        private IReadOnlyDictionary<int, ST_HEAD_SHOT_POINT[]>? _outputViewerShotsByCell;
         private IReadOnlyList<ST_HEAD_SHOT_POINT> _outputViewerSelectedCellShots = [];
         private IReadOnlyDictionary<string, ST_RECIPE_SHOT_MASKING_RESULT> _outputViewerSelectedShotStates = new Dictionary<string, ST_RECIPE_SHOT_MASKING_RESULT>(StringComparer.OrdinalIgnoreCase);
         private string _outputViewerSelectedShotKey = "";
@@ -141,11 +141,8 @@ namespace Drilling.UI.Menu.Menus
             _alignOffsetLogFile = alignOffsetLogFile;
             _defaultManager = defaultManager;
             _defaultScriptFile = defaultScriptFile;
-            ManualInspection = new CManualInspectionController(new CManualInspectionBackend(
-                reviewManager, recipeManager, settingManager, reviewResultFile, reviewOffsetFile,
-                selectedRecipeIdProvider, defaultManager, GuardManualInspection), statusReporter,
-                reviewLevelSettingsProvider: () => CReviewResultLevelSettings.Read(settingManager.LoadSection(EN_SETTING_TAB.Option)));
-            ManualInspection.EnableAutomaticUpdates();
+            _inspectionRecipeId = _selectedRecipeIdProvider();
+            ManualInspection = CreateManualInspectionController();
             if (System.Windows.Application.Current is { } application)
                 application.Exit += (_, _) => ManualInspection.DisableAutomaticUpdates();
             ReviewData = new CReviewDataPanel(
@@ -178,6 +175,9 @@ namespace Drilling.UI.Menu.Menus
             AlignDistortion = new CAlignDistortionPanel(ExecuteAlignBaseAction);
             Simple = new CSimpleCorrectionPanel(action => ExecuteSimpleOffsetAction(action));
             Rough = new CSimpleCorrectionPanel(action => ExecuteRoughAction(action), isRough: true);
+            // Share only immutable projected shot rows. Drafts, selections and inspection state stay local.
+            Simple.PreviewPeer = Rough;
+            Rough.PreviewPeer = Simple;
             Fine = new CFineCorrectionPanel(action => _ = ExecuteFineAction(action), CRecipeConfirmDialog.ShowFineRetryChoice)
             {
                 ShowLineDetails = CFineLineDetailsDialog.Show
@@ -225,7 +225,7 @@ namespace Drilling.UI.Menu.Menus
                     "시작");
             }
 
-            var choice = CReviewShiftOffsetDialog.Show(completion, context);
+            var choice = CReviewShiftOffsetDialog.Show(completion, context, _selectedRecipeIdProvider());
             if (choice == EN_REVIEW_SHIFT_OFFSET_CHOICE.Cancel)
                 return false;
             if (choice == EN_REVIEW_SHIFT_OFFSET_CHOICE.Apply)
@@ -581,6 +581,7 @@ namespace Drilling.UI.Menu.Menus
         public override async Task<CScreenViewModel> Build(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            OnAppliedRecipeChanged();
             ApplyTabData(_selectedTab);
             if (IsDefaultTab)
             {
@@ -621,14 +622,19 @@ namespace Drilling.UI.Menu.Menus
                 {
                     if (showInspection)
                     {
-                        await ManualInspection.EnsureLoaded(cancellationToken);
-                        if (Review is not null)
+                        var controller = ManualInspection;
+                        await controller.EnsureLoaded(cancellationToken);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (ReferenceEquals(controller, ManualInspection) && Review is not null)
                             await Review.PrepareSampleInspectionPreviewAsync(cancellationToken);
                     }
                     else if (showBeam && Review is not null)
                     {
                         Review.EnsureBeamInspectionMode();
                         await Review.Build(cancellationToken);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (Review.IsInspectionResultWorkspace)
+                            await InspectionReviewData.EnsureCurrentRecipeAsync(cancellationToken);
                     }
 
                     if (showSimple)
@@ -645,6 +651,8 @@ namespace Drilling.UI.Menu.Menus
                         ReportInvalidReviewOffset(exception);
                         Simple.Clear($"Glass preview unavailable: {exception.Message}");
                     }
+                    else if (!cancellationToken.IsCancellationRequested)
+                        _statusReporter($"검사 화면을 불러올 수 없습니다. {exception.Message}");
                 }
             }
 
@@ -692,6 +700,8 @@ namespace Drilling.UI.Menu.Menus
                 _lastReviewOffsetWarning = "";
             }
 
+            if (IsOutputHistoryTab && normalizedTab != "VIEWER")
+                _outputViewerShotsByCell = null;
             _selectedTab = normalizedTab;
             _statusReporter($"Correction tab selected: {_selectedTab}.");
             _ = _refreshCurrentScreen();
@@ -795,9 +805,14 @@ namespace Drilling.UI.Menu.Menus
                 settings.AddRange(_settingManager.LoadSection(EN_SETTING_TAB.Option, cancellationToken));
                 settings.AddRange(_settingManager.LoadSection(EN_SETTING_TAB.Motor, cancellationToken));
                 var parameters = BuildOutputViewerParameterMap(recipe, settings);
-                var reviewOffsetFile = await _reviewOffsetFile.LoadLatest(recipe.Id, cancellationToken);
+                var reviewOffsetFile = await Task.Run(() => _reviewOffsetFile.LoadLatestForDisplay(recipe.Id, cancellationToken), cancellationToken);
                 _lastReviewOffsetWarning = "";
-                ApplyReviewOffsetsToOutputViewerParameters(parameters, reviewOffsetFile);
+                // The glass preview depends only on geometry. Keep the large Review data out of
+                // dictionary copies and compare its revision separately for the selected cell.
+                CReviewOffsetData.RemoveFromParameters(parameters);
+                var coordinateSource = BuildOutputViewerCoordinateParameterMap(parameters);
+                var coordinateParameters = CReviewOffsetData.WithOffsets(coordinateSource, reviewOffsetFile);
+                var revision = CReviewOffsetDisplaySnapshot.GetRevisionIdentity(recipe.Id, reviewOffsetFile);
                 var cellCount = Math.Max(CCellPatternCalculator.MinCellCount, ReadOutputViewerInt(parameters, CCellPatternCalculator.MinCellCount, "MAX_CELL_NUMBER"));
                 if (_outputViewerIsCellDetailVisible)
                 {
@@ -835,29 +850,25 @@ namespace Drilling.UI.Menu.Menus
                 OutputViewerSummary = preview.Summary;
                 if (_outputViewerIsCellDetailVisible)
                 {
-                    var coordinateParameters = BuildOutputViewerCoordinateParameterMap(parameters);
-                    IReadOnlyList<ST_HEAD_SHOT_POINT> selectedShots;
-                    if (_outputViewerShotCellNo == selectedCellNo && OutputViewerParametersMatch(_outputViewerShotParameters, coordinateParameters))
+                    // Assignment depends on all cells. Reuse the ordered per-cell view only
+                    // while the source settings and the saved Review revision both match.
+                    var shotsByCell = _outputViewerShotsByCell;
+                    if (shotsByCell is null || _outputViewerShotRevision != revision
+                        || !OutputViewerParametersMatch(_outputViewerShotParameters, coordinateSource))
                     {
-                        selectedShots = _outputViewerShotCache;
-                    }
-                    else
-                    {
-                        selectedShots = await Task.Run<IReadOnlyList<ST_HEAD_SHOT_POINT>>(() =>
-                        {
-                            var plan = CShotCoordinatePlanBuilder.Build(coordinateParameters);
-                            return plan.Shots.Where(shot => shot.CellNo == selectedCellNo).ToArray();
-                        }, cancellationToken);
+                        shotsByCell = await Task.Run(() => CShotCoordinatePlanBuilder.Build(coordinateParameters).Shots
+                            .GroupBy(shot => shot.CellNo).ToDictionary(group => group.Key, group => group.ToArray()), cancellationToken);
                         cancellationToken.ThrowIfCancellationRequested();
                         if (refreshVersion != System.Threading.Volatile.Read(ref _outputViewerRefreshVersion))
                         {
                             return;
                         }
 
-                        _outputViewerShotParameters = CopyOutputViewerParameters(coordinateParameters);
-                        _outputViewerShotCellNo = selectedCellNo;
-                        _outputViewerShotCache = selectedShots;
+                        _outputViewerShotParameters = coordinateSource;
+                        _outputViewerShotRevision = revision;
+                        _outputViewerShotsByCell = shotsByCell;
                     }
+                    IReadOnlyList<ST_HEAD_SHOT_POINT> selectedShots = shotsByCell.GetValueOrDefault(selectedCellNo) ?? [];
 
                     if (!_outputViewerSelectedShotKey.Equals("", StringComparison.Ordinal) && !selectedShots.Any(shot => shot.ShotKey.Equals(_outputViewerSelectedShotKey, StringComparison.OrdinalIgnoreCase)))
                     {
@@ -884,7 +895,7 @@ namespace Drilling.UI.Menu.Menus
                     _outputViewerSelectedShotStates = shotPreview.States;
                     OutputViewerCellShotMapImage = shotPreview.Image;
                     OutputViewerHeadCards = CreateOutputViewerHeadCards(selectedShots);
-                    OutputOffsets.Update(coordinateParameters, selectedShots, selectedShotKey);
+                    OutputOffsets.UpdateSnapshot(coordinateParameters, selectedShots, selectedShotKey);
                 }
                 else
                 {
@@ -2458,7 +2469,7 @@ namespace Drilling.UI.Menu.Menus
 
         private static string NormalizeRecipeId(string value)
         {
-            return Path.GetFileNameWithoutExtension(value?.Trim() ?? "");
+            return CRecipeId.FromName(value);
         }
 
         private static string NormalizeReviewShotKey(string value, int cellNo)
@@ -4069,10 +4080,12 @@ namespace Drilling.UI.Menu.Menus
             inspection.ReadFeedback = () =>
             {
                 if (interfaces is null)
-                    return ("-", "-", "OFFLINE");
+                    return ("-", "-", "-", "-", "OFFLINE");
                 var values = CMotorStatusPollingService.ReadCachedSnapshot(interfaces);
                 var mode = CMotorStatusPollingService.ReadStageConnectionState(interfaces);
-                return (values.FirstOrDefault(row => row.Name == "Stage Y")?.Position ?? "-", values.FirstOrDefault(row => row.Name == "Review X")?.Position ?? "-", mode == EN_COMM_STATE.Simulation ? "SIMULATION" : mode == EN_COMM_STATE.Online ? "ONLINE" : "OFFLINE");
+                var stage = values.FirstOrDefault(row => row.Name == "Stage Y");
+                var review = values.FirstOrDefault(row => row.Name == "Review X");
+                return (stage?.Position ?? "-", stage?.FPosition ?? "-", review?.Position ?? "-", review?.FPosition ?? "-", mode == EN_COMM_STATE.Simulation ? "SIMULATION" : mode == EN_COMM_STATE.Online ? "ONLINE" : "OFFLINE");
             };
             Fine.ReadFeedback = inspection.ReadFeedback;
             DefaultOffset.ReadFeedback = inspection.ReadFeedback;
@@ -4393,11 +4406,11 @@ namespace Drilling.UI.Menu.Menus
                 var settings = LoadSimpleOffsetSettings();
                 if (action == "OFFSET_VIEW")
                 {
-                    var saved = await Task.Run(() => _reviewOffsetFile.LoadLatest(recipe.Id));
+                    var saved = await Task.Run(() => _reviewOffsetFile.LoadLatestForDisplay(recipe.Id));
                     var parameters = BuildOutputViewerParameterMap(recipe, settings);
-                    CReviewOffsetData.ApplyToParameters(parameters, saved);
+                    CReviewOffsetData.RemoveFromParameters(parameters);
                     var cellCount = int.Parse(parameters["MAX_CELL_NUMBER"], CultureInfo.InvariantCulture);
-                    var viewer = new CAlignOffsetViewerPanel(recipe, parameters, cellNo => BuildOutputViewerGlassPreview(parameters, cellCount, cellNo), reviewOffsets: true);
+                    var viewer = new CAlignOffsetViewerPanel(recipe, parameters, cellNo => BuildOutputViewerGlassPreview(parameters, cellCount, cellNo), reviewOffsets: true, saved: saved);
                     if (showViewer is not null)
                         showViewer(viewer);
                     else
@@ -4575,7 +4588,6 @@ namespace Drilling.UI.Menu.Menus
         private IReadOnlyDictionary<string, string> _parameters = new Dictionary<string, string>();
         private CDefaultOffsetHead _selectedHead;
         private int _selectedModelNumber = 1;
-        private string _signature = "";
         private readonly Dictionary<int, double> _fired = [];
         private string _recipeId = "";
         private readonly Dictionary<int, IReadOnlyList<ST_DEFAULT_OFFSET_MARK>> _marks = [];
@@ -4626,10 +4638,12 @@ namespace Drilling.UI.Menu.Menus
         public IReadOnlyList<CDefaultOffsetHead> Heads { get; private set; }
         public IReadOnlyList<int> ModelNumbers { get; private set; } = [1];
         public CReviewCameraPreview Camera { get; } = new();
-        public Func<(string StageY, string ReviewX, string Mode)>? ReadFeedback { get; set; }
+        public Func<(string StageY, string StageYF, string ReviewX, string ReviewXF, string Mode)>? ReadFeedback { get; set; }
         public string RecipeName { get; private set; } = "-";
         public string StageY { get; private set; } = "-";
+        public string StageYF { get; private set; } = "-";
         public string ReviewX { get; private set; } = "-";
+        public string ReviewXF { get; private set; } = "-";
         public string Mode { get; private set; } = "OFFLINE";
         public Brush ModeBrush => Mode == "SIMULATION" ? CStatusBrush.Frozen(0xB8, 0x80, 0) : Mode == "ONLINE" ? CStatusBrush.CommandGreen : CStatusBrush.CommandRed;
         public string BoardReference => Options is null
@@ -4695,11 +4709,14 @@ namespace Drilling.UI.Menu.Menus
             var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var item in settings) values[item.Key] = item.Value;
             foreach (var item in recipe.Parameters) values[item.Key] = item.Value;
-            var signature = recipe.Id + "|" + recipe.Name + "|" + string.Join("|", values.OrderBy(item => item.Key).Select(item => item.Key + "=" + item.Value));
-            if (_signature == signature) { RefreshFeedback(); return; }
+            if (_recipeId == recipe.Id && RecipeName == recipe.Name && values.Count == _parameters.Count
+                && values.All(pair => _parameters.TryGetValue(pair.Key, out var value) && value == pair.Value))
+            {
+                RefreshFeedback();
+                return;
+            }
             SourceInvalidated?.Invoke();
             Invalidate();
-            _signature = signature;
             if (_recipeId != recipe.Id) { Options = null; _recipeId = recipe.Id; Changed(nameof(BoardReference)); }
             _parameters = values;
             RecipeName = recipe.Name;
@@ -4725,7 +4742,8 @@ namespace Drilling.UI.Menu.Menus
         {
             SourceInvalidated?.Invoke();
             Invalidate();
-            _signature = "";
+            Options = null;
+            _recipeId = "";
             _parameters = new Dictionary<string, string>();
             RecipeName = "-";
             Heads = Enumerable.Range(1, 8).Select(number => new CDefaultOffsetHead(number, "-", "-", true, true)).ToArray();
@@ -4733,7 +4751,7 @@ namespace Drilling.UI.Menu.Menus
             _selectedHead.SetSelected(true);
             ModelNumbers = [1]; _selectedModelNumber = 1;
             StatusText = message;
-            Changed(nameof(RecipeName), nameof(Heads), nameof(SelectedHead), nameof(SelectedHeadTitle), nameof(SelectedDefault), nameof(ModelNumbers), nameof(SelectedModelNumber), nameof(StatusText), nameof(BoardReference));
+            Changed(nameof(RecipeName), nameof(Heads), nameof(SelectedHead), nameof(SelectedHeadTitle), nameof(SelectedDefault), nameof(ModelNumbers), nameof(SelectedModelNumber), nameof(StatusText), nameof(BoardReference), nameof(PatternCaption));
             RefreshPreview();
             ActionCommand.NotifyCanExecuteChanged();
         }
@@ -4822,10 +4840,10 @@ namespace Drilling.UI.Menu.Menus
         {
             if (ReadFeedback is null) return;
             var feedback = ReadFeedback(); // Shared cache only; no device read or motion command.
-            Camera.UpdateFeedback(feedback.StageY, feedback.ReviewX, feedback.Mode);
-            if ((StageY, ReviewX, Mode) == feedback) return;
-            StageY = feedback.StageY; ReviewX = feedback.ReviewX; Mode = feedback.Mode;
-            Changed(nameof(StageY), nameof(ReviewX), nameof(Mode), nameof(ModeBrush));
+            Camera.UpdateFeedback(feedback.StageY, feedback.ReviewX, feedback.Mode, stageYF: feedback.StageYF, reviewXF: feedback.ReviewXF);
+            if ((StageY, StageYF, ReviewX, ReviewXF, Mode) == feedback) return;
+            StageY = feedback.StageY; StageYF = feedback.StageYF; ReviewX = feedback.ReviewX; ReviewXF = feedback.ReviewXF; Mode = feedback.Mode;
+            Changed(nameof(StageY), nameof(StageYF), nameof(ReviewX), nameof(ReviewXF), nameof(Mode), nameof(ModeBrush));
         }
 
         private void RefreshPreview()
@@ -5879,6 +5897,16 @@ namespace Drilling.UI.Menu.Menus
             IReadOnlyDictionary<string, string> parameters,
             Func<int, ST_CORRECTION_OFFSET_VIEWER_PREVIEW> buildPreview,
             bool reviewOffsets = false)
+            : this(recipe, parameters, buildPreview, reviewOffsets, null)
+        {
+        }
+
+        internal CAlignOffsetViewerPanel(
+            ST_RECIPE_DEFINITION recipe,
+            IReadOnlyDictionary<string, string> parameters,
+            Func<int, ST_CORRECTION_OFFSET_VIEWER_PREVIEW> buildPreview,
+            bool reviewOffsets,
+            ST_REVIEW_OFFSET_FILE_DATA? saved)
         {
             _reviewOffsets = reviewOffsets;
             RecipeName = recipe.Name;
@@ -5887,10 +5915,10 @@ namespace Drilling.UI.Menu.Menus
             // Assignment is shown for all physical heads, including currently disabled heads.
             for (var headNo = 1; headNo <= 8; headNo++)
                 current[$"H{headNo:00}_USE"] = "ON";
-            _parameters = current;
-            var designShots = CShotCoordinatePlanBuilder.BuildDesignShots(current);
+            _parameters = saved is null ? current : CReviewOffsetData.WithOffsets(current, saved);
+            var (plan, designShots) = CShotCoordinatePlanBuilder.BuildForDisplay(_parameters);
             _shotsByCell = designShots.GroupBy(shot => shot.CellNo).ToDictionary(group => group.Key, group => group.ToArray());
-            _headShots = CShotCoordinatePlanBuilder.Build(current).Shots.ToDictionary(shot => shot.ShotKey, StringComparer.Ordinal);
+            _headShots = plan.Shots.ToDictionary(shot => shot.ShotKey, StringComparer.Ordinal);
             _maskingPlan = CRecipeShotMaskingPlan.Build(current);
             TotalShotCount = designShots.Count;
             SelectCellCommand = new CButtonCommand(SelectCell);
@@ -6256,7 +6284,9 @@ namespace Drilling.UI.Menu.Menus
         public string RecipeId { get; private set; } = "";
         public string RecipeName { get; private set; } = "-";
         public string StageY { get; private set; } = "-";
+        public string StageYF { get; private set; } = "-";
         public string ReviewX { get; private set; } = "-";
+        public string ReviewXF { get; private set; } = "-";
         public string Mode { get; private set; } = "OFFLINE";
         public int LineCount { get; private set; } = 1;
         public string InspectionMethod { get; private set; } = "FLYING";
@@ -6309,7 +6339,7 @@ namespace Drilling.UI.Menu.Menus
         public CButtonCommand ActionCommand { get; }
         public CButtonCommand OpenLineDetailsCommand { get; }
         public Action<CFineInspectionLine>? ShowLineDetails { get; set; }
-        public Func<(string StageY, string ReviewX, string Mode)>? ReadFeedback { get; set; }
+        public Func<(string StageY, string StageYF, string ReviewX, string ReviewXF, string Mode)>? ReadFeedback { get; set; }
         public bool IsOneLine => LineCount == 1;
         public bool IsThreeLine => LineCount == 3;
         public bool IsFiveLine => LineCount == 5;
@@ -6714,11 +6744,13 @@ namespace Drilling.UI.Menu.Menus
             if (ReadFeedback is null)
                 return;
             var values = ReadFeedback();
-            Camera.UpdateFeedback(values.StageY, values.ReviewX, values.Mode);
-            if ((StageY, ReviewX, Mode) == values)
+            Camera.UpdateFeedback(values.StageY, values.ReviewX, values.Mode, stageYF: values.StageYF, reviewXF: values.ReviewXF);
+            if ((StageY, StageYF, ReviewX, ReviewXF, Mode) == values)
                 return;
             StageY = values.StageY;
+            StageYF = values.StageYF;
             ReviewX = values.ReviewX;
+            ReviewXF = values.ReviewXF;
             Mode = values.Mode;
             Notify();
         }
@@ -7416,8 +7448,11 @@ namespace Drilling.UI.Menu.Menus
         public ST_CORRECTION_OFFSET_SHOT_ITEM? SelectedShotItem { get; private set; }
 
         public void Update(IReadOnlyDictionary<string, string> parameters, IReadOnlyList<ST_HEAD_SHOT_POINT> shots, string selectedShotKey)
+            => UpdateSnapshot(new Dictionary<string, string>(parameters, StringComparer.OrdinalIgnoreCase), shots, selectedShotKey);
+
+        internal void UpdateSnapshot(IReadOnlyDictionary<string, string> snapshot, IReadOnlyList<ST_HEAD_SHOT_POINT> shots, string selectedShotKey)
         {
-            _parameters = new Dictionary<string, string>(parameters, StringComparer.OrdinalIgnoreCase);
+            _parameters = snapshot;
             _shots = shots;
             _selectedShotKey = selectedShotKey;
             RefreshRows();
@@ -7425,6 +7460,7 @@ namespace Drilling.UI.Menu.Menus
 
         public void Clear()
         {
+            _parameters = new Dictionary<string, string>();
             _shots = [];
             _selectedShotKey = "";
             RefreshRows();
@@ -7568,6 +7604,7 @@ namespace Drilling.UI.Menu.Menus
             CAlignKeyMarginSettings.DefaultMarginX,
             CAlignKeyMarginSettings.DefaultMarginY);
         private IReadOnlyDictionary<string, string> _parameters = new Dictionary<string, string>();
+        private IReadOnlyDictionary<string, string> _sourceParameters = new Dictionary<string, string>();
         private string _targetSignature = "";
         private readonly Dictionary<string, DateTimeOffset> _seenOffsetInitializations = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, DateTimeOffset> _measurementObservedAt = new(StringComparer.OrdinalIgnoreCase);
@@ -7579,15 +7616,18 @@ namespace Drilling.UI.Menu.Menus
         private double _shiftOffsetY;
         private ST_SIMPLE_CORRECTION_FIRST_SHOT[] _references = [];
         private ST_SIMPLE_CORRECTION_SHOT[] _assigned = [];
+        private WeakReference<ST_REVIEW_OFFSET_FILE_DATA>? _observedInitializationFile;
         public event PropertyChangedEventHandler? PropertyChanged;
         public event Action? SourceInvalidated;
-        public Func<(string StageY, string ReviewX, string Mode)>? ReadFeedback { get; set; }
+        public Func<(string StageY, string StageYF, string ReviewX, string ReviewXF, string Mode)>? ReadFeedback { get; set; }
         public IReadOnlyList<CRoughCorrectionRow> Rows { get; private set; } = [];
         public IReadOnlyList<int> BeamNumbers { get; private set; } = [];
         public bool IsRunning { get; private set; }
         public int SourceVersion => _sourceVersion;
         public string StageY { get; private set; } = "-";
+        public string StageYF { get; private set; } = "-";
         public string ReviewX { get; private set; } = "-";
+        public string ReviewXF { get; private set; } = "-";
         public string Mode { get; private set; } = "OFFLINE";
         public string Status { get; private set; } = "검사 대기";
         public string LastResultPath { get; private set; } = "";
@@ -7620,10 +7660,13 @@ namespace Drilling.UI.Menu.Menus
             _ => false
         };
         public void UpdateSource(ST_RECIPE_DEFINITION recipe, IReadOnlyDictionary<string, string> parameters)
+            => UpdateSource(recipe, parameters, parameters);
+
+        internal void UpdateSource(ST_RECIPE_DEFINITION recipe, IReadOnlyDictionary<string, string> parameters, IReadOnlyDictionary<string, string> sourceParameters)
         {
-            var source = SourceMap(parameters);
-            var previous = SourceMap(_parameters);
-            if (_recipe?.Id != recipe.Id || previous.Count != source.Count || previous.Any(item => source.GetValueOrDefault(item.Key) != item.Value))
+            // Rough inspection targets depend on the recipe and settings, not saved Review values.
+            var source = SourceMap(sourceParameters);
+            if (_recipe?.Id != recipe.Id || _sourceParameters.Count != source.Count || _sourceParameters.Any(item => source.GetValueOrDefault(item.Key) != item.Value))
             {
                 _sourceVersion++;
                 SourceInvalidated?.Invoke();
@@ -7636,6 +7679,7 @@ namespace Drilling.UI.Menu.Menus
             }
 
             _recipe = recipe;
+            _sourceParameters = source;
             _parameters = parameters;
             _alignKeyMargins = CAlignKeyMarginSettings.Read(parameters);
             var split = int.TryParse(parameters.GetValueOrDefault("SPLITED_BEAM_COUNT"), out var count) ? count : 0;
@@ -7654,6 +7698,7 @@ namespace Drilling.UI.Menu.Menus
             _targetSignature = "";
             _references = [];
             _assigned = [];
+            _observedInitializationFile = null;
             Rows = [];
             LastResultPath = "";
             BeamNumbers = [];
@@ -7665,6 +7710,9 @@ namespace Drilling.UI.Menu.Menus
         {
             _references = references.ToArray();
             _assigned = assigned.ToArray();
+            _observedInitializationFile = null;
+            if (!ReferenceEquals(parameters, _parameters))
+                _sourceParameters = SourceMap(parameters);
             _parameters = parameters;
             var signature = $"{_sourceVersion}/{owner.SelectedHeadsText}/{owner.IsHeadScope}/{_selectedBeam}/" + string.Join("|", references.Select(row => row.ShotKey));
             if (_targetSignature == signature)
@@ -7793,11 +7841,13 @@ namespace Drilling.UI.Menu.Menus
             if (ReadFeedback is null)
                 return;
             var feedback = ReadFeedback();
-            owner.Camera.UpdateFeedback(feedback.StageY, feedback.ReviewX, feedback.Mode);
-            if ((StageY, ReviewX, Mode) == feedback)
+            owner.Camera.UpdateFeedback(feedback.StageY, feedback.ReviewX, feedback.Mode, stageYF: feedback.StageYF, reviewXF: feedback.ReviewXF);
+            if ((StageY, StageYF, ReviewX, ReviewXF, Mode) == feedback)
                 return;
             StageY = feedback.StageY;
+            StageYF = feedback.StageYF;
             ReviewX = feedback.ReviewX;
+            ReviewXF = feedback.ReviewXF;
             Mode = feedback.Mode;
             Notify();
         }
@@ -7807,7 +7857,7 @@ namespace Drilling.UI.Menu.Menus
             if (_recipe is null || Rows.Count == 0)
                 throw new InvalidOperationException("Offset 대상이 없습니다.");
             var rows = _assigned.Select(shot => new ST_REVIEW_OFFSET_ROW(shot.CellNo, shot.Name, 0, 0) { IsDesignCoordinate = true }).ToArray();
-            return new(_recipe.Id, owner.SelectedHeadNo, 0, 0, 0, rows, SourceMap(_parameters))
+            return new(_recipe.Id, owner.SelectedHeadNo, 0, 0, 0, rows, SourceMap(_sourceParameters))
             {
                 TargetHeads = _assigned.ToDictionary(shot => (shot.CellNo, shot.Name), shot => shot.HeadNo)
             };
@@ -7834,6 +7884,10 @@ namespace Drilling.UI.Menu.Menus
                 _seenOffsetInitializations.Clear();
             }
             static string Key(int cell, string shot) => $"{cell}:{shot.Trim().Replace('-', '_').Replace('.', '_').ToUpperInvariant()}";
+            // The same saved snapshot cannot add another initialization epoch until
+            // the representative assignment changes. SyncTargets clears this marker.
+            if (_assigned.Length == 0 || (_observedInitializationFile?.TryGetTarget(out var previous) == true
+                && ReferenceEquals(previous, file) && !string.IsNullOrWhiteSpace(file.ContentSha256))) return;
             var assigned = _assigned.ToDictionary(shot => Key(shot.CellNo, shot.Name), StringComparer.OrdinalIgnoreCase);
             var affected = new List<(int Head, int Cell, DateTimeOffset Epoch)>();
             foreach (var value in file.Rows.Where(row => row.IsMeasurementOffsetInitialized))
@@ -7856,6 +7910,7 @@ namespace Drilling.UI.Menu.Menus
                 row.Update(row.Point with { State = EN_REVIEW_POINT_STATE.Ready, Judge = "WAIT", ErrorX = 0, ErrorY = 0 });
                 cleared = true;
             }
+            _observedInitializationFile = new(file);
             if (!cleared) return;
             LastResultPath = "";
             Status = "측정 보정 초기화 · 해당 대표 범위를 다시 검사하세요.";
@@ -7959,6 +8014,11 @@ namespace Drilling.UI.Menu.Menus
     public sealed class CSimpleCorrectionPanel : INotifyPropertyChanged
     {
         private IReadOnlyDictionary<string, string> _parameters = new Dictionary<string, string>();
+        private IReadOnlyDictionary<string, string> _sourceParameters = new Dictionary<string, string>();
+        private string? _offsetRevision;
+        internal CSimpleCorrectionPanel? PreviewPeer { get; set; }
+        private int[] _processCounts = new int[9];
+        private ST_SIMPLE_CORRECTION_SHOT[] _selectedHeadShots = [];
         private IReadOnlyDictionary<int, ST_SIMPLE_CORRECTION_SHOT[]> _cells = new Dictionary<int, ST_SIMPLE_CORRECTION_SHOT[]>();
         private IReadOnlySet<int> _enabledHeads = new HashSet<int>();
         private IReadOnlyDictionary<string, string> _assignment = new Dictionary<string, string>();
@@ -8010,9 +8070,8 @@ namespace Drilling.UI.Menu.Menus
         public bool IsHeadCellScope => _selectedScope == "HEAD_CELL";
         public IReadOnlyList<ST_SIMPLE_CORRECTION_FIRST_SHOT> FirstShotRows { get; private set; } = [];
         public IReadOnlyList<ST_SIMPLE_CORRECTION_CALLOUT> FirstShotCallouts { get; private set; } = [];
-        public IReadOnlyList<ST_SIMPLE_CORRECTION_SHOT> SelectableShots => _cells.Values
-            .SelectMany(shots => shots)
-            .Where(shot => shot.CanProcess && _selectedHeads.Contains(shot.HeadNo))
+        public IReadOnlyList<ST_SIMPLE_CORRECTION_SHOT> SelectableShots => _selectedHeadShots
+            .Where(shot => shot.CanProcess)
             .OrderBy(shot => shot.SequenceNo)
             .ToArray();
         public IReadOnlyList<CSimpleCorrectionInput> CorrectionRows { get; private set; } = [];
@@ -8061,14 +8120,22 @@ namespace Drilling.UI.Menu.Menus
                 parameters[item.Key] = item.Value;
             foreach (var item in settings.Where(item => !string.IsNullOrWhiteSpace(item.Key)))
                 parameters[item.Key] = item.Value;
+            IReadOnlyDictionary<string, string> displayParameters = parameters;
+            string? revision = null;
             if (currentOffsets is not null)
             {
                 if (!string.Equals(currentOffsets.RecipeId, recipe.Id, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("Current Review Offset recipe does not match the preview recipe.");
-                CMenuCorrection.ApplyReviewOffsetsToOutputViewerParameters(parameters, currentOffsets);
+                CReviewOffsetData.RemoveFromParameters(parameters);
+                displayParameters = CReviewOffsetData.WithOffsets(parameters, currentOffsets);
+                revision = CReviewOffsetDisplaySnapshot.GetRevisionIdentity(recipe.Id, currentOffsets);
             }
 
-            if (RecipeId == recipe.Id && RecipeName == recipe.Name && ErrorText.Length == 0 && _parameters.Count == parameters.Count && parameters.All(item => _parameters.GetValueOrDefault(item.Key) == item.Value))
+            bool Matches(CSimpleCorrectionPanel panel) =>
+                panel.RecipeId == recipe.Id && panel.RecipeName == recipe.Name && panel.ErrorText.Length == 0
+                && panel._offsetRevision == revision && panel._sourceParameters.Count == parameters.Count
+                && parameters.All(item => panel._sourceParameters.TryGetValue(item.Key, out var value) && value == item.Value);
+            if (Matches(this))
             {
                 if (currentOffsets is not null) Inspection?.ObserveOffsetInitializations(currentOffsets);
                 return;
@@ -8081,43 +8148,58 @@ namespace Drilling.UI.Menu.Menus
             // Keep physical assignment visible for all eight Heads, including NOT USE Heads.
             for (var head = 1; head <= 8; head++)
                 assignment[$"H{head:00}_USE"] = "ON";
-            var plan = CShotCoordinatePlanBuilder.Build(assignment);
-            var masking = CRecipeShotMaskingPlan.Build(assignment);
-            var assigned = plan.Shots.ToDictionary(shot => shot.ShotKey, StringComparer.OrdinalIgnoreCase);
-            var cells = CShotCoordinatePlanBuilder.BuildDesignShots(assignment).GroupBy(shot => shot.CellNo).ToDictionary(group => group.Key, group => group.Select(shot =>
+            IReadOnlyDictionary<int, ST_SIMPLE_CORRECTION_SHOT[]> cells;
+            int[] counts;
+            if (PreviewPeer is { } peer && Matches(peer))
             {
-                var point = assigned.GetValueOrDefault(shot.ShotKey) ?? CreateUnassignedPoint(shot);
-                var mask = masking.EvaluateShot(point);
-                var reasons = new List<string>();
-                if (mask.IsChessSkipped)
-                    reasons.Add("CHESS");
-                if (mask.IsMasked)
-                    reasons.Add("MASKING");
-                if (point.HeadNo == 0)
-                    reasons.Add("UNASSIGNED");
-                else if (!_enabledHeads.Contains(point.HeadNo))
-                    reasons.Add("HEAD OFF");
-                return new ST_SIMPLE_CORRECTION_SHOT(
-                    shot.ShotKey, 
-                    CReviewShotNameFormatter.ToMatrixName(shot.CellShotNo, shot.GroupCountX), 
-                    point.HeadNo, 
-                    shot.GroupColumn, 
-                    shot.GroupRow, 
-                    reasons.Count == 0, 
-                    reasons.Count == 0 ? "PROCESS" : string.Join(" / ", reasons), 
-                    mask.IsChessSkipped, 
-                    mask.IsMasked
-                )
+                cells = peer._cells;
+                counts = peer._processCounts;
+            }
+            else
+            {
+                counts = new int[9];
+                var coordinateParameters = currentOffsets is null ? assignment : CReviewOffsetData.WithOffsets(assignment, currentOffsets);
+                var (plan, designShots) = CShotCoordinatePlanBuilder.BuildForDisplay(coordinateParameters);
+                var masking = CRecipeShotMaskingPlan.Build(assignment);
+                var assigned = plan.Shots.ToDictionary(shot => shot.ShotKey, StringComparer.OrdinalIgnoreCase);
+                cells = designShots.GroupBy(shot => shot.CellNo).ToDictionary(group => group.Key, group => group.Select(shot =>
                 {
-                    CellNo = shot.CellNo,
-                    SequenceNo = point.SequenceNo,
-                    DesignX = shot.DesignX,
-                    DesignY = shot.DesignY,
-                    CellShotNo = shot.CellShotNo,
-                    GroupCountX = shot.GroupCountX,
-                    GroupCountY = shot.GroupCountY
-                };
-            }).OrderBy(shot => shot.Row).ThenBy(shot => shot.Column).ToArray());
+                    var point = assigned.GetValueOrDefault(shot.ShotKey) ?? CreateUnassignedPoint(shot);
+                    var mask = masking.EvaluateShot(point);
+                    var enabled = _enabledHeads.Contains(point.HeadNo);
+                    var canProcess = !mask.IsChessSkipped && !mask.IsMasked && point.HeadNo != 0 && enabled;
+                    if (canProcess) counts[point.HeadNo]++;
+                    var reasons = canProcess ? null : new List<string>();
+                    if (mask.IsChessSkipped)
+                        reasons!.Add("CHESS");
+                    if (mask.IsMasked)
+                        reasons!.Add("MASKING");
+                    if (point.HeadNo == 0)
+                        reasons!.Add("UNASSIGNED");
+                    else if (!enabled)
+                        reasons!.Add("HEAD OFF");
+                    return new ST_SIMPLE_CORRECTION_SHOT(
+                        shot.ShotKey,
+                        CReviewShotNameFormatter.ToMatrixName(shot.CellShotNo, shot.GroupCountX),
+                        point.HeadNo,
+                        shot.GroupColumn,
+                        shot.GroupRow,
+                        canProcess,
+                        canProcess ? "PROCESS" : string.Join(" / ", reasons!),
+                        mask.IsChessSkipped,
+                        mask.IsMasked
+                    )
+                    {
+                        CellNo = shot.CellNo,
+                        SequenceNo = point.SequenceNo,
+                        DesignX = shot.DesignX,
+                        DesignY = shot.DesignY,
+                        CellShotNo = shot.CellShotNo,
+                        GroupCountX = shot.GroupCountX,
+                        GroupCountY = shot.GroupCountY
+                    };
+                }).OrderBy(shot => shot.Row).ThenBy(shot => shot.Column).ToArray());
+            }
             if (RecipeId != recipe.Id)
             {
                 _selectedHead = 0;
@@ -8132,9 +8214,12 @@ namespace Drilling.UI.Menu.Menus
                 _selectedCell = 0;
             RecipeId = recipe.Id;
             RecipeName = recipe.Name;
-            _parameters = parameters;
+            _sourceParameters = parameters;
+            _offsetRevision = revision;
+            _parameters = displayParameters;
             _cells = cells;
-            Inspection?.UpdateSource(recipe, parameters);
+            _processCounts = counts;
+            Inspection?.UpdateSource(recipe, _parameters, _sourceParameters);
             _assignment = assignment;
             _headLayout = CHeadAssignmentPreviewBuilder.BuildHeadLayout(settings);
             ErrorText = "";
@@ -8147,9 +8232,13 @@ namespace Drilling.UI.Menu.Menus
         public void Clear(string message)
         {
             _parameters = new Dictionary<string, string>();
+            _sourceParameters = _parameters;
+            _offsetRevision = null;
             ClearInputDrafts();
             _selectedCorrectionShotKey = "";
             _cells = new Dictionary<int, ST_SIMPLE_CORRECTION_SHOT[]>();
+            _processCounts = new int[9];
+            _selectedHeadShots = [];
             _enabledHeads = new HashSet<int>();
             _selectedCell = 0;
             _selectedHead = 0;
@@ -8207,7 +8296,7 @@ namespace Drilling.UI.Menu.Menus
             var key = value?.ToString() ?? "";
             if (IsSimple && !_referenceShotKeys.Contains(key))
                 return;
-            var shot = _cells.Values.SelectMany(rows => rows).FirstOrDefault(shot => shot.Key == key);
+            var shot = _selectedHeadShots.FirstOrDefault(shot => shot.Key == key);
             if (shot is null || !shot.CanProcess || !_selectedHeads.Contains(shot.HeadNo))
                 return;
             if (IsRough && !_referenceShotKeys.Contains(key))
@@ -8278,7 +8367,7 @@ namespace Drilling.UI.Menu.Menus
                 x, 
                 y, 
                 rows, 
-                _parameters.Where(item => !CReviewOffsetData.IsParameterKey(item.Key)).ToDictionary(item => item.Key, item => item.Value, StringComparer.OrdinalIgnoreCase)
+                _sourceParameters.Where(item => !CReviewOffsetData.IsParameterKey(item.Key)).ToDictionary(item => item.Key, item => item.Value, StringComparer.OrdinalIgnoreCase)
             );
         }
 
@@ -8313,7 +8402,7 @@ namespace Drilling.UI.Menu.Menus
 
             // SequenceNo is assigned by the common machining plan, including Stage direction and scanner-axis ordering.
             // Do not infer the first processing Shot from Cell number or the displayed row/column order.
-            var headShots = _cells.Values.SelectMany(shots => shots).Where(shot => _selectedHeads.Contains(shot.HeadNo)).ToArray();
+            var headShots = _selectedHeadShots;
             ST_SIMPLE_CORRECTION_FIRST_SHOT First(int head, int cellNo, IEnumerable<ST_SIMPLE_CORRECTION_SHOT> shots)
             {
                 var candidates = shots.Where(shot => shot.CanProcess).ToArray();
@@ -8465,7 +8554,9 @@ namespace Drilling.UI.Menu.Menus
 
         private void RefreshHeadPreview()
         {
-            var visibleCells = _cells.Where(cell => cell.Value.Any(shot => _selectedHeads.Contains(shot.HeadNo))).Select(cell => cell.Key).ToHashSet();
+            _selectedHeadShots = _selectedHeads.Count == 0 ? [] : _cells.Values.SelectMany(shots => shots)
+                .Where(shot => _selectedHeads.Contains(shot.HeadNo)).ToArray();
+            var visibleCells = _selectedHeadShots.Select(shot => shot.CellNo).ToHashSet();
             if (!visibleCells.Contains(_selectedCell))
                 _selectedCell = 0;
             var preview = CHeadAssignmentPreviewBuilder.BuildRecipePreview(_assignment, new HashSet<int>(), _headLayout, showKeys: false, visibleCellNos: visibleCells);
@@ -8474,7 +8565,7 @@ namespace Drilling.UI.Menu.Menus
             PreviewImage = preview.Image;
             GlassFrame = preview.Frame;
             CellLabels = preview.CellLabels.Select(label => label with { Width = Math.Min(label.Width, 24) }).ToArray();
-            Summary = _selectedHead == 0 ? "Head를 선택해 주세요." : $"{(IsRough ? SelectedHeadsText : $"HEAD {_selectedHead:00}")} / {visibleCells.Count:N0} Cells / " + $"{_cells.Values.SelectMany(shots => shots).Count(shot => _selectedHeads.Contains(shot.HeadNo) && shot.CanProcess):N0} Process Shots" + (IsRough ? " · Cell → Shot 클릭: 대표점 변경" : "");
+            Summary = _selectedHead == 0 ? "Head를 선택해 주세요." : $"{(IsRough ? SelectedHeadsText : $"HEAD {_selectedHead:00}")} / {visibleCells.Count:N0} Cells / " + $"{_selectedHeads.Sum(head => _processCounts[head]):N0} Process Shots" + (IsRough ? " · Cell → Shot 클릭: 대표점 변경" : "");
         }
 
         private void SelectCell(object? value)
@@ -8504,8 +8595,7 @@ namespace Drilling.UI.Menu.Menus
 
         private void UpdateHeads()
         {
-            var all = _cells.Values.SelectMany(shots => shots).Where(shot => shot.CanProcess).ToArray();
-            HeadSelections = Enumerable.Range(1, 8).Select(head => new ST_SIMPLE_CORRECTION_HEAD(head, all.Count(shot => shot.HeadNo == head), _enabledHeads.Contains(head), _selectedHeads.Contains(head))).ToArray();
+            HeadSelections = Enumerable.Range(1, 8).Select(head => new ST_SIMPLE_CORRECTION_HEAD(head, _processCounts[head], _enabledHeads.Contains(head), _selectedHeads.Contains(head))).ToArray();
         }
 
         // Retain the design model even when no physical Head covers some coordinates.

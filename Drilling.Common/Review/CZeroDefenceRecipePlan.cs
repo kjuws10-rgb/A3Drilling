@@ -15,6 +15,9 @@
         private readonly Dictionary<(int Cell, int Shot), ST_HEAD_SHOT_POINT> _shots;
         private readonly Func<ST_REVIEW_PLAN_POINT, int, ST_REVIEW_BEAM_POSITION> _beamPosition;
         private readonly ST_ALIGN_KEY_MARGINS _alignKeyMargins;
+        private readonly Lazy<(double Scale, double Seconds)>[] _headTiming;
+        private readonly CTrapezoidalMotion? _stage;
+        private readonly int _beamCount;
         public CZeroDefenceRecipePlan(ST_RECIPE_DEFINITION recipe, IReadOnlyList<ST_SYSTEM_PARAMETER> settings)
         {
             Recipe = recipe;
@@ -34,6 +37,11 @@
                 Parameters = parameters.Select(p => new ST_RECIPE_PARAMETER(p.Key, p.Value, "", "", "", Key: p.Key)).ToArray()
             };
             _beamPosition = CReviewManager.CreateShotBeamPositionCalculator(geometryRecipe, _alignKeyMargins, Profile.StageDirection);
+            _headTiming = Enumerable.Range(1, 8).Select(head =>
+                new Lazy<(double Scale, double Seconds)>(() => ReadHeadTiming(head))).ToArray();
+            _beamCount = Math.Round(Read("SPLITED_BEAM_COUNT", 4)) == 1 ? 1 : 16;
+            if (Profile.StageSpeed > 0)
+                _stage = new CTrapezoidalMotion(Profile.StageStroke, Profile.StageSpeed, Profile.StageAcceleration);
         }
 
         public ST_RECIPE_DEFINITION Recipe { get; }
@@ -74,14 +82,7 @@
             var beamDesignY = (target.StageY - Read("REVIEW_CAMERA_ALIGN_KEY_POS_Y", 0)) / Profile.StageDirection + _alignKeyMargins.Y;
             if (!double.IsFinite(beamDesignX) || !double.IsFinite(beamDesignY) || beamDesignX < -1e-8 || beamDesignX > Plan.GlassSizeX + 1e-8 || beamDesignY < -1e-8 || beamDesignY > Plan.GlassSizeY + 1e-8)
                 throw new InvalidOperationException($"H{head:00}: 선택한 Beam이 Glass 영역 밖입니다.");
-            var scale = Math.Abs(Read($"H{head:00}_ENCODER_SCALE", Read("SCAN_ENCODER_SCALE", 16000)));
-            if (scale <= 0)
-                throw new InvalidOperationException($"H{head:00}: Encoder Scale을 확인해 주세요.");
-            var frequency = Read($"H{head:00}_LASER_FREQUENCY", 100) * 1000;
-            var shotCount = Read($"H{head:00}_SHOT_COUNT", 1);
-            if (frequency <= 0 || shotCount < 0)
-                throw new InvalidOperationException($"H{head:00}: 주파수·Shot Count를 확인해 주세요.");
-            var machiningSeconds = shotCount / frequency + (Math.Max(0, Read($"H{head:00}_LASER_ON_DELAY", 0)) + Math.Max(0, Read($"H{head:00}_LASER_OFF_DELAY", 0))) / 1000;
+            var (scale, machiningSeconds) = _headTiming[head - 1].Value;
             return new(
                 head, 
                 cell, 
@@ -94,6 +95,43 @@
                 point.EncoderWaitPosition / (scale * Profile.StageDirection), 
                 machiningSeconds
             );
+        }
+
+        private (double Scale, double Seconds) ReadHeadTiming(int head)
+        {
+            var scale = Math.Abs(Read($"H{head:00}_ENCODER_SCALE", Read("SCAN_ENCODER_SCALE", 16000)));
+            if (scale <= 0)
+                throw new InvalidOperationException($"H{head:00}: Encoder Scale을 확인해 주세요.");
+            var frequency = Read($"H{head:00}_LASER_FREQUENCY", 100) * 1000;
+            var shotCount = Read($"H{head:00}_SHOT_COUNT", 1);
+            if (frequency <= 0 || shotCount < 0)
+                throw new InvalidOperationException($"H{head:00}: 주파수·Shot Count를 확인해 주세요.");
+            var machiningSeconds = shotCount / frequency + (Math.Max(0, Read($"H{head:00}_LASER_ON_DELAY", 0)) + Math.Max(0, Read($"H{head:00}_LASER_OFF_DELAY", 0))) / 1000;
+            return (scale, machiningSeconds);
+        }
+
+        // Beam 1 is checked normally so the UI keeps its original rejection message.
+        // Other beams cannot pass group timing unless they first pass the exposure window.
+        public bool HasRemainingExposureCandidate(ST_HEAD_SHOT_POINT shot)
+        {
+            if (_beamCount == 1) return false;
+            if (_stage is null) return true;
+            var input = new ST_REVIEW_PLAN_POINT(shot.SequenceNo, shot.ShotKey, shot.HeadNo, shot.CellNo,
+                shot.CellShotNo, 0, 0, true, shot.DesignX, shot.DesignY, 0, 0, 0, 0, EN_REVIEW_POINT_STATE.Ready, "WAIT");
+            for (var beam = 2; beam <= _beamCount; beam++)
+            {
+                try
+                {
+                    var target = _beamPosition(input, beam);
+                    if (CZeroDefenceTiming.InExposureWindow(target.ReviewX, target.StageY, Profile, _stage, out _))
+                        return true;
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+                {
+                    // An invalid beam cannot be selected. Continue with the next beam.
+                }
+            }
+            return false;
         }
 
         public IReadOnlyList<ST_ZERO_DEFENCE_POINT> ReadSelections(bool requireComplete)
@@ -170,6 +208,13 @@
     /// <summary>No I/O. Validates each glass group, including exposure, X rest-to-rest travel and camera cadence.</summary>
     public static class CZeroDefenceTiming
     {
+        internal static bool InExposureWindow(double reviewX, double stageY, ST_ZERO_DEFENCE_TIMING_PROFILE profile, CTrapezoidalMotion stage, out double travel)
+        {
+            travel = (stageY - profile.StageStartY) * profile.StageDirection;
+            return double.IsFinite(reviewX) && double.IsFinite(travel) && travel >= stage.AccelerationDistance - 1e-8
+                && travel + profile.StageSpeed * profile.ExposureSeconds <= profile.StageStroke - stage.DecelerationDistance + 1e-8;
+        }
+
         public static ST_ZERO_DEFENCE_TIMING_RESULT Validate(int count, IEnumerable<ST_ZERO_DEFENCE_POINT> selections, ST_ZERO_DEFENCE_TIMING_PROFILE profile)
         {
             var issues = new List<ST_ZERO_DEFENCE_TIMING_ISSUE>();
@@ -190,8 +235,7 @@
             foreach (var p in points)
             {
                 var group = (p.HeadNo - 1) / count + 1;
-                var travel = (p.StageY - profile.StageStartY) * profile.StageDirection;
-                if (!double.IsFinite(p.ReviewX) || !double.IsFinite(travel) || travel < stage.AccelerationDistance - 1e-8 || travel + profile.StageSpeed * profile.ExposureSeconds > profile.StageStroke - stage.DecelerationDistance + 1e-8)
+                if (!InExposureWindow(p.ReviewX, p.StageY, profile, stage, out var travel))
                 {
                     issues.Add(new(group, p.HeadNo, p.HeadNo, $"H{p.HeadNo:00} {p.ShotName}: 촬영 위치가 MCC 등속 가공 구간 밖입니다. 카메라 AK Y 티칭·Stage 시작 위치를 확인해 주세요."));
                     continue;

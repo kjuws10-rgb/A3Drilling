@@ -48,20 +48,22 @@ public partial class CManualInspectionSampleView : UserControl
 
     private sealed record PreviewPointIndex(
         IReadOnlyDictionary<string, CManualInspectionUiPoint> ByUiKey,
-        IReadOnlyDictionary<string, CManualInspectionUiPoint[]> ByPlanKey);
+        IReadOnlyDictionary<string, CManualInspectionUiPoint> ByPlanKey);
 
     private const string ResultEditMode = "RESULT EDIT";
     private static readonly string[] InspectionModes = ["ROUGH", "FINE", "ALL SHOT", "SELECT SHOT", "SELECT LINE", ResultEditMode];
     private const double GlassLineToleranceMm = 0.001;
 
     private IManualInspectionController? _controller;
+    private int _viewGeneration;
+    private WeakReference<IManualInspectionController>? _workspaceController;
     private CManualInspectionUiSnapshot _snapshot = new();
     private readonly HashSet<string> _selected = new(StringComparer.Ordinal);
     private readonly HashSet<int> _inspectionHeads = [];
     private string? _focusKey;
     private string _workspaceIdentity = "";
     private string _viewChoiceSignature = "";
-    private string _inspectionHeadSignature = "";
+    private string? _inspectionHeadSignature;
     private string _viewBasis = "CELL";
     private string _inspectionMode = "ROUGH";
     private string _selectionScope = "CELL";
@@ -130,7 +132,14 @@ public partial class CManualInspectionSampleView : UserControl
         ResultMap.CellRequested += ResultMap_CellRequested;
         ResultMap.OperationMenuFactory = BuildSampleResultOperationMenu;
         ResultScatter.SelectionRequested += ResultMap_SelectionRequested;
-        IsVisibleChanged += (_, _) => { if (IsLoaded && IsVisible) Refresh(); };
+        IsVisibleChanged += (_, _) =>
+        {
+            ++_viewGeneration;
+            if (!IsLoaded || !IsVisible) return;
+            Refresh();
+            if (_inspectionPreviewPreparationCancellation is null)
+                _ = PrepareInspectionPreviewAsync();
+        };
         UpdateInspectionOptions();
         UpdateOffsetCollapse();
     }
@@ -147,8 +156,15 @@ public partial class CManualInspectionSampleView : UserControl
         }
         view.InvalidateInspectionPreviewCache();
         view.ClearSampleOffsetPreview();
+        if (!view.IsLoaded || !view.IsVisible)
+        {
+            view._inspectionPreviewPreparationCancellation?.Cancel();
+            view._inspectionPreviewPreparationCancellation?.Dispose();
+            view._inspectionPreviewPreparationCancellation = null;
+            return;
+        }
         view.Refresh();
-        if (view.IsLoaded) _ = view.PrepareInspectionPreviewAsync();
+        _ = view.PrepareInspectionPreviewAsync();
     }
 
     private async void View_Loaded(object sender, RoutedEventArgs e)
@@ -157,6 +173,7 @@ public partial class CManualInspectionSampleView : UserControl
             provider.SampleReviewResultsChanged += SampleReviewResultsChanged;
         AttachController();
         UpdateViewModes();
+        if (!IsVisible) return;
         Refresh();
         await PrepareInspectionPreviewAsync();
     }
@@ -185,7 +202,7 @@ public partial class CManualInspectionSampleView : UserControl
         try
         {
             await provider.PrepareSampleInspectionPreviewAsync(cancellation.Token);
-            if (!cancellation.IsCancellationRequested && IsLoaded
+            if (!cancellation.IsCancellationRequested && IsLoaded && IsVisible
                 && ReferenceEquals(provider, InspectionPreviewProvider))
             {
                 InvalidateInspectionPreviewCache();
@@ -204,10 +221,20 @@ public partial class CManualInspectionSampleView : UserControl
 
     private void View_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
+        ++_viewGeneration;
         DetachController();
         _controller = DataContext as IManualInspectionController;
         if (IsLoaded) AttachController();
-        if (IsInitialized) Refresh();
+        // Bindings can change even while another Correction tab is active.
+        if (_controller is not null)
+        {
+            _inspectionPreviewPreparationCancellation?.Cancel();
+            _inspectionPreviewPreparationCancellation?.Dispose();
+            _inspectionPreviewPreparationCancellation = null;
+        }
+        if (!IsInitialized || !IsLoaded || !IsVisible) return;
+        Refresh();
+        if (_controller is not null) _ = PrepareInspectionPreviewAsync();
     }
 
     private void AttachController()
@@ -242,6 +269,23 @@ public partial class CManualInspectionSampleView : UserControl
         try
         {
             _snapshot = _controller?.Snapshot ?? new();
+            // The view may temporarily lose its DataContext when another tab opens.
+            // Only a replacement controller starts a different recipe workspace.
+            if (_controller is not null && (_workspaceController is null
+                || !_workspaceController.TryGetTarget(out var previous) || !ReferenceEquals(previous, _controller)))
+            {
+                _workspaceController = new(_controller);
+                _workspaceIdentity = "";
+                _mapCanvasScope = "";
+                _loadedSampleResult = null;
+                _sampleCopyReference = null;
+                _sampleDisplayFrame = null;
+                _sampleDisplayPoints.Clear();
+                InvalidateInspectionPreviewCache();
+                if (_inspectionMode == ResultEditMode) ResetResultEditViewFilters();
+                _reviewViewerWindow?.Close();
+                _reviewViewerWindow = null;
+            }
             var identity = _snapshot.RecipeId + "|" + _snapshot.RunId + "|" + _snapshot.CoordinateSignature;
             var cells = _snapshot.Points.Select(point => point.CellNo)
                 .Concat(_snapshot.CellLayouts.Select(cell => cell.CellNo))
@@ -257,7 +301,7 @@ public partial class CManualInspectionSampleView : UserControl
                 _inspectionHeads.Clear();
                 var firstHead = heads.FirstOrDefault();
                 if (firstHead > 0) _inspectionHeads.Add(firstHead);
-                _inspectionHeadSignature = "";
+                _inspectionHeadSignature = null;
                 _selected.Clear();
                 _focusKey = null;
                 _roughRepresentativeOverrides.Clear();
@@ -821,13 +865,13 @@ public partial class CManualInspectionSampleView : UserControl
         var layoutPoints = _snapshot.Points
             .Where(point => double.IsFinite(point.DesignXmm) && double.IsFinite(point.DesignYmm))
             .ToArray();
-        var candidates = layoutPoints.Where(IsInspectionCandidate).ToArray();
+
         HashSet<string> targetKeys;
         CManualInspectionUiPoint[] points;
         if (_inspectionMode is "ROUGH" or "FINE")
         {
-            var index = BuildPreviewPointIndex(layoutPoints);
-            targetKeys = ResolvePreviewPointKeys(_inspectionPreview.Targets, index, beam);
+            var index = BuildPreviewPointIndex(layoutPoints, _inspectionPreview, beam);
+            targetKeys = ResolvePreviewPointKeys(_inspectionPreview.Targets, index);
             targetKeys.RemoveWhere(key => index.ByUiKey.TryGetValue(key, out var point) && point.IsMasked);
             if (_inspectionMode == "ROUGH")
             {
@@ -835,17 +879,18 @@ public partial class CManualInspectionSampleView : UserControl
             }
             else
             {
-                var displayKeys = ResolvePreviewPointKeys(_inspectionPreview.DisplayShots, index, beam);
+                var displayKeys = ResolvePreviewPointKeys(_inspectionPreview.DisplayShots, index);
                 points = layoutPoints.Where(point => targetKeys.Contains(point.Key)
                     || point.IsMasked && displayKeys.Contains(point.Key)).ToArray();
             }
         }
         else
         {
+            var candidates = layoutPoints.Where(IsInspectionCandidate);
             points = _inspectionMode switch
             {
                 "SELECT SHOT" or "SELECT LINE" => candidates.Where(point => _selected.Contains(point.Key)).ToArray(),
-                _ => candidates
+                _ => candidates.ToArray()
             };
             targetKeys = points.Where(point => !point.IsMasked).Select(point => point.Key)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -864,35 +909,52 @@ public partial class CManualInspectionSampleView : UserControl
         return _inspectionProjection;
     }
 
-    private static PreviewPointIndex BuildPreviewPointIndex(IEnumerable<CManualInspectionUiPoint> points)
+    private static PreviewPointIndex BuildPreviewPointIndex(CManualInspectionUiPoint[] points,
+        CSampleInspectionPreview preview, int beamNo)
     {
-        var available = points.ToArray();
-        var byUiKey = available
-            .DistinctBy(point => point.Key, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(point => point.Key, StringComparer.OrdinalIgnoreCase);
-        var byPlanKey = available
-            .GroupBy(point => PlanShotKey(point.CellNo, point.ShotNo), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
+        // Resolve only the requested targets. A full glass can have hundreds of thousands
+        // of locations but a ROUGH plan usually references just a few of them.
+        var requested = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var locations = new Dictionary<(int Cell, int Shot), string>();
+        foreach (var target in preview.Targets.Concat(preview.DisplayShots))
+        {
+            var key = target.ShotKey;
+            if (!requested.Add(key)) continue;
+            var separator = key.IndexOf("_SHOT", StringComparison.OrdinalIgnoreCase);
+            if (separator > 4 && key.StartsWith("CELL", StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(key.AsSpan(4, separator - 4), out var cell)
+                && int.TryParse(key.AsSpan(separator + 5), out var shot)
+                && key.Equals(PlanShotKey(cell, shot), StringComparison.OrdinalIgnoreCase))
+                locations[(cell, shot)] = key;
+        }
+
+        var byUiKey = new Dictionary<string, CManualInspectionUiPoint>(StringComparer.OrdinalIgnoreCase);
+        var byPlanKey = new Dictionary<string, CManualInspectionUiPoint>(StringComparer.OrdinalIgnoreCase);
+        int Rank(CManualInspectionUiPoint point) => point.BeamNo == beamNo ? 0 : point.BeamNo == 11 ? 1 : 2;
+        foreach (var point in points)
+        {
+            if (requested.Contains(point.Key)) byUiKey.TryAdd(point.Key, point);
+            if (locations.TryGetValue((Math.Max(1, point.CellNo), Math.Max(1, point.ShotNo)), out var key)
+                && (!byPlanKey.TryGetValue(key, out var previous) || Rank(point) < Rank(previous)))
+                byPlanKey[key] = point;
+        }
+        // Mask checks use the resolved UI key, including physical-key fallbacks.
+        var fallbackKeys = byPlanKey.Values.Where(point => !byUiKey.ContainsKey(point.Key))
+            .Select(point => point.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (fallbackKeys.Count > 0)
+            foreach (var point in points)
+                if (fallbackKeys.Contains(point.Key)) byUiKey.TryAdd(point.Key, point);
         return new(byUiKey, byPlanKey);
     }
 
     private static HashSet<string> ResolvePreviewPointKeys(
-        IEnumerable<CSampleInspectionTarget> targets,
-        PreviewPointIndex index,
-        int beamNo)
+        IEnumerable<CSampleInspectionTarget> targets, PreviewPointIndex index)
     {
         var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var target in targets)
-        {
-            index.ByUiKey.TryGetValue(target.ShotKey, out var exact);
-            index.ByPlanKey.TryGetValue(target.ShotKey, out var physicalMatches);
-            var matched = exact ?? physicalMatches?
-                .FirstOrDefault(point => point.BeamNo == beamNo)
-                ?? physicalMatches?.FirstOrDefault(point => point.BeamNo == 11)
-                ?? physicalMatches?.FirstOrDefault();
-            if (matched is not null)
+            if (index.ByUiKey.TryGetValue(target.ShotKey, out var matched)
+                || index.ByPlanKey.TryGetValue(target.ShotKey, out matched))
                 result.Add(matched.Key);
-        }
         return result;
     }
 
@@ -975,7 +1037,7 @@ public partial class CManualInspectionSampleView : UserControl
     {
         // 자동 규칙은 Provider가 한 번만 계산해 화면, Viewer, 실제 검사 조건을 동일하게 유지한다.
         var selectionSensitive = _inspectionMode is "SELECT SHOT" or "SELECT LINE";
-        var selectedShots = selectionSensitive
+        var selectedShots = selectionSensitive && _selected.Count > 0
             ? _snapshot.Points
                 .Where(point => _selected.Contains(point.Key) && point.CellNo > 0 && point.ShotNo > 0)
                 .Select(point => new CSampleInspectionShot(point.CellNo, point.ShotNo))
@@ -1001,14 +1063,39 @@ public partial class CManualInspectionSampleView : UserControl
         };
     }
 
+    // Wait before opening a confirmation, never queue a confirmed movement or write.
+    // An operator may still browse the map or leave this screen while the files are read.
+    private async Task<bool> ReadyForInspectionConfirmationAsync()
+    {
+        var controller = _controller;
+        if (controller?.PendingDataRefresh is not { } refresh) return true;
+        var generation = _viewGeneration;
+        var mode = _inspectionMode;
+        var before = _snapshot;
+        var ready = await refresh;
+        if (generation != _viewGeneration || !IsLoaded || !IsVisible || mode != _inspectionMode
+            || !ReferenceEquals(controller, _controller) || InspectionPreviewProvider?.IsSampleReviewActive == true)
+            return false;
+        var now = controller.Snapshot;
+        if (ready && before.RecipeId == now.RecipeId && before.RunId == now.RunId
+            && before.CoordinateSignature == now.CoordinateSignature && before.ActiveRevisionId == now.ActiveRevisionId
+            && before.SourcePath == now.SourcePath) return true;
+
+        CRecipeConfirmDialog.ShowWarning("검사 데이터 확인", ready
+            ? "검사 데이터가 변경되었습니다. 갱신된 맵과 검사 대상을 확인한 후 다시 시도해 주세요."
+            : "검사 데이터 갱신을 완료하지 못했습니다. 현재 레시피와 검사 결과를 다시 확인해 주세요.");
+        return false;
+    }
+
     private async void ReviewStartButton_Click(object sender, RoutedEventArgs e)
     {
         var provider = InspectionPreviewProvider;
-        if (_inspectionMode == ResultEditMode || _sampleStartClickInProgress || _sampleResultPending
+        if (_inspectionMode == ResultEditMode || _sampleStartClickInProgress || _sampleResultPending || _offsetWriteBusy
             || provider is null || provider.IsSampleReviewActive) return;
         _sampleStartClickInProgress = true;
         try
         {
+            if (!await ReadyForInspectionConfirmationAsync() || !ReferenceEquals(provider, InspectionPreviewProvider)) return;
             var request = BuildInspectionPreviewRequest();
             var (recipeId, runId) = (_snapshot.RecipeId, _snapshot.RunId);
             await OpenReviewViewerAsync();
@@ -1056,12 +1143,14 @@ public partial class CManualInspectionSampleView : UserControl
     private async Task OpenSampleResult(string? path, string recipeId, string runId)
     {
         if (_sampleResultPending || _offsetWriteBusy || InspectionPreviewProvider is not { } provider) return;
+        var controller = _controller;
         _sampleResultPending = true;
         InspectionModeSelector.IsEnabled = false;
         try
         {
             var frame = await provider.OpenSampleResultAsync(path, recipeId, runId);
-            if (IsLoaded && recipeId == _snapshot.RecipeId && runId == _snapshot.RunId)
+            if (IsLoaded && ReferenceEquals(controller, _controller) && ReferenceEquals(provider, InspectionPreviewProvider)
+                && recipeId == _snapshot.RecipeId && runId == _snapshot.RunId)
                 ShowLoadedSampleResult(frame);
         }
         catch (Exception error)
@@ -1244,13 +1333,13 @@ public partial class CManualInspectionSampleView : UserControl
             : $"CELL {_selectedCell:00}";
         var preserveHeadCellPlacement = TryGetHeadCellGrid(layoutPoints, out _, out _);
         var preserveOffsetHeadCellPlacement = TryGetHeadCellGrid(offsetPoints, out _, out _);
-        var headCellNumbers = layoutPoints.Select(point => point.CellNo).ToHashSet();
-        var offsetHeadCellNumbers = offsetPoints.Select(point => point.CellNo).ToHashSet();
+        var headCellNumbers = preserveHeadCellPlacement ? layoutPoints.Select(point => point.CellNo).ToHashSet() : null;
+        var offsetHeadCellNumbers = preserveOffsetHeadCellPlacement ? offsetPoints.Select(point => point.CellNo).ToHashSet() : null;
         var mapSnapshot = preserveHeadCellPlacement
             ? displaySnapshot with
             {
                 CellLayouts = displaySnapshot.CellLayouts
-                    .Where(layout => headCellNumbers.Contains(layout.CellNo))
+                    .Where(layout => headCellNumbers!.Contains(layout.CellNo))
                     .ToArray()
             }
             : displaySnapshot;
@@ -1258,14 +1347,17 @@ public partial class CManualInspectionSampleView : UserControl
             ? displaySnapshot with
             {
                 CellLayouts = displaySnapshot.CellLayouts
-                    .Where(layout => offsetHeadCellNumbers.Contains(layout.CellNo))
+                    .Where(layout => offsetHeadCellNumbers!.Contains(layout.CellNo))
                     .ToArray()
             }
             : displaySnapshot;
-        var keys = points.Select(point => point.Key).ToHashSet(StringComparer.Ordinal);
-        if (_inspectionMode is not ("SELECT SHOT" or "SELECT LINE"))
-            _selected.RemoveWhere(key => !keys.Contains(key));
-        if (_focusKey is not null && !keys.Contains(_focusKey)) _focusKey = null;
+        var trimSelection = _selected.Count > 0 && _inspectionMode is not ("SELECT SHOT" or "SELECT LINE");
+        if (trimSelection || _focusKey is not null)
+        {
+            var keys = points.Select(point => point.Key).ToHashSet(StringComparer.Ordinal);
+            if (trimSelection) _selected.RemoveWhere(key => !keys.Contains(key));
+            if (_focusKey is not null && !keys.Contains(_focusKey)) _focusKey = null;
+        }
 
         var arrangeHeadGroupsHorizontally = _viewBasis == "CELL";
         var singleCellScope = _viewBasis == "CELL" && _selectedCell > 0;
@@ -1438,9 +1530,10 @@ public partial class CManualInspectionSampleView : UserControl
 
         return points.Select(point =>
         {
+            if (point.IsMasked) return point;
             var id = SamplePointId(point);
-            var result = frame?.Shots.GetValueOrDefault(id);
-            if (point.IsMasked || (!editing && frame?.Shots.ContainsKey(id) != true)) return point;
+            CSampleReviewMeasurement? result = null;
+            if (frame?.Shots.TryGetValue(id, out result) != true && !editing) return point;
             if (_sampleDisplayPoints.TryGetValue(point.Key, out var cached)
                 && ReferenceEquals(point, cached.Source) && Equals(cached.Result, result))
                 return cached.Display;

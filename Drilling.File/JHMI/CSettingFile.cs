@@ -126,7 +126,10 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             var oldValue = oldValues.TryGetValue(GetParameterKey(parameter), out var value) ? value : "";
             if (!oldValue.Equals(parameter.Value, StringComparison.Ordinal))
             {
-                _logManager.WriteSettingModify(section, parameter.Name, oldValue, parameter.Value);
+                if (CTiltOperationPassword.IsPasswordKey(GetParameterKey(parameter)))
+                    _logManager.WriteSettingModify(section, parameter.Name, "****", "****");
+                else
+                    _logManager.WriteSettingModify(section, parameter.Name, oldValue, parameter.Value);
             }
         }
 
@@ -176,19 +179,21 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
                 else if (name.Equals(CSettingManager.ManualMofShiftOffsetRangeKey, StringComparison.OrdinalIgnoreCase))
                     runtimeSetting = (CManualMofShiftOffset.RangeUseKey, "0");
             }
+            var isAxisMin = tab == "MOTOR" && name.Equals(CInterLockManager.AxisPositionLimitMinKey, StringComparison.OrdinalIgnoreCase);
+            var isAxisMax = tab == "MOTOR" && name.Equals(CInterLockManager.AxisPositionLimitMaxKey, StringComparison.OrdinalIgnoreCase);
             return new ST_SETTING_FORM_ITEM(
                 tab,
                 group,
                 name,
                 displayName,
-                ReadDataType(CCsvParser.Get(row, "DATA TYPE")), 
+                isAxisMin || isAxisMax ? EN_RECIPE_DATA_TYPE.Double : ReadDataType(CCsvParser.Get(row, "DATA TYPE")),
                 CCsvParser.Get(row, "UNIT"), 
                 ReadBool(CCsvParser.Get(row, "SHOW"), true), 
                 ReadBool(use, true),
                 CCsvParser.Get(row, "VALUE"), 
-                ReadDouble(CCsvParser.Get(row, "MIN"), 0.0), 
-                ReadDouble(CCsvParser.Get(row, "MAX"), 0.0), 
-                CCsvParser.Get(row, "DESCRIPTION"), 
+                isAxisMin ? -AxisLimit : isAxisMax ? 0 : ReadDouble(CCsvParser.Get(row, "MIN"), 0.0),
+                isAxisMin ? 0 : isAxisMax ? AxisLimit : ReadDouble(CCsvParser.Get(row, "MAX"), 0.0),
+                isAxisMin ? AxisMinDescription : isAxisMax ? AxisMaxDescription : CCsvParser.Get(row, "DESCRIPTION"),
                 index + 1, 
                 CCsvParser.GetExtra(row, FormHeaders),
                 RuntimeSetting: runtimeSetting
@@ -224,6 +229,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             .Concat(CreateOffsetScaleFormItems())
             .Concat(CreateReviewLevelFormItems())
             .Concat(CreateDistortionRunOptionFormItems())
+            .Concat(CreateTiltFormItems())
             .Append(new ST_SETTING_FORM_ITEM(
                 "OPTION", "TEST", CSettingManager.AutoRunMofLaserKey, "AutoRun Mof Laser ON OFF", EN_RECIPE_DATA_TYPE.Bool, "", true, true,
                 "OFF", 0, 1, "평가기간 오토런 내 Mof시 Laser ON 여부 ( ON = LASER ON / OFF - LASER OFF)", 57))
@@ -239,6 +245,34 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
         }
 
         return merged;
+    }
+
+    private const double AxisLimit = 10000;
+    private const string AxisMinDescription = "MIN은 0 또는 음수만 허용. 하한 = Set Pos + MIN. MIN·MAX 모두 0이면 감시 해제.";
+    private const string AxisMaxDescription = "MAX는 0 또는 양수만 허용. 상한 = Set Pos + MAX. MIN·MAX 모두 0이면 감시 해제.";
+
+    private static IEnumerable<ST_SETTING_FORM_ITEM> CreateTiltFormItems()
+    {
+        yield return new("OPTION", "PM", CTiltOperationPassword.XpsKey, "XPS Unlock Password",
+            EN_RECIPE_DATA_TYPE.String, "", true, true, "", 0, 0, "MONITOR SCANNER TILT 조작 잠금 해제 비밀번호", 59);
+        yield return new("OPTION", "PM", CTiltOperationPassword.DoeKey, "DOE Tilt Unlock Password",
+            EN_RECIPE_DATA_TYPE.String, "", true, true, "", 0, 0, "MONITOR DOE TILT 조작 잠금 해제 비밀번호", 60);
+        yield return new("MOTOR", "AXIS", CInterLockManager.AxisPositionLimitMinKey, "Axis Pos Min",
+            EN_RECIPE_DATA_TYPE.Double, "mm", true, true, "0", -AxisLimit, 0, AxisMinDescription, 61);
+        yield return new("MOTOR", "AXIS", CInterLockManager.AxisPositionLimitMaxKey, "Axis Pos Max",
+            EN_RECIPE_DATA_TYPE.Double, "mm", true, true, "0", 0, AxisLimit, AxisMaxDescription, 62);
+
+        var order = 63;
+        for (var head = 1; head <= 8; head++)
+        {
+            foreach (var suffix in new[] { "TILT_L", "TILT_R", "Z" })
+            {
+                var axis = $"SCANNER{head}_{suffix}";
+                yield return new("MOTOR", "AXIS", axis + CInterLockManager.AxisPositionLimitSetPosSuffix, axis + " Set Pos",
+                    EN_RECIPE_DATA_TYPE.Double, "mm", true, true, "0", -AxisLimit, AxisLimit,
+                    "Set Pos + MIN ~ Set Pos + MAX 범위 이탈 시 경고만 표시. AUTO RUN 허용.", order++);
+            }
+        }
     }
 
     private static IEnumerable<ST_SETTING_FORM_ITEM> CreateDistortionRunOptionFormItems()

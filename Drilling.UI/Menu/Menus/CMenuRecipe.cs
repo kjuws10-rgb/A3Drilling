@@ -310,6 +310,7 @@
 
             set
             {
+                var previous = _selectedShotGroup;
                 if (!SetProperty(ref _selectedShotGroup, value))
                 {
                     return;
@@ -320,10 +321,8 @@
                     _selectedCellShotNo = value.CellShotNo;
                 }
 
-                foreach (var row in ShotGroupRows)
-                {
-                    row.IsSelected = value is not null && row.CellShotNo == value.CellShotNo;
-                }
+                if (previous is not null) previous.IsSelected = false;
+                if (value is not null) value.IsSelected = true;
 
                 OnPropertyChanged(nameof(SelectedShotGroupIndicatorText));
                 NavigateShotGroupCommand.NotifyCanExecuteChanged();
@@ -629,6 +628,15 @@
             var selectedCategory = NormalizeCategory(_selectedCategoryProvider(), categories);
             var isCellCategory = selectedCategory.Equals("CELL", StringComparison.OrdinalIgnoreCase);
             var isHeadCategory = selectedCategory.Equals("HEAD", StringComparison.OrdinalIgnoreCase);
+            if (isCellCategory && _isCellDetailVisible)
+            {
+                await PrepareCellOffsets(allManagedItems, GetRecipeIdFromParameter(selectedRecipeFile), cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (epoch != Volatile.Read(ref _previewBuildEpoch) || readEpoch != Volatile.Read(ref _savedOffsetReadEpoch)
+                    || !viewRecipeId.Equals(NormalizeRecipeIdInput(_viewRecipeIdProvider()), StringComparison.OrdinalIgnoreCase)
+                    || !requestedSelect.Equals(NormalizeRecipeIdInput(_selectRecipeIdProvider()), StringComparison.OrdinalIgnoreCase))
+                    throw new OperationCanceledException("Recipe 미리보기 기준이 바뀌었습니다.", cancellationToken);
+            }
             var cellCount = GetCellCount(allManagedItems);
             var cells = BuildCells(allManagedItems, cellCount, _alignKeyMargins);
             _recipeCells = cells;
@@ -750,7 +758,15 @@
                     _savedOffsetPreviewError = "";
                     return;
                 }
-                _savedReviewOffsetPreview = CReviewOffsetDisplaySnapshot.Create(recipeId, saved);
+                var next = CReviewOffsetDisplaySnapshot.Create(recipeId, saved);
+                if (IsCellCategory && _isCellDetailVisible)
+                {
+                    await PrepareCellOffsets(AllManagedItems, recipeId, cancellationToken, next);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (epoch != Volatile.Read(ref _previewBuildEpoch) || readEpoch != Volatile.Read(ref _savedOffsetReadEpoch)
+                        || !IsCurrentPreviewGeneration(epoch, recipeId)) return;
+                }
+                _savedReviewOffsetPreview = next;
                 _savedOffsetPreviewError = "";
                 var cell = GetSelectedRecipeCell();
                 if (IsCellCategory && _isCellDetailVisible && cell is not null)
@@ -2798,44 +2814,70 @@
             return CCellPatternCalculator.Calculate(new ST_CELL_PATTERN_DEFINITION(cell.CellNo, firstPixelX, firstPixelY, rotation, pixelSize, modelPattern.PixelCountX, modelPattern.PixelCountY, modelPattern.ProcessPitch, splitBeamCount, akMarginX, akMarginY), includeShotCenters);
         }
 
-        private IReadOnlyDictionary<(int CellNo, int CellShotNo), (double OffsetX, double OffsetY)> BuildFinalShotOffsets(
-            IReadOnlyList<ST_RECIPE_PARAMETER_EDITOR_ITEM> managedItems,
-            ST_ALIGN_KEY_MARGINS alignKeyMargins)
+        // Only numeric preview results are shared between cells. Editable rows and callbacks
+        // belong to the current cell and must never be reused after switching recipes.
+        private sealed record CellOffsetInputs(string RecipeId, Dictionary<string, string> Values, CReviewOffsetDisplaySnapshot? Saved)
         {
-            string SelectManagedParameterKey(global::Drilling.UI.Menu.Menus.ST_RECIPE_PARAMETER_EDITOR_ITEM item)
+            public bool Matches(CellOffsetInputs other)
             {
-                return item.Key;
+                if (RecipeId != other.RecipeId || Saved?.RevisionIdentity != other.Saved?.RevisionIdentity
+                    || Values.Count != other.Values.Count) return false;
+                foreach (var pair in Values)
+                    if (!other.Values.TryGetValue(pair.Key, out var value) || value != pair.Value) return false;
+                return true;
             }
+        }
 
-            string SelectManagedParameterGroupKey(global::System.Linq.IGrouping<string, global::Drilling.UI.Menu.Menus.ST_RECIPE_PARAMETER_EDITOR_ITEM> group)
-            {
-                return group.Key;
-            }
+        private sealed record CellOffsetPreview(CellOffsetInputs Inputs,
+            IReadOnlyDictionary<(int CellNo, int CellShotNo), (double OffsetX, double OffsetY)> Offsets);
+        private CellOffsetPreview? _cellOffsetPreview;
 
-            string SelectValue(global::System.Linq.IGrouping<string, global::Drilling.UI.Menu.Menus.ST_RECIPE_PARAMETER_EDITOR_ITEM> group)
-            {
-                return group.Last().Value;
-            }
+        private static CellOffsetInputs CaptureCellInputs(IReadOnlyList<ST_RECIPE_PARAMETER_EDITOR_ITEM> items,
+            ST_ALIGN_KEY_MARGINS margins, string recipeId, CReviewOffsetDisplaySnapshot? saved)
+        {
+            var values = new Dictionary<string, string>(items.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var item in items) values[item.Key] = item.Value;
+            values[CAlignKeyMarginSettings.MarginXKey] = margins.X.ToString("R", CultureInfo.InvariantCulture);
+            values[CAlignKeyMarginSettings.MarginYKey] = margins.Y.ToString("R", CultureInfo.InvariantCulture);
+            return new(recipeId, values, saved?.RecipeId.Equals(recipeId, StringComparison.OrdinalIgnoreCase) == true ? saved : null);
+        }
 
+        private static CellOffsetPreview CalculateCellOffsets(CellOffsetInputs inputs)
+        {
+            // Incomplete drafts still show the editable design grid without extra corrections.
             try
             {
-                var parameters = managedItems.GroupBy(SelectManagedParameterKey, StringComparer.OrdinalIgnoreCase).ToDictionary(SelectManagedParameterGroupKey, SelectValue, StringComparer.OrdinalIgnoreCase);
-                parameters[CAlignKeyMarginSettings.MarginXKey] = alignKeyMargins.X.ToString("R", CultureInfo.InvariantCulture);
-                parameters[CAlignKeyMarginSettings.MarginYKey] = alignKeyMargins.Y.ToString("R", CultureInfo.InvariantCulture);
-                if(_savedReviewOffsetPreview is { } saved
-                    && saved.RecipeId.Equals(GetRecipeIdFromParameter(SelectedRecipeFile),StringComparison.OrdinalIgnoreCase))
-                    parameters=saved.ApplyToCopy(parameters);
-                var coordinatePlan = CShotCoordinatePlanBuilder.Build(parameters);
-                return coordinatePlan.Shots.GroupBy(shot => (shot.CellNo, shot.CellShotNo)).ToDictionary(group => group.Key, group =>
-                {
-                    var shot = group.First();
-                    return (shot.FinalScannerOffsetX - shot.RecipeOffsetX, shot.FinalScannerOffsetY - shot.RecipeOffsetY);
-                });
+                var plan = CShotCoordinatePlanBuilder.Build(inputs.Saved?.ApplyForDisplay(inputs.Values) ?? inputs.Values);
+                var offsets = new Dictionary<(int, int), (double, double)>(plan.Shots.Count);
+                foreach (var shot in plan.Shots)
+                    offsets.TryAdd((shot.CellNo, shot.CellShotNo),
+                        (shot.FinalScannerOffsetX - shot.RecipeOffsetX, shot.FinalScannerOffsetY - shot.RecipeOffsetY));
+                return new(inputs, offsets);
             }
-            catch
+            catch (Exception error) when (error is InvalidOperationException or ArgumentException or IOException or FormatException or OverflowException or InvalidDataException)
             {
-                return new Dictionary<(int CellNo, int CellShotNo), (double OffsetX, double OffsetY)>();
+                return new(inputs, new Dictionary<(int, int), (double, double)>());
             }
+        }
+
+        private async Task PrepareCellOffsets(IReadOnlyList<ST_RECIPE_PARAMETER_EDITOR_ITEM> items, string recipeId,
+            CancellationToken token, CReviewOffsetDisplaySnapshot? next = null)
+        {
+            var inputs = CaptureCellInputs(items, _alignKeyMargins, recipeId, next ?? _savedReviewOffsetPreview);
+            if (_cellOffsetPreview?.Inputs.Matches(inputs) == true) return;
+            var epoch = Volatile.Read(ref _previewBuildEpoch);
+            var preview = await Task.Run(() => CalculateCellOffsets(inputs), token);
+            if (!token.IsCancellationRequested && epoch == Volatile.Read(ref _previewBuildEpoch))
+                _cellOffsetPreview = preview;
+        }
+
+        private IReadOnlyDictionary<(int CellNo, int CellShotNo), (double OffsetX, double OffsetY)> BuildFinalShotOffsets(
+            IReadOnlyList<ST_RECIPE_PARAMETER_EDITOR_ITEM> managedItems, ST_ALIGN_KEY_MARGINS alignKeyMargins)
+        {
+            var inputs = CaptureCellInputs(managedItems, alignKeyMargins, GetRecipeIdFromParameter(SelectedRecipeFile), _savedReviewOffsetPreview);
+            if (_cellOffsetPreview?.Inputs.Matches(inputs) != true)
+                _cellOffsetPreview = CalculateCellOffsets(inputs);
+            return _cellOffsetPreview.Offsets;
         }
 
         private void UpdateShotGroupRows(IReadOnlyList<ST_SHOT_GROUP_EDITOR_ROW> rows)
@@ -3147,7 +3189,7 @@
                 string text => text,
                 _ => ""
             };
-            return Path.GetFileNameWithoutExtension(value.Trim());
+            return CRecipeId.FromName(value);
         }
 
         private static ST_RECIPE_PARAMETER CreateRecipeParameterFromRow(ST_RECIPE_PARAMETER_EDITOR_ITEM item, string recipeId)
@@ -4361,6 +4403,8 @@
         private ST_HEAD_SHOT_POINT? _candidate;
         private int _head = 1, _cell, _count = 2, _group = 1;
         private IReadOnlyDictionary<string, ShotAvailability> _visibleAvailability = new Dictionary<string, ShotAvailability>();
+        private int _renderedGroup = -1;
+        private ST_HEAD_SHOT_POINT[] _visibleHeadShots = [];
         public CRecipeZeroDefencePanel(Action<IReadOnlyDictionary<string, string>> write)
         {
             _write = write;
@@ -4439,6 +4483,7 @@
             _points.Clear();
             _invalid.Clear();
             _availability.Clear();
+            _renderedGroup = -1;
             _candidate = null;
             try
             {
@@ -4507,6 +4552,7 @@
                 _cell = 0;
                 _candidate = null;
                 _availability.Clear();
+                _renderedGroup = -1;
                 UpdateStatus();
                 RefreshView();
             }
@@ -4571,6 +4617,7 @@
                 _points[_head] = point;
                 _invalid.Remove(_head);
                 InvalidateOtherHeadsInGroup();
+                _renderedGroup = -1;
                 UpdateStatus();
                 RefreshView();
             }
@@ -4637,6 +4684,8 @@
                         if (beam == 1)
                             reason = error.Message;
                     }
+                    if (beam == 1 && !_plan.HasRemainingExposureCandidate(shot))
+                        break;
                 }
 
                 result[shot.ShotKey] = new(canSelect, canSelect ? "" : reason);
@@ -4654,6 +4703,7 @@
             try
             {
                 _write(ScopeHeads.SelectMany(head => new[] { "CELL", "SHOT", "BEAM" }.Select(field => CZeroDefenceRecipePlan.Key(head, field))).ToDictionary(key => key, _ => "0"));
+                _renderedGroup = -1;
                 foreach (var head in ScopeHeads)
                 {
                     _points.Remove(head);
@@ -4705,36 +4755,43 @@
             }).Append(new CZeroDefenceGroupCard(0, "ALL", $"조회 전용 · {_points.Count}/8", IsAll)).ToArray();
             if (_plan is not null)
             {
-                var scope = ScopeHeads.ToHashSet();
-                var headShots = _plan.Plan.Shots.Where(p => scope.Contains(p.HeadNo)).ToArray();
-                _visibleAvailability = IsAll ? new Dictionary<string, ShotAvailability>() : ScopeHeads.SelectMany(head => GetShotAvailability(head)).ToDictionary(pair => pair.Key, pair => pair.Value);
-                var cellCounts = headShots.GroupBy(shot => shot.CellNo).ToDictionary(group => group.Key, group => (Total: group.Count(), Available: IsAll ? group.Count() : group.Count(shot => _visibleAvailability[shot.ShotKey].CanSelect), Heads: group.Select(shot => shot.HeadNo).Distinct().Order().ToArray()));
-                var visible = cellCounts.Keys.ToHashSet();
-                var preview = CHeadAssignmentPreviewBuilder.BuildRecipePreview(_plan.Parameters, scope, CHeadAssignmentPreviewBuilder.BuildHeadLayout(_settings), showKeys: false, visibleCellNos: visible);
-                PreviewImage = preview.Image;
-                GlassFrame = preview.Frame;
-                Cells = preview.CellLabels.Select(c => new CZeroDefenceCell(
-                    c.CellNo, 
-                    c.CellBounds.IsEmpty ? new Rect(c.CanvasCenterX - 4, c.CanvasCenterY - 4, 8, 8) : c.CellBounds, 
-                    _points.Values.Any(p => scope.Contains(p.HeadNo) && p.CellNo == c.CellNo), 
-                    cellCounts[c.CellNo].Available, 
-                    cellCounts[c.CellNo].Total, 
-                    cellCounts[c.CellNo].Heads, 
-                    string.Join("/", _points.Values.Where(p => scope.Contains(p.HeadNo) && p.CellNo == c.CellNo).OrderBy(p => p.HeadNo).Select(p => $"H{p.HeadNo}")), 
-                    !IsAll
-                )).ToArray();
-                SelectionLabels = !IsAll ? [] : _points.Values.OrderBy(point => point.HeadNo).Select(point =>
+                // The glass and cell counts depend on the loaded plan, group and committed
+                // selections. Highlighting a shot/beam only changes the detail rows.
+                if (_renderedGroup != _group)
                 {
-                    var cell = Cells.FirstOrDefault(cell => cell.Number == point.CellNo);
-                    var anchor = cell is null ? new Point(GlassFrame.CanvasLeft + GlassFrame.Width / 2, GlassFrame.CanvasTop) : new Point(cell.Bounds.X + cell.Bounds.Width / 2, cell.Bounds.Y + cell.Bounds.Height / 2);
-                    var onLeft = point.HeadNo <= 4;
-                    var width = SideLabelsFit ? Math.Min(210, Math.Min(GlassFrame.CanvasLeft, 860 - GlassFrame.CanvasLeft - GlassFrame.Width) - 40) : 202;
-                    var left = SideLabelsFit ? onLeft ? GlassFrame.CanvasLeft - width - 24 : GlassFrame.CanvasLeft + GlassFrame.Width + 24 : 14 + ((point.HeadNo - 1) % 4) * 212;
-                    var top = SideLabelsFit ? GlassFrame.CanvasTop + ((point.HeadNo - 1) % 4) * Math.Max(0, (GlassFrame.Height - 44) / 3) : 526 + ((point.HeadNo - 1) / 4) * 52;
-                    var endpoint = SideLabelsFit ? new Point(onLeft ? left + width : left, top + 22) : new Point(left + width / 2, top);
-                    return new CZeroDefenceSelectionLabel($"HEAD {point.HeadNo:00} · Cell{point.CellNo:00}\n{point.ShotName} · Beam{point.BeamNo}", left, top, width, new PointCollection { anchor, new(endpoint.X, anchor.Y), endpoint });
-                }).ToArray();
-                ShotRows = headShots.Where(p => !IsAll && p.CellNo == _cell).GroupBy(p => p.GroupRow).OrderBy(g => g.Key).Select(g => new CZeroDefenceShotRow(g.OrderBy(p => p.GroupColumn).Select(p =>
+                    var scope = ScopeHeads.ToHashSet();
+                    var headShots = _plan.Plan.Shots.Where(p => scope.Contains(p.HeadNo)).ToArray();
+                    _visibleAvailability = IsAll ? new Dictionary<string, ShotAvailability>() : ScopeHeads.SelectMany(head => GetShotAvailability(head)).ToDictionary(pair => pair.Key, pair => pair.Value);
+                    var cellCounts = headShots.GroupBy(shot => shot.CellNo).ToDictionary(group => group.Key, group => (Total: group.Count(), Available: IsAll ? group.Count() : group.Count(shot => _visibleAvailability[shot.ShotKey].CanSelect), Heads: group.Select(shot => shot.HeadNo).Distinct().Order().ToArray()));
+                    var visible = cellCounts.Keys.ToHashSet();
+                    var preview = CHeadAssignmentPreviewBuilder.BuildRecipePreview(_plan.Parameters, scope, CHeadAssignmentPreviewBuilder.BuildHeadLayout(_settings), showKeys: false, visibleCellNos: visible);
+                    PreviewImage = preview.Image;
+                    GlassFrame = preview.Frame;
+                    Cells = preview.CellLabels.Select(c => new CZeroDefenceCell(
+                        c.CellNo,
+                        c.CellBounds.IsEmpty ? new Rect(c.CanvasCenterX - 4, c.CanvasCenterY - 4, 8, 8) : c.CellBounds,
+                        _points.Values.Any(p => scope.Contains(p.HeadNo) && p.CellNo == c.CellNo),
+                        cellCounts[c.CellNo].Available,
+                        cellCounts[c.CellNo].Total,
+                        cellCounts[c.CellNo].Heads,
+                        string.Join("/", _points.Values.Where(p => scope.Contains(p.HeadNo) && p.CellNo == c.CellNo).OrderBy(p => p.HeadNo).Select(p => $"H{p.HeadNo}")),
+                        !IsAll
+                    )).ToArray();
+                    SelectionLabels = !IsAll ? [] : _points.Values.OrderBy(point => point.HeadNo).Select(point =>
+                    {
+                        var cell = Cells.FirstOrDefault(cell => cell.Number == point.CellNo);
+                        var anchor = cell is null ? new Point(GlassFrame.CanvasLeft + GlassFrame.Width / 2, GlassFrame.CanvasTop) : new Point(cell.Bounds.X + cell.Bounds.Width / 2, cell.Bounds.Y + cell.Bounds.Height / 2);
+                        var onLeft = point.HeadNo <= 4;
+                        var width = SideLabelsFit ? Math.Min(210, Math.Min(GlassFrame.CanvasLeft, 860 - GlassFrame.CanvasLeft - GlassFrame.Width) - 40) : 202;
+                        var left = SideLabelsFit ? onLeft ? GlassFrame.CanvasLeft - width - 24 : GlassFrame.CanvasLeft + GlassFrame.Width + 24 : 14 + ((point.HeadNo - 1) % 4) * 212;
+                        var top = SideLabelsFit ? GlassFrame.CanvasTop + ((point.HeadNo - 1) % 4) * Math.Max(0, (GlassFrame.Height - 44) / 3) : 526 + ((point.HeadNo - 1) / 4) * 52;
+                        var endpoint = SideLabelsFit ? new Point(onLeft ? left + width : left, top + 22) : new Point(left + width / 2, top);
+                        return new CZeroDefenceSelectionLabel($"HEAD {point.HeadNo:00} · Cell{point.CellNo:00}\n{point.ShotName} · Beam{point.BeamNo}", left, top, width, new PointCollection { anchor, new(endpoint.X, anchor.Y), endpoint });
+                    }).ToArray();
+                    _visibleHeadShots = IsAll ? [] : headShots;
+                    _renderedGroup = _group;
+                }
+                ShotRows = _visibleHeadShots.Where(p => p.CellNo == _cell).GroupBy(p => p.GroupRow).OrderBy(g => g.Key).Select(g => new CZeroDefenceShotRow(g.OrderBy(p => p.GroupColumn).Select(p =>
                 {
                     var mask = _plan.Mask(p);
                     var eligibility = _visibleAvailability[p.ShotKey];
@@ -4758,6 +4815,8 @@
                 ShotRows = [];
                 SelectionLabels = [];
                 _visibleAvailability = new Dictionary<string, ShotAvailability>();
+                _visibleHeadShots = [];
+                _renderedGroup = -1;
             }
 
             Beams = Enumerable.Range(1, 16).Select(beam =>

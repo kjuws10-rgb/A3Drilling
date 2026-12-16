@@ -1689,7 +1689,8 @@
         public static double FromAnalogInput(double value)
         {
             // Apply the equipment's calibration directly to the value read from the analog input.
-            return double.IsFinite(value) ? (2637.0 - value) / 13.6 : double.NaN;
+            // Automation1 analog input is in V. The Galvo sensor curve uses mV.
+            return double.IsFinite(value) ? (2637.0 - value * 1000.0) / 13.6 : double.NaN;
         }
 
         public static string FormatCelsius(double value)

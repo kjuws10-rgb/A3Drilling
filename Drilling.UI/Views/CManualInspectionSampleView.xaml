@@ -408,7 +408,16 @@
                         <RowDefinition Height="*" />
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
-                    <TextBlock Grid.Column="0" Text="INSPECTION" Style="{StaticResource SampleHeading}" />
+                    <DockPanel Grid.Column="0" LastChildFill="False">
+                        <TextBlock Text="INSPECTION" Style="{StaticResource SampleHeading}" />
+                        <StackPanel x:Name="InspectionLoadingNotice" Orientation="Horizontal" Margin="14,0,0,0"
+                                    Visibility="{Binding IsRefreshingData, Converter={StaticResource BooleanToVisibilityConverter}, FallbackValue=Collapsed}">
+                            <ProgressBar Width="52" Height="6" Margin="0,0,8,0"
+                                         IsIndeterminate="{Binding IsVisible, RelativeSource={RelativeSource Self}}" />
+                            <TextBlock Text="검사 데이터 불러오는 중..." FontSize="12" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </DockPanel>
 
                     <StackPanel Grid.Row="1" Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Style="{StaticResource SampleReviewInput}">
                         <TextBlock Text="MODE" Style="{StaticResource SampleAxisLabel}" Margin="0,0,8,0" />
@@ -590,7 +599,7 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
                     <TextBlock x:Name="OffsetActionTitle" Text="OFFSET ACTION" Style="{StaticResource SampleHeading}" />
-                    <Grid Grid.Row="1" Margin="0,4,0,0">
+                    <Grid Grid.Row="1" Margin="0,4,0,0" Style="{StaticResource SampleReviewInput}">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />

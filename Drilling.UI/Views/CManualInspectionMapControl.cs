@@ -81,6 +81,7 @@ public sealed class CManualInspectionMapControl : Control
     private string _colorMode = "level";
     private string _layoutSignature = "";
     private bool _layoutDirty = true;
+    private bool _slotsMatchPoints;
     private bool _gesture;
     private bool _panning;
     private bool _additive;
@@ -235,21 +236,23 @@ public sealed class CManualInspectionMapControl : Control
         IEnumerable<string>? inspectionTargetKeys = null)
     {
         if (ContextMenu?.IsOpen == true) ContextMenu.IsOpen = false;
-        if (_locatedPointKey is not null && (_snapshot.RecipeId!=snapshot.RecipeId || _snapshot.RunId!=snapshot.RunId
-            || _snapshot.CoordinateSignature!=snapshot.CoordinateSignature)) ClearLocationBlink();
+        var workspaceChanged = _snapshot.RecipeId != snapshot.RecipeId || _snapshot.RunId != snapshot.RunId
+            || _snapshot.CoordinateSignature != snapshot.CoordinateSignature;
+        if (_locatedPointKey is not null && workspaceChanged) ClearLocationBlink();
         var hadHover = _hoverKey is not null;
         var colorChanged = _colorMode != colorMode || _snapshot.LevelMetric != snapshot.LevelMetric
             || !_snapshot.LevelBoundsUm.SequenceEqual(snapshot.LevelBoundsUm)
             || !_snapshot.LevelColors.SequenceEqual(snapshot.LevelColors);
-        if (_snapshot.RecipeId != snapshot.RecipeId || _snapshot.RunId != snapshot.RunId
-            || _snapshot.CoordinateSignature != snapshot.CoordinateSignature)
+        if (workspaceChanged)
         { _measurementBlinkTimer.Stop(); _measurementBlinkKeys.Clear(); }
         var samePoints = ReferenceEquals(_all, allScopedPoints) || _all.Count == allScopedPoints.Count
             && _all.Zip(allScopedPoints).All(pair => ReferenceEquals(pair.First, pair.Second));
-        var sameGeometry = samePoints || _all.Count == allScopedPoints.Count && _all.Zip(allScopedPoints).All(pair =>
+        var sameGeometry = !workspaceChanged && (samePoints || _all.Count == allScopedPoints.Count && _all.Zip(allScopedPoints).All(pair =>
             pair.First.Key == pair.Second.Key && pair.First.CellNo == pair.Second.CellNo && pair.First.HeadNo == pair.Second.HeadNo
-            && pair.First.Row == pair.Second.Row && pair.First.Column == pair.Second.Column && pair.First.BeamNo == pair.Second.BeamNo);
-        var nextVisibleKeys = ReferenceEquals(_visible, visiblePoints) ? _visibleKeys
+            && pair.First.Row == pair.Second.Row && pair.First.Column == pair.Second.Column && pair.First.BeamNo == pair.Second.BeamNo));
+        var nextVisibleKeys = ReferenceEquals(_visible, visiblePoints)
+            || samePoints && ReferenceEquals(_visible, _all) && ReferenceEquals(visiblePoints, allScopedPoints)
+            ? _visibleKeys
             : visiblePoints.Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
         var nextSelected = new HashSet<string>(selectedKeys, StringComparer.Ordinal);
         var nextInspectionTargets = inspectionTargetKeys is null
@@ -278,7 +281,8 @@ public sealed class CManualInspectionMapControl : Control
                 + string.Join("/", cell.BoundaryMm.Select(vertex => FormattableString.Invariant($"{vertex.Xmm:R},{vertex.Ymm:R}")))))
                 + FormattableString.Invariant($"|{snapshot.CellLayoutYDown}|{snapshot.GlassWidthMm:R}|{snapshot.GlassHeightMm:R}|{showCellOverview}|{preserveCellPlacement}|{arrangeHeadGroupsHorizontally}|{arrangeCellGroupsByRecipeLayout}|{fitCellGroupsToViewport}");
         }
-        var scopeIdentity = snapshot.RunId + "|" + scopeSignature + "|" + allScopedPoints.Count + "|" + layoutFingerprint;
+        var scopeIdentity = snapshot.RecipeId + "|" + snapshot.RunId + "|" + snapshot.CoordinateSignature
+            + "|" + scopeSignature + "|" + allScopedPoints.Count + "|" + layoutFingerprint;
         var scopeChanged = _layoutSignature != scopeIdentity;
         if (!sameGeometry || visibleChanged || _layoutSignature != scopeIdentity
             || !_publishingKeyboardSelection && (selectionChanged || _focusKey != focusKey))
@@ -300,7 +304,11 @@ public sealed class CManualInspectionMapControl : Control
         _fitCellGroupsToViewport = fitCellGroupsToViewport;
         _all = allScopedPoints;
         _visible = visiblePoints;
-        if (!samePoints) _pointByKey = allScopedPoints.ToDictionary(p => p.Key, StringComparer.Ordinal);
+        if (!samePoints)
+        {
+            _pointByKey = allScopedPoints.ToDictionary(p => p.Key, StringComparer.Ordinal);
+            _slotsMatchPoints = false;
+        }
         _visibleKeys = nextVisibleKeys;
         if (_locatedPointKey is {} located && (snapshot.CurrentPositionPointKey!=located || !_visibleKeys.Contains(located)))
             ClearLocationBlink();
@@ -380,6 +388,7 @@ public sealed class CManualInspectionMapControl : Control
     {
         if (!_layoutDirty) return;
         _layoutDirty = false;
+        _slotsMatchPoints = true;
         _slots.Clear(); _frames.Clear(); _cellHeaders.Clear(); _overviewPolygons.Clear(); _overviewFrames.Clear(); _glassBounds = Rect.Empty;
         _cellLabels.Clear(); _cellLabelLayoutKey = "";
         _hasRecipeLayout = false;
@@ -388,6 +397,7 @@ public sealed class CManualInspectionMapControl : Control
         var height = Math.Max(80, ActualHeight);
         _allCellsButton = ShowAllCellsButton && !_showCellOverview && (_snapshot.Points.Count > 0 || _snapshot.CellLayouts.Count > 0)
             ? new Rect(Math.Max(8, width - 93), 1, 82, 18) : Rect.Empty;
+        _slots.EnsureCapacity(_all.Count);
         var groups = _all.GroupBy(p => (p.CellNo, p.HeadNo))
             .OrderBy(g => g.Key.CellNo)
             // Head 0 is an unassigned diagnostic group, not a scanner located before H01.
@@ -594,6 +604,27 @@ public sealed class CManualInspectionMapControl : Control
             if (!allCells.IsEmpty) { allCellsPlaced = true; _allCellsButton = Rect.Empty; }
             var columnMap = columnKeys.Select((key, index) => (key, index)).ToDictionary(x => x.key, x => x.index);
             var rowMap = rowKeys.Select((key, index) => (key, index)).ToDictionary(x => x.key, x => x.index);
+            // Most recipe grids have one beam per location. Keep the original group order
+            // and avoid allocating and sorting hundreds of thousands of one-element groups.
+            // A repeated location still uses the full beam ordering and subdivision below.
+            var area = (long)columnKeys.Length * rowKeys.Length;
+            if (area <= 4L * group.Count() && area <= int.MaxValue)
+            {
+                var occupied = new bool[(int)area];
+                var start = _slots.Count;
+                var unique = true;
+                foreach (var point in group)
+                {
+                    var x = columnMap[point.Column];
+                    var y = rowMap[point.Row];
+                    var index = y * columnKeys.Length + x;
+                    if (occupied[index]) { unique = false; break; }
+                    occupied[index] = true;
+                    _slots.Add(new Slot(point, new Rect(gridX + x * tileWidth, gridY + y * tileHeight, tileWidth, tileHeight)));
+                }
+                if (unique) continue;
+                _slots.RemoveRange(start, _slots.Count - start);
+            }
             foreach (var bucket in group.GroupBy(p => (p.Row, p.Column)))
             {
                 var points = bucket.OrderBy(p => p.BeamNo).ThenBy(p => p.Key, StringComparer.Ordinal).ToArray();
@@ -793,7 +824,20 @@ public sealed class CManualInspectionMapControl : Control
         var viewport = new Rect(0, 0, ActualWidth, ActualHeight);
         var line = BorderBrush ?? Brushes.Gray;
         var accent = CManualInspectionDrawing.Resource(this, "AccentBrush", Brushes.SteelBlue);
-        var compactInspectionPen = new Pen(accent, .8);
+        // Reuse identical outlines within one frame. Giving thousands of individual WPF
+        // pens the same theme brush makes both drawing and releasing the frame expensive.
+        var outlinePens = new Dictionary<(Brush Brush, double Width), Pen>();
+        Pen OutlinePen(Brush brush, double width)
+        {
+            if (!outlinePens.TryGetValue((brush, width), out var pen))
+            {
+                pen = new Pen(brush, width);
+                if (brush.IsFrozen) pen.Freeze();
+                outlinePens.Add((brush, width), pen);
+            }
+            return pen;
+        }
+        var compactInspectionPen = OutlinePen(accent, .8);
         if (ShowMapDescription && _frames.Count > 0) CManualInspectionDrawing.Text(context, this,
             _hasRecipeLayout ? "전체 CELL · 레시피 실제 배치 / 타일은 논리 측정 격자 / 이동은 원래 계획 좌표 사용"
                 : _hasCompactCellLayout ? "선택 HEAD · 실제 CELL 행열 순서 / 빈 Glass 열은 압축 표시"
@@ -839,12 +883,15 @@ public sealed class CManualInspectionMapControl : Control
                 }
             }
         }
+        var allVisible = ReferenceEquals(_visible, _all);
+        Brush? lastFill = null;
+        Brush textBrush = Brushes.Black;
         foreach (var slot in _slots)
         {
-            if (!_visibleKeys.Contains(slot.Point.Key)) continue;
+            if (!allVisible && !_visibleKeys.Contains(slot.Point.Key)) continue;
             var r = Screen(slot.Bounds);
             if (!r.IntersectsWith(viewport)) continue;
-            var p = _pointByKey.GetValueOrDefault(slot.Point.Key) ?? slot.Point;
+            var p = _slotsMatchPoints ? slot.Point : _pointByKey.GetValueOrDefault(slot.Point.Key) ?? slot.Point;
             // Most Recipe cells are axis aligned. Keep their 32k+ tile draws on the cheap rectangle
             // path; only genuinely rotated cells need per-slot polygon geometry and hit testing.
             var polygon = _overviewPolygons.TryGetValue(p.Key, out var sourcePolygon) && !AxisAligned(sourcePolygon)
@@ -857,7 +904,11 @@ public sealed class CManualInspectionMapControl : Control
             // gutter proportionally, so a large dataset still has a visibly filled heat-map area.
             var gap = Math.Min(1.5, minimum * .04);
             var tile = new Rect(r.Left + gap / 2, r.Top + gap / 2, Math.Max(.001, r.Width - gap), Math.Max(.001, r.Height - gap));
-            var textBrush = TileTextBrush(brush);
+            if (!ReferenceEquals(lastFill, brush))
+            {
+                textBrush = TileTextBrush(brush);
+                lastFill = brush;
+            }
             Point[]? filledPolygon = polygon is null ? null : InsetPolygon(polygon, gap / 2);
             if (filledPolygon is not null)
             { DrawPolygon(context, filledPolygon, brush, null); context.PushClip(PolygonGeometry(filledPolygon)); }
@@ -866,7 +917,7 @@ public sealed class CManualInspectionMapControl : Control
             {
                 if (minimum > 4)
                 {
-                    var inset = Math.Min(5, minimum * .2); var pen = new Pen(textBrush, minimum > 12 ? 1.1 : .6);
+                    var inset = Math.Min(5, minimum * .2); var pen = OutlinePen(textBrush, minimum > 12 ? 1.1 : .6);
                     context.DrawLine(pen, new(tile.Left + inset, tile.Top + inset), new(tile.Right - inset, tile.Bottom - inset));
                     context.DrawLine(pen, new(tile.Right - inset, tile.Top + inset), new(tile.Left + inset, tile.Bottom - inset));
                 }
@@ -890,13 +941,13 @@ public sealed class CManualInspectionMapControl : Control
                 else if (filledPolygon is not null)
                 {
                     var outlinePolygon = InsetPolygon(filledPolygon, outlineInset);
-                    DrawPolygon(context, outlinePolygon, null, new Pen(textBrush, outerThickness));
-                    DrawPolygon(context, outlinePolygon, null, new Pen(accent, accentThickness));
+                    DrawPolygon(context, outlinePolygon, null, OutlinePen(textBrush, outerThickness));
+                    DrawPolygon(context, outlinePolygon, null, OutlinePen(accent, accentThickness));
                 }
                 else
                 {
-                    context.DrawRectangle(null, new Pen(textBrush, outerThickness), outline);
-                    context.DrawRectangle(null, new Pen(accent, accentThickness), outline);
+                    context.DrawRectangle(null, OutlinePen(textBrush, outerThickness), outline);
+                    context.DrawRectangle(null, OutlinePen(accent, accentThickness), outline);
                 }
             }
             if (p.Key == _representative && minimum > 12)

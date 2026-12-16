@@ -11,18 +11,54 @@ namespace Drilling.UI.Popup;
 public partial class CShiftOffsetDialog : Window
 {
     private readonly Func<double, double, IReadOnlyList<ST_SHIFT_OFFSET_HEAD_ROW>> _headRowsProvider;
-    private readonly Func<double, double, string?> _validateApply;
+    private readonly Func<double, double, CancellationToken, Task<string?>> _validateApply;
+    private readonly CancellationTokenSource _lifetime = new();
     private readonly double? _range;
-    private bool _isLoading;
+    private readonly Func<bool, double, double, (double X, double Y)> _totalProvider;
+    private bool _isLoading = true;
+    private bool _ready;
     public CShiftOffsetDialog(
         string shiftOffsetX, 
         string shiftOffsetY, 
         Func<double, double, IReadOnlyList<ST_SHIFT_OFFSET_HEAD_ROW>> headRowsProvider, 
         Func<double, double, string?> validateApply,
         double? range
-    )
+    ) : this(shiftOffsetX, shiftOffsetY, headRowsProvider, (x, y, _) => Task.FromResult(validateApply(x, y)), range, null)
     {
+    }
+
+    public CShiftOffsetDialog(string shiftOffsetX, string shiftOffsetY,
+        Func<double, double, IReadOnlyList<ST_SHIFT_OFFSET_HEAD_ROW>> headRowsProvider,
+        Func<double, double, string?> validateApply, double? range, bool isRelative,
+        Func<bool, double, double, (double X, double Y)> totalProvider)
+        : this(shiftOffsetX, shiftOffsetY, headRowsProvider, (x, y, _) => Task.FromResult(validateApply(x, y)),
+            range, null, isRelative, totalProvider)
+    {
+    }
+
+    internal CShiftOffsetDialog(
+        string shiftOffsetX,
+        string shiftOffsetY,
+        Func<double, double, IReadOnlyList<ST_SHIFT_OFFSET_HEAD_ROW>> headRowsProvider,
+        Func<double, double, CancellationToken, Task<string?>> validateApply,
+        double? range,
+        Func<CancellationToken, Task>? loadOffsets)
+        : this(shiftOffsetX, shiftOffsetY, headRowsProvider, validateApply, range, loadOffsets, false, null)
+    {
+    }
+
+    internal CShiftOffsetDialog(string shiftOffsetX, string shiftOffsetY,
+        Func<double, double, IReadOnlyList<ST_SHIFT_OFFSET_HEAD_ROW>> headRowsProvider,
+        Func<double, double, CancellationToken, Task<string?>> validateApply,
+        double? range, Func<CancellationToken, Task>? loadOffsets, bool isRelative,
+        Func<bool, double, double, (double X, double Y)>? totalProvider)
+    {
+        _totalProvider = totalProvider ?? ((_, x, y) => (x, y));
+        _ready = loadOffsets is null;
         InitializeComponent();
+        RelModeRadio.IsEnabled = totalProvider is not null;
+        RelModeRadio.IsChecked = isRelative && RelModeRadio.IsEnabled;
+        AbsModeRadio.IsChecked = !isRelative || !RelModeRadio.IsEnabled;
         _headRowsProvider = headRowsProvider;
         _validateApply = validateApply;
         _range = range;
@@ -33,14 +69,52 @@ public partial class CShiftOffsetDialog : Window
         _isLoading = false;
         DataObject.AddPastingHandler(ShiftXTextBox, NumericTextBoxPasting);
         DataObject.AddPastingHandler(ShiftYTextBox, NumericTextBoxPasting);
-        Loaded += (_, _) =>
+        if (loadOffsets is not null)
         {
+            ApplyButton.IsEnabled = false;
+            ApplyButton.Content = "불러오는 중…";
+        }
+        Loaded += OnLoaded;
+        async void OnLoaded(object sender, RoutedEventArgs args)
+        {
+            Loaded -= OnLoaded;
+            if (_lifetime.IsCancellationRequested)
+                return;
             RefreshPreview();
             ShiftXTextBox.Focus();
             ShiftXTextBox.SelectAll();
-        };
+            if (loadOffsets is null)
+                return;
+
+            var token = _lifetime.Token;
+            try
+            {
+                await loadOffsets(token);
+                if (token.IsCancellationRequested)
+                    return;
+                ApplyButton.Content = "APPLY";
+                _ready = true;
+                RefreshPreview();
+            }
+            catch (Exception ex)
+            {
+                if (token.IsCancellationRequested)
+                    return;
+                CRecipeConfirmDialog.ShowWarning("Shift Offset 설정 실패", ex.Message, this);
+                if (!token.IsCancellationRequested)
+                    DialogResult = false;
+            }
+        }
     }
 
+    protected override void OnClosed(EventArgs e)
+    {
+        _lifetime.Cancel();
+        _lifetime.Dispose();
+        base.OnClosed(e);
+    }
+
+    public bool ResultIsRelative { get; private set; }
     public string ResultShiftOffsetX { get; private set; } = "0";
     public string ResultShiftOffsetY { get; private set; } = "0";
 
@@ -88,20 +162,67 @@ public partial class CShiftOffsetDialog : Window
         RefreshPreview();
     }
 
+    private void OnShiftModeChanged(object sender, RoutedEventArgs e) => RefreshPreview();
+
     private void RefreshPreview()
     {
-        if (!TryReadInputs(out var shiftX, out var shiftY, out var error))
+        if (_isLoading || ShiftXTextBox is null || ShiftYTextBox is null || AbsModeRadio is null ||
+            RelModeRadio is null || ApplyButton is null || ModeDescriptionText is null || StatusText is null ||
+            HeadRowsControl is null || PreviewCanvas is null || PreviewCaptionText is null) return;
+        var relative = RelModeRadio.IsChecked == true;
+        ModeDescriptionText.Text = relative
+            ? "REL 모드에서는 레시피의 마지막 가공 완료값에 입력값을 더합니다."
+                + (_range is null ? "" : " 입력값과 누적값 모두 허용 범위 안에 있어야 합니다.")
+            : "ABS 모드에서는 가공할 때마다 레시피 원점 기준으로 입력값을 적용합니다.";
+        if (!TryReadInputs(out var inputX, out var inputY, out var error) ||
+            !TryResolveTotal(relative, inputX, inputY, out var totalX, out var totalY, out error))
         {
-            StatusText.Text = error;
-            HeadRowsControl.ItemsSource = Array.Empty<ST_SHIFT_OFFSET_HEAD_ROW>();
-            DrawPreview(0.0, 0.0, isValid: false);
+            ShowPreviewError(error);
             return;
         }
+        try
+        {
+            HeadRowsControl.ItemsSource = _headRowsProvider(totalX, totalY);
+            DrawPreview(totalX, totalY, isValid: true);
+            StatusText.Text = $"{(relative ? "REL" : "ABS")} 입력  X {Format(inputX)} / Y {Format(inputY)} mm";
+            ApplyButton.IsEnabled = _ready;
+        }
+        catch (Exception errorValue)
+        {
+            ShowPreviewError($"Shift 미리보기 실패  {errorValue.Message}");
+        }
+    }
 
-        var rows = _headRowsProvider(shiftX, shiftY);
-        HeadRowsControl.ItemsSource = rows;
-        DrawPreview(shiftX, shiftY, isValid: true);
-        StatusText.Text = $"Design Shift X {Format(shiftX)} mm / Y {Format(shiftY)} mm";
+    private bool TryResolveTotal(bool relative, double inputX, double inputY, out double totalX, out double totalY, out string error)
+    {
+        totalX = totalY = 0.0;
+        error = "";
+        try
+        {
+            // @보호 [수동MOF] 계산 - root의 예정 total만 읽으며 설정/Apply/취소에서 누적값을 소비하지 않는다.
+            var total = _totalProvider(relative, inputX, inputY);
+            if (CManualMofShiftOffset.RangeError(total.X, total.Y, _range) is { } issue)
+            {
+                error = "다음 가공 적용값이 범위를 벗어났습니다.\n" + issue;
+                return false;
+            }
+            totalX = total.X; totalY = total.Y;
+            return true;
+        }
+        catch (Exception errorValue)
+        {
+            error = $"적용값 계산 실패  {errorValue.Message}";
+            return false;
+        }
+    }
+
+    private void ShowPreviewError(string error)
+    {
+        StatusText.Text = error;
+        ApplyButton.IsEnabled = false;
+        HeadRowsControl.ItemsSource = Array.Empty<ST_SHIFT_OFFSET_HEAD_ROW>();
+        PreviewCanvas.Children.Clear();
+        PreviewCaptionText.Text = "다음 가공 적용값을 확인해 주세요.";
     }
 
     private bool TryReadInputs(out double shiftX, out double shiftY, out string error)
@@ -194,7 +315,7 @@ public partial class CShiftOffsetDialog : Window
         AddLine(24, height - 26, 24, 24, gridBrush);
         AddText("Design X", width - 78, height - 22, textBrush);
         AddText("Design Y", 8, 28, textBrush);
-        PreviewCaptionText.Text = isValid ? $"Glass 기준 이동: X {Format(shiftX)} mm / Y {Format(shiftY)} mm" : "입력값을 확인하세요.";
+        PreviewCaptionText.Text = isValid ? $"다음 가공 적용값  X {Format(shiftX)} mm / Y {Format(shiftY)} mm" : "입력값을 확인하세요.";
     }
 
     private void AddPoint(double centerX, double centerY, double diameter, Brush fill, Brush stroke, double strokeThickness)
@@ -320,21 +441,57 @@ public partial class CShiftOffsetDialog : Window
         return unsigned.Length > 0;
     }
 
-    private void OnApplyClicked(object sender, RoutedEventArgs e)
+    private async void OnApplyClicked(object sender, RoutedEventArgs e)
     {
-        if (!TryReadInputs(out var shiftX, out var shiftY, out var error))
+        if (!ApplyButton.IsEnabled || _lifetime.IsCancellationRequested)
+            return;
+
+        var relative = RelModeRadio.IsChecked == true;
+        if (!TryReadInputs(out var shiftX, out var shiftY, out var error) ||
+            !TryResolveTotal(relative, shiftX, shiftY, out var totalX, out var totalY, out error))
         {
             MessageBox.Show(this, error, "입력값 오류", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
-        var validationMessage = _validateApply(shiftX, shiftY);
+        var token = _lifetime.Token;
+        _ready = false;
+        var allowRelative = RelModeRadio.IsEnabled;
+        AbsModeRadio.IsEnabled = RelModeRadio.IsEnabled = false;
+        ApplyButton.IsEnabled = ShiftXTextBox.IsEnabled = ShiftYTextBox.IsEnabled = false;
+        ApplyButton.Content = "검증 중…";
+        string? validationMessage;
+        try
+        {
+            validationMessage = await _validateApply(totalX, totalY, token);
+        }
+        catch (Exception ex)
+        {
+            if (token.IsCancellationRequested)
+                return;
+            validationMessage = string.IsNullOrWhiteSpace(ex.Message) ? "Shift Offset 설정 실패" : ex.Message;
+        }
+        finally
+        {
+            if (!token.IsCancellationRequested)
+            {
+                ApplyButton.Content = "APPLY";
+                _ready = true;
+                RelModeRadio.IsEnabled = allowRelative;
+                AbsModeRadio.IsEnabled = true;
+                ApplyButton.IsEnabled = ShiftXTextBox.IsEnabled = ShiftYTextBox.IsEnabled = true;
+            }
+        }
+
+        if (token.IsCancellationRequested)
+            return;
         if (!string.IsNullOrWhiteSpace(validationMessage))
         {
             MessageBox.Show(this, validationMessage, "Shift Offset 적용 불가", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
+        ResultIsRelative = relative;
         ResultShiftOffsetX = Format(shiftX);
         ResultShiftOffsetY = Format(shiftY);
         DialogResult = true;

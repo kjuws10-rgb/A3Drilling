@@ -925,43 +925,50 @@
                             Grid.Column="0"
                             Height="58"
                             Margin="0,8,0,0"
-                            Padding="10,6"
+                            Padding="10,2"
                             VerticalAlignment="Bottom"
                             Background="{DynamicResource PanelAltBackgroundBrush}"
                             BorderBrush="{DynamicResource PanelBorderBrush}"
                             BorderThickness="1"
                             Visibility="{Binding CurrentScreen.Review.IsRunStageStatusVisible, Converter={StaticResource BooleanToVisibilityConverter}}">
                         <Grid>
+                            <Grid.Resources>
+                                <Style x:Key="AxisValue" TargetType="TextBlock">
+                                    <Setter Property="HorizontalAlignment" Value="Right" />
+                                    <Setter Property="VerticalAlignment" Value="Center" />
+                                    <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+                                    <Setter Property="FontSize" Value="13" />
+                                    <Setter Property="FontWeight" Value="Bold" />
+                                </Style>
+                                <Style x:Key="AxisHeading" TargetType="TextBlock" BasedOn="{StaticResource AxisValue}">
+                                    <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+                                    <Setter Property="FontSize" Value="10" />
+                                    <Setter Property="FontWeight" Value="SemiBold" />
+                                </Style>
+                            </Grid.Resources>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="16" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
-                            <StackPanel VerticalAlignment="Center">
-                                <TextBlock Text="STAGE Y POS (mm)" FontSize="9" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                <TextBlock Text="{Binding CurrentScreen.Review.Camera.StageY}" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" />
-                            </StackPanel>
-                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                <TextBlock Text="STAGE Y SPEED (mm/s)" FontSize="9" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                <TextBlock Text="{Binding CurrentScreen.Review.Camera.StageYSpeed}" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" />
-                            </StackPanel>
-                            <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                                <TextBlock Text="REVIEW X POS (mm)" FontSize="9" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                <TextBlock Text="{Binding CurrentScreen.Review.Camera.ReviewX}" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" />
-                            </StackPanel>
-                            <StackPanel Grid.Column="3" VerticalAlignment="Center">
-                                <TextBlock Text="REVIEW X SPEED (mm/s)" FontSize="9" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                <TextBlock Text="{Binding CurrentScreen.Review.Camera.ReviewXSpeed}" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" />
-                            </StackPanel>
-                            <TextBlock Grid.Column="4"
-                                       Text="{Binding CurrentScreen.Review.Camera.Mode}"
-                                       Margin="8,0,0,0"
-                                       VerticalAlignment="Center"
-                                       FontSize="9"
-                                       FontWeight="SemiBold"
-                                       Foreground="{DynamicResource TextSecondaryBrush}" />
+                            <TextBlock Text="{Binding CurrentScreen.Review.Camera.Mode}" Style="{StaticResource AxisHeading}" HorizontalAlignment="Left" />
+                            <TextBlock Grid.Column="1" Text="APOS (mm)" Style="{StaticResource AxisHeading}" />
+                            <TextBlock Grid.Column="2" Text="FPOS (mm)" Style="{StaticResource AxisHeading}" />
+                            <TextBlock Grid.Column="3" Text="SPEED (mm/s)" Style="{StaticResource AxisHeading}" />
+                            <TextBlock Grid.Row="1" Text="STAGE Y" Style="{StaticResource AxisHeading}" HorizontalAlignment="Left" />
+                            <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding CurrentScreen.Review.Camera.StageY}" Style="{StaticResource AxisValue}" />
+                            <TextBlock Grid.Row="1" Grid.Column="2" Text="{Binding CurrentScreen.Review.Camera.StageYF}" Style="{StaticResource AxisValue}" />
+                            <TextBlock Grid.Row="1" Grid.Column="3" Text="{Binding CurrentScreen.Review.Camera.StageYSpeed}" Style="{StaticResource AxisValue}" />
+                            <TextBlock Grid.Row="2" Text="REVIEW X" Style="{StaticResource AxisHeading}" HorizontalAlignment="Left" />
+                            <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding CurrentScreen.Review.Camera.ReviewX}" Style="{StaticResource AxisValue}" />
+                            <TextBlock Grid.Row="2" Grid.Column="2" Text="{Binding CurrentScreen.Review.Camera.ReviewXF}" Style="{StaticResource AxisValue}" />
+                            <TextBlock Grid.Row="2" Grid.Column="3" Text="{Binding CurrentScreen.Review.Camera.ReviewXSpeed}" Style="{StaticResource AxisValue}" />
                         </Grid>
                     </Border>
 

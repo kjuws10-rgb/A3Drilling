@@ -38,9 +38,12 @@ public sealed class CReviewOffsetDisplaySnapshot
     public static CReviewOffsetDisplaySnapshot Create(string recipeId, ST_REVIEW_OFFSET_FILE_DATA file)
     {
         var revision = GetRevisionIdentity(recipeId, file);
-        var rows = CReviewOffsetData.ValidateRows(file.Rows, string.IsNullOrEmpty(file.FilePath) ? file.FileName : file.FilePath);
-        return new(recipeId.Trim(), revision, file with { Rows = Array.AsReadOnly(rows) });
+        var rows = CReviewOffsetData.FreezeRows(file.Rows, string.IsNullOrEmpty(file.FilePath) ? file.FileName : file.FilePath);
+        return new(recipeId.Trim(), revision, file with { Rows = rows });
     }
+
+    public IReadOnlyDictionary<string, string> ApplyForDisplay(IReadOnlyDictionary<string, string> parameters) =>
+        CReviewOffsetData.WithOffsets(parameters, _file);
 
     public Dictionary<string, string> ApplyToCopy(IReadOnlyDictionary<string, string> parameters)
     {

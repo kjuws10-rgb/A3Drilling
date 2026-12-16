@@ -94,11 +94,12 @@ public sealed class CManualInspectionWorkspace
             throw new InvalidOperationException("같은 Run의 미완료 측정을 재로드로 지울 수 없습니다. 잔여 측정을 완료하거나 새 Run을 여세요.");
         var data = points.ToArray();
         if (data.Length == 0) throw new InvalidOperationException("작업공간에 표시할 위치가 없습니다.");
-        if (data.Select(p => p.Key).Distinct(StringComparer.Ordinal).Count() != data.Length)
-            throw new InvalidOperationException("측정 위치 Key가 중복됐습니다.");
-        var dataKeys=data.Select(p=>p.Key).ToHashSet(StringComparer.Ordinal);
-        var values = new Dictionary<string, ST_MANUAL_OFFSET>(StringComparer.Ordinal);
-        var offsetGroups = new Dictionary<string, ST_MANUAL_OFFSET>(StringComparer.Ordinal);
+        var dataKeys = new HashSet<string>(data.Length, StringComparer.Ordinal);
+        foreach (var point in data)
+            if (!dataKeys.Add(point.Key))
+                throw new InvalidOperationException("측정 위치 Key가 중복됐습니다.");
+        var values = new Dictionary<string, ST_MANUAL_OFFSET>(data.Length, StringComparer.Ordinal);
+        var offsetGroups = new Dictionary<(int Cell, int Shot), ST_MANUAL_OFFSET>(data.Length);
         foreach (var point in data)
         {
             ValidatePoint(point);
@@ -115,15 +116,16 @@ public sealed class CManualInspectionWorkspace
             if (!value.IsFinite) throw new InvalidOperationException($"{point.Key}: 현재 보정값이 유효한 숫자가 아닙니다.");
             if (point.IsMeasurementOffsetInitialized && value != ST_MANUAL_OFFSET.Zero)
                 throw new InvalidOperationException($"{point.Key}: 초기화 표시는 0 보정값에만 사용할 수 있습니다.");
-            if (offsetGroups.TryGetValue(point.OffsetKey, out var previous) && !Equal(previous, value))
+            var offsetKey = (point.CellNo, point.ShotNo);
+            if (offsetGroups.TryGetValue(offsetKey, out var previous) && !Equal(previous, value))
                 throw new InvalidOperationException($"{point.OffsetKey}: 같은 Cell/Shot의 Beam별 현재 보정값이 서로 다릅니다.");
-            offsetGroups[point.OffsetKey] = value; values.Add(point.Key, value);
+            offsetGroups[offsetKey] = value; values.Add(point.Key, value);
         }
         var initializedKeys=activeInitializedOffsetKeys?.ToArray()
             ?? data.Where(point=>point.IsMeasurementOffsetInitialized).Select(point=>point.OffsetKey).Distinct(StringComparer.Ordinal).ToArray();
-        ValidateInitializedKeys(initializedKeys,data.ToDictionary(point=>point.Key,StringComparer.Ordinal),values,"현재 파일");
-        _points.Clear(); foreach (var point in data) _points.Add(point.Key, point);
-        _activeSnapshot=null; _active.Clear(); foreach (var pair in values) _active.Add(pair.Key, pair.Value);
+        ValidateInitializedKeys(initializedKeys,data,values,"현재 파일");
+        _points.Clear(); _points.EnsureCapacity(data.Length); foreach (var point in data) _points.Add(point.Key, point);
+        _activeSnapshot=null; _active.Clear(); _active.EnsureCapacity(values.Count); foreach (var pair in values) _active.Add(pair.Key, pair.Value);
         if (!sameRun) { _appliedMeasurements.Clear(); _consumedMeasurementHistory.Clear(); _appliedCandidates.Clear(); }
         Context = context; Limits = limits; _fieldEvaluator = fieldEvaluator;
         Candidate = null; Operation = null; _copyUndo = null; _offsetEditPreviousCandidate = null;
@@ -156,7 +158,7 @@ public sealed class CManualInspectionWorkspace
             throw new InvalidOperationException("현재 모델·회차·좌표·활성 보정 기준을 다시 연결해야 합니다.");
         if(activeInitializedOffsetKeys is not null)
         {
-            ValidateInitializedKeys(activeInitializedOffsetKeys.ToArray(),_points,_active,"현재 파일");
+            ValidateInitializedKeys(activeInitializedOffsetKeys.ToArray(),_points.Values,_active,"현재 파일");
             if(!activeInitializedOffsetKeys.SetEquals(ActiveInitializedOffsetKeys))
                 throw new InvalidOperationException("현재 파일의 초기화 상태가 작업 기준과 다릅니다. 현재 모델을 다시 불러오세요.");
         }
@@ -1145,7 +1147,7 @@ public sealed class CManualInspectionWorkspace
         var actual = VerifyWrittenValues(actualValuesByPointKey ?? snapshot.ValuesByPointKey, snapshot.ValuesByPointKey, snapshot.Rows,
             snapshot.IsOffsetReplacement && snapshot.IsMeasurementOffsetInitialization,measurementReplacement:snapshot.IsMeasurementReplacement,
             scopedReplacement:snapshot.ReplacementCellNo.HasValue);
-        ValidateInitializedKeys(snapshot.InitializedOffsetKeys, _points, actual, "저장 스냅샷");
+        ValidateInitializedKeys(snapshot.InitializedOffsetKeys, _points.Values, actual, "저장 스냅샷");
         _activeSnapshot=null; _active.Clear(); foreach (var pair in actual) _active.Add(pair.Key, pair.Value);
         // Driving and companion tokens were reserved together. Commit never rebuilds the opaque set
         // after file I/O, and a failed write never updates this ledger.
@@ -1267,7 +1269,7 @@ public sealed class CManualInspectionWorkspace
         var restoreTarget=_offsetTimeline[snapshot.TargetHistoryIndex];
         var actual = VerifyWrittenValues(actualValuesByPointKey ?? snapshot.ValuesByPointKey, snapshot.ValuesByPointKey, null,
             restoringVerifiedRevision:IsVerifiedStoredRevision(restoreTarget));
-        ValidateInitializedKeys(snapshot.InitializedOffsetKeys, _points, actual, "원복 스냅샷");
+        ValidateInitializedKeys(snapshot.InitializedOffsetKeys, _points.Values, actual, "원복 스냅샷");
         var initialized = snapshot.InitializedOffsetKeys.ToHashSet(StringComparer.Ordinal);
         var currentInitialized=ActiveInitializedOffsetKeys.ToHashSet(StringComparer.Ordinal);
         var changedShots=_points.Values.Where(p=>!Equal(_active[p.Key],actual[p.Key])
@@ -1542,22 +1544,21 @@ public sealed class CManualInspectionWorkspace
         foreach (var point in session.Points.Where(point=>point.ProxySource is not null))
             try { ReferenceAncestors(point.Key, storedPoints); } catch (InvalidOperationException) { lineage=false; }
         var ids = new HashSet<string>(StringComparer.Ordinal);
+        // Only shots with multiple beams need a cross-check on each revision.
+        var siblings = FindSiblingBeams(geometry.Values);
         var previousRevisionId = "";
         foreach (var revision in session.Revisions)
         {
             if (string.IsNullOrWhiteSpace(revision.Id) || !ids.Add(revision.Id) || revision.ValuesByPointKey is null
                 || revision.ValuesByPointKey.Count != geometry.Count || revision.ValuesByPointKey.Any(pair => !geometry.ContainsKey(pair.Key) || !pair.Value.IsFinite))
                 throw new InvalidOperationException("세션의 보정 Revision 기록이 잘못됐습니다.");
-            ValidateInitializedKeys(revision.InitializedOffsetKeys, geometry, revision.ValuesByPointKey, "세션 Revision");
+            ValidateInitializedKeys(revision.InitializedOffsetKeys, geometry.Values, revision.ValuesByPointKey, "세션 Revision");
             if (revision.ParentId != previousRevisionId)
                 throw new InvalidOperationException("세션 Revision 부모가 없거나 순서/계보가 잘못됐습니다.");
             previousRevisionId = revision.Id;
-            foreach (var group in geometry.Values.GroupBy(point => point.OffsetKey))
-            {
-                var first = revision.ValuesByPointKey[group.First().Key];
-                if (group.Any(point => !Equal(first, revision.ValuesByPointKey[point.Key])))
+            foreach (var (firstKey, siblingKey) in siblings)
+                if (!Equal(revision.ValuesByPointKey[firstKey], revision.ValuesByPointKey[siblingKey]))
                     throw new InvalidOperationException("세션 Revision의 같은 Cell/Shot 보정값이 서로 다릅니다.");
-            }
         }
         var active = session.Revisions.LastOrDefault(revision => revision.Id == expectedContext.RevisionId);
         if (active is null || previousRevisionId != expectedContext.RevisionId || active.ValuesByPointKey.Any(pair => !Equal(pair.Value, actualBaseValuesByPointKey[pair.Key])))
@@ -1570,7 +1571,7 @@ public sealed class CManualInspectionWorkspace
             throw new InvalidOperationException("이전 작업에 현재 파일의 초기화 상태가 없습니다. 현재 모델 기준으로 다시 연결하세요.");
         if(expectedActiveInitializedOffsetKeys is not null)
         {
-            ValidateInitializedKeys(expectedActiveInitializedOffsetKeys.ToArray(),geometry,actualBaseValuesByPointKey,"현재 파일");
+            ValidateInitializedKeys(expectedActiveInitializedOffsetKeys.ToArray(),geometry.Values,actualBaseValuesByPointKey,"현재 파일");
             if(!expectedActiveInitializedOffsetKeys.SetEquals(active.InitializedOffsetKeys))
                 throw new InvalidOperationException("세션의 초기화 상태가 현재 활성 파일과 다릅니다. 현재 모델 기준으로 다시 연결하세요.");
         }
@@ -1969,15 +1970,43 @@ public sealed class CManualInspectionWorkspace
         if (!new[] { limits.MaxDeltaUm, limits.MaxTotalUm, limits.FieldWidthMm }.All(value => double.IsFinite(value) && value > 0))
             throw new InvalidOperationException("증감/누적/Field 한계는 0보다 큰 유한한 값이어야 합니다.");
     }
-    private static void ValidateInitializedKeys(IReadOnlyList<string>? keys, IReadOnlyDictionary<string, ST_MANUAL_POINT> geometry,
+    private static List<(string First, string Sibling)> FindSiblingBeams(IReadOnlyCollection<ST_MANUAL_POINT> points)
+    {
+        var first = new Dictionary<(int Cell, int Shot), string>(points.Count);
+        var siblings = new List<(string, string)>();
+        foreach (var point in points)
+        {
+            var key = (point.CellNo, point.ShotNo);
+            if (!first.TryAdd(key, point.Key))
+                siblings.Add((first[key], point.Key));
+        }
+        return siblings;
+    }
+
+    private static void ValidateInitializedKeys(IReadOnlyList<string>? keys, IEnumerable<ST_MANUAL_POINT> points,
         IReadOnlyDictionary<string, ST_MANUAL_OFFSET> values, string subject)
     {
-        if (keys is null || keys.Any(string.IsNullOrWhiteSpace) || keys.Distinct(StringComparer.Ordinal).Count() != keys.Count)
-            throw new InvalidOperationException($"{subject}: 초기화 상태 배열이 없거나 중복됐습니다.");
-        var known = geometry.Values.GroupBy(point => point.OffsetKey).ToDictionary(group => group.Key, StringComparer.Ordinal);
+        if (keys is null) throw new InvalidOperationException($"{subject}: 초기화 상태 배열이 없거나 중복됐습니다.");
+        if (keys.Count == 0) return;
+        var matched = new Dictionary<string, bool>(keys.Count, StringComparer.Ordinal);
         foreach (var key in keys)
-            if (!known.TryGetValue(key, out var points) || points.Any(point => !values.TryGetValue(point.Key, out var value) || value != ST_MANUAL_OFFSET.Zero))
+            if (string.IsNullOrWhiteSpace(key) || !matched.TryAdd(key, false))
+                throw new InvalidOperationException($"{subject}: 초기화 상태 배열이 없거나 중복됐습니다.");
+
+        int remaining = keys.Count;
+        foreach (var point in points)
+        {
+            var key = point.OffsetKey;
+            if (!matched.TryGetValue(key, out bool seen)) continue;
+            // An initialized shot must exist and every beam must have zero offset.
+            if (!values.TryGetValue(point.Key, out var value) || value != ST_MANUAL_OFFSET.Zero)
                 throw new InvalidOperationException($"{subject}: 초기화 상태는 현재 모델의 0 보정 Shot에만 사용할 수 있습니다.");
+            if (seen) continue;
+            matched[key] = true;
+            remaining--;
+        }
+        if (remaining != 0)
+            throw new InvalidOperationException($"{subject}: 초기화 상태는 현재 모델의 0 보정 Shot에만 사용할 수 있습니다.");
     }
     private static void ValidateSessionCandidate(ST_MANUAL_CANDIDATE candidate, IReadOnlyDictionary<string, ST_MANUAL_POINT> geometry,
         ST_MANUAL_CONTEXT context, IReadOnlySet<string> revisionIds, bool archived = false)
@@ -2015,7 +2044,7 @@ public sealed class CManualInspectionWorkspace
         if(candidate.IsMeasurementReplacement&&candidate.IsOffsetReplacement
             ||candidate.ReplacementCellNo is int cell&&(cell<=0||!candidate.IsOffsetReplacement||!geometry.Values.Any(p=>p.CellNo==cell)))
             throw new InvalidOperationException("세션 후보의 측정 교체 정책 또는 Cell 범위가 잘못됐습니다.");
-        ValidateInitializedKeys(candidate.InitializedOffsetKeys, geometry, values, "세션 후보");
+        ValidateInitializedKeys(candidate.InitializedOffsetKeys, geometry.Values, values, "세션 후보");
         if (initialization.Any(key => geometry.Values.Where(point => point.OffsetKey == key).Any(point => !values.TryGetValue(point.Key, out var value) || value != ST_MANUAL_OFFSET.Zero)))
             throw new InvalidOperationException("세션 초기화 후보는 해당 Shot을 모두 0으로 설정해야 합니다.");
     }

@@ -101,6 +101,9 @@ namespace Drilling.UI
         private string _selectedMonitorTab = "PRODUCT";
         private string _shiftOffsetX = "0";
         private string _shiftOffsetY = "0";
+        private bool _isShiftOffsetDialogOpen;
+        private bool _isShiftOffsetRelative;
+        private readonly CManualShiftOffsetState _manualShiftOffsets = new();
         private EN_SYSTEM_MODE _operationMode = EN_SYSTEM_MODE.Manual;
         private EN_AUTO_CYCLE_STATE _autoCycleState = EN_AUTO_CYCLE_STATE.Ready;
         private bool _isAutoSequenceInitializing;
@@ -151,6 +154,17 @@ namespace Drilling.UI
             CProductManager productManager, 
             CReviewManager reviewManager, 
             CAutomationScriptFileBase automationScriptFile
+        ) : this(manager, stationManager, interfaceManager, motionManager, alarmManager, interLockManager,
+            manualScanFile, recipeManager, settingManager, productManager, reviewManager, automationScriptFile, null)
+        {
+        }
+
+        internal CRootView(
+            CManager manager, CStationManager stationManager, CInterfaceManager interfaceManager,
+            CMotionManager motionManager, CAlarmManager alarmManager, CInterLockManager interLockManager,
+            CManualScanFileBase manualScanFile, CRecipeManager recipeManager, CSettingManager settingManager,
+            CProductManager productManager, CReviewManager reviewManager, CAutomationScriptFileBase automationScriptFile,
+            CStartupProgress? startup
         )
         {
             _manager = manager;
@@ -259,7 +273,8 @@ namespace Drilling.UI
             _alarmManager.CurrentChanged += OnCurrentAlarmsChanged;
             OnCurrentAlarmsChanged();
             StartClock();
-            _initialProcessModelTask = InitializeProcessModel(_initialProcessModelCts.Token);
+            startup?.Complete(EN_STARTUP_STAGE.Menus);
+            _initialProcessModelTask = InitializeProcessModel(_initialProcessModelCts.Token, startup);
         }
 #endregion
 
@@ -492,7 +507,9 @@ namespace Drilling.UI
 
             set
             {
+                if (!CanEditManualShiftOffset) return;
                 SetProperty(ref _shiftOffsetX, NormalizeShiftOffsetText(value));
+                NotifyManualShiftOffset();
             }
         }
 
@@ -505,8 +522,38 @@ namespace Drilling.UI
 
             set
             {
+                if (!CanEditManualShiftOffset) return;
                 SetProperty(ref _shiftOffsetY, NormalizeShiftOffsetText(value));
+                NotifyManualShiftOffset();
             }
+        }
+
+        public string ShiftOffsetModeText => _isShiftOffsetRelative ? "REL" : "ABS";
+        public string ShiftOffsetNextText
+        {
+            get
+            {
+                try
+                {
+                    var next = PreviewManualShiftOffset(_selectedRecipeId, _isShiftOffsetRelative, ReadShiftOffsetValue(ShiftOffsetX), ReadShiftOffsetValue(ShiftOffsetY));
+                    return $"다음 적용값  X {next.TotalX:+0.######;-0.######;0} / Y {next.TotalY:+0.######;-0.######;0} mm";
+                }
+                catch (Exception error) when (error is ArgumentException or InvalidOperationException or OverflowException)
+                { return "다음 적용값을 확인해 주세요."; }
+            }
+        }
+        public bool CanEditManualShiftOffset => !_manualShiftOffsets.IsPending && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready
+            && _stationManager.ManualMofStatus is { IsRunning: false, RequiresStop: false };
+
+        private void NotifyManualShiftOffset()
+        {
+            OnPropertyChanged(nameof(ShiftOffsetModeText));
+            OnPropertyChanged(nameof(ShiftOffsetNextText));
+            // The map follows the next request, even if the completed run ended with a late warning.
+            if (!_isShiftOffsetDialogOpen && !_manualShiftOffsets.IsPending && CurrentScreen.Manual is { } manual)
+                manual.MofPreview.SetShiftOffset(ReadShiftOffset());
+            OnPropertyChanged(nameof(CanEditManualShiftOffset));
+            StartCommand?.NotifyCanExecuteChanged();
         }
 
         public bool IsManualShiftOffsetVisible
@@ -535,7 +582,7 @@ namespace Drilling.UI
 
         private bool CanStartAutoCycle()
         {
-            return !_isAutoSequenceInitializing && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && IsManualStartEligible();
+            return !_isAutoSequenceInitializing && !_isShiftOffsetDialogOpen && !_manualShiftOffsets.IsPending && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && IsManualStartEligible();
         }
 
         private bool CanStopAutoCycle()
@@ -631,6 +678,8 @@ namespace Drilling.UI
         {
             CurrentScreen = _screenCache.TryGetValue(menu.Menu, out var cached)
                 ? cached
+                : menu.Menu == EN_MENU.Correction && _menus[menu.Menu] is CMenuCorrection { IsReviewCorrectionTab: true, SelectedReviewTabIndex: 2 }
+                ? new CScreenViewModel(menu.Menu, menu.Name, "검사 데이터 불러오는 중...", [], [])
                 : CreateLoadingScreen(menu.Menu, menu.Name);
         }
 
@@ -1621,11 +1670,13 @@ namespace Drilling.UI
             return[new("SCRIPT", "Script Created", "ONLINE"), new("TASK", "Task Running", "SIM"), new("SIM", "Simulation PASS", "ONLINE"), new("MODE", "Auto Mode", "READY")];
         }
 
-        private async Task InitializeProcessModel(CancellationToken cancellationToken)
+        private async Task InitializeProcessModel(CancellationToken cancellationToken, CStartupProgress? startup)
         {
             try
             {
-                await PrepareInitialProcess(cancellationToken: cancellationToken);
+                await PrepareInitialProcess(cancellationToken: cancellationToken, startup: startup);
+                // @화면 [시작] Main 데이터가 준비되면 검사 이력 예열과 별개로 첫 화면을 표시한다.
+                startup?.MainPrepared.TrySetResult();
                 // Resolve the applied Recipe/Product first. Preloading while CreateMenus runs could
                 // capture the configured fallback Recipe instead of the one actually prepared.
                 // EnsureLoaded only reads the saved model; it neither measures nor applies offsets.
@@ -1640,20 +1691,23 @@ namespace Drilling.UI
                     }
                 }
             }
-            catch (OperationCanceledException)when (cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException canceled)when (cancellationToken.IsCancellationRequested)
             {
                 StatusMessage = "Initial process model preparation was canceled.";
+                startup?.MainPrepared.TrySetException(canceled);
             }
             catch (Exception ex)
             {
                 StatusMessage = $"Initial process model preparation failed: {ex.Message}";
-                if (ex is CReviewOffsetValidationException)
+                startup?.MainPrepared.TrySetException(ex);
+                if (startup is null && ex is CReviewOffsetValidationException)
                     Application.Current?.Dispatcher.BeginInvoke(new Action(() => CRecipeConfirmDialog.ShowWarning("Review Offset 확인", ex.Message)));
             }
         }
 
-        private async Task PrepareInitialProcess(bool applyShiftOffset = false, CancellationToken cancellationToken = default)
+        private async Task PrepareInitialProcess(bool applyShiftOffset = false, CancellationToken cancellationToken = default, ST_MANUAL_SHIFT_OFFSET_RUN? shiftRun = null, CStartupProgress? startup = null)
         {
+            startup?.Begin(EN_STARTUP_STAGE.Recipe, $"Recipe를 읽고 있습니다.  {_selectedRecipeId}");
             await _processPreparationGate.WaitAsync(cancellationToken);
             try
             {
@@ -1661,12 +1715,27 @@ namespace Drilling.UI
                 cancellationToken.ThrowIfCancellationRequested();
                 var selectedRecipe = FindSelectedRecipe(recipes);
                 var recipeId = selectedRecipe?.Id ?? (string.IsNullOrWhiteSpace(_selectedRecipeId) ? DefaultRecipeId : _selectedRecipeId);
-                _selectedRecipeId = recipeId;
+                if (startup is not null)
+                {
+                    string? warning = selectedRecipe is null ? $"저장된 Recipe가 없어 기본 데이터를 사용합니다. (설정값 {_selectedRecipeId})"
+                        : !recipeId.Equals(_selectedRecipeId, StringComparison.OrdinalIgnoreCase)
+                            ? $"설정된 Recipe({_selectedRecipeId})를 찾지 못해 {recipeId}을(를) 불러왔습니다." : null;
+                    startup.Complete(EN_STARTUP_STAGE.Recipe, warning ?? $"Recipe={recipeId}", warning is not null);
+                }
+                if (shiftRun is not null)
+                {
+                    if (selectedRecipe is null || !IsManualStartEligible()
+                        || !recipeId.Equals(shiftRun.RecipeId, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("확인 후 레시피 또는 운전 모드가 변경됐습니다. 다시 확인해 주세요.");
+                    ValidateManualShiftRange(selectedRecipe, shiftRun);
+                }
+                SetAppliedRecipeId(recipeId);
                 if (string.IsNullOrWhiteSpace(_viewRecipeId))
                 {
                     _viewRecipeId = recipeId;
                 }
 
+                startup?.Begin(EN_STARTUP_STAGE.Process, $"{recipeId}  ·  SHOT 좌표와 헤드 배정을 준비하고 있습니다.");
                 var preparedAt = DateTime.Now;
                 var processId = $"SCAN-{preparedAt:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}";
                 var activeProduct = _productManager.Current;
@@ -1674,13 +1743,26 @@ namespace Drilling.UI
                 var fallbackGlassId = $"{(IsSimulationEnvironment ? "SIM" : "DUMMY")}_{preparedAt:yyyyMMdd_HHmmssfff}";
                 var glassId = string.IsNullOrWhiteSpace(reusableProduct?.GlassId) ? fallbackGlassId : reusableProduct.GlassId;
                 var lotId = reusableProduct?.LotId?.Trim() ?? string.Empty;
-                var shiftOffset = applyShiftOffset && IsManualStartEligible() ? ReadShiftOffset() : (X: 0.0, Y: 0.0);
+                var shiftOffset = applyShiftOffset && IsManualStartEligible()
+                    ? shiftRun is not null ? (X: shiftRun.TotalX, Y: shiftRun.TotalY) : ReadShiftOffset()
+                    : (X: 0.0, Y: 0.0);
                 var parameters = CreateProcessParameters(selectedRecipe, glassId, lotId, shiftOffset.X, shiftOffset.Y);
-                _stationManager.PrepareProcess(processId, recipeId, glassId, lotId, parameters, cancellationToken);
+                if (shiftRun is not null)
+                    parameters[CManualShiftOffsetState.RunIdParameter] = shiftRun.RunId.ToString("N");
+                // Keep the UI dispatcher available while preparing the full glass and validating the CSV.
+                if (!applyShiftOffset)
+                    await Task.Run(() => _stationManager.PrepareProcess(processId, recipeId, glassId, lotId, parameters, cancellationToken),
+                        cancellationToken);
+                else
+                    _stationManager.PrepareProcess(processId, recipeId, glassId, lotId, parameters, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 StatusMessage = selectedRecipe is null ? "Process model prepared with fallback data." : $"Process model prepared from {recipeId}.csv.";
+                startup?.Complete(EN_STARTUP_STAGE.Process);
+                startup?.Begin(EN_STARTUP_STAGE.Main, "Main 화면과 헤드별 가공 정보를 구성하고 있습니다.");
                 await RefreshCurrentScreen();
                 cancellationToken.ThrowIfCancellationRequested();
+                if (startup is not null && CurrentScreen.MainOperating is null)
+                    throw new InvalidOperationException("Main 화면에 필요한 가공 정보를 불러오지 못했습니다.");
             }
             finally
             {
@@ -1717,7 +1799,7 @@ namespace Drilling.UI
             return recipes.FirstOrDefault(MatchesItem2) ?? recipes[0];
         }
 
-        private static IReadOnlyDictionary<string, string> CreateProcessParameters(ST_RECIPE_DEFINITION? recipe, string glassId, string lotId, double shiftOffsetX, double shiftOffsetY)
+        private static Dictionary<string, string> CreateProcessParameters(ST_RECIPE_DEFINITION? recipe, string glassId, string lotId, double shiftOffsetX, double shiftOffsetY)
         {
             bool HasRecipeParameterKey(global::Drilling.Common.Managers.ST_RECIPE_PARAMETER parameter)
             {
@@ -1744,6 +1826,7 @@ namespace Drilling.UI
             parameters["LotId"] = lotId;
             parameters[ShiftOffsetXKey] = shiftOffsetX.ToString("0.000000", CultureInfo.InvariantCulture);
             parameters[ShiftOffsetYKey] = shiftOffsetY.ToString("0.000000", CultureInfo.InvariantCulture);
+            parameters.Remove(CManualShiftOffsetState.RunIdParameter);
             parameters.TryAdd("DIAMETER", "0.350");
             parameters.TryAdd("HEAD_COUNT", "8");
             return parameters;
@@ -1751,44 +1834,125 @@ namespace Drilling.UI
 
         private (double X, double Y) ReadShiftOffset()
         {
-            return (ReadShiftOffsetValue(ShiftOffsetX), ReadShiftOffsetValue(ShiftOffsetY));
+            var next = PreviewManualShiftOffset(_selectedRecipeId, _isShiftOffsetRelative, ReadShiftOffsetValue(ShiftOffsetX), ReadShiftOffsetValue(ShiftOffsetY));
+            return (next.TotalX, next.TotalY);
         }
+
+        private ST_MANUAL_SHIFT_OFFSET_RUN PreviewManualShiftOffset(string recipeId, bool relative, double x, double y) =>
+            _manualShiftOffsets.Preview(string.IsNullOrWhiteSpace(recipeId) ? DefaultRecipeId : recipeId, relative, x, y);
+
+        private ST_MANUAL_SHIFT_OFFSET_RUN BeginManualShiftOffset(ST_RECIPE_DEFINITION recipe)
+        {
+            if (_isShiftOffsetDialogOpen || !IsManualStartEligible() || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready ||
+                !recipe.Id.Equals(_selectedRecipeId, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("수동 모드와 선택된 레시피를 확인해 주세요.");
+            var run = _manualShiftOffsets.Begin(recipe.Id, _isShiftOffsetRelative, ReadShiftOffsetValue(ShiftOffsetX), ReadShiftOffsetValue(ShiftOffsetY));
+            try
+            {
+                NotifyManualShiftOffset();
+                ValidateManualShiftRange(recipe, run);
+                return run;
+            }
+            catch { _manualShiftOffsets.Cancel(run); NotifyManualShiftOffset(); throw; }
+        }
+
+        private void ValidateManualShiftRange(ST_RECIPE_DEFINITION recipe, ST_MANUAL_SHIFT_OFFSET_RUN run)
+        {
+            if (!recipe.Id.Equals(run.RecipeId, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Shift를 확인한 레시피와 현재 레시피가 다릅니다.");
+            CManualMofShiftOffset.ValidateRequest(run, _manager.Setting().LoadSection(EN_SETTING_TAB.Option));
+        }
+
+        private void FinishManualShiftOffset(ST_MANUAL_SHIFT_OFFSET_RUN run, bool completed)
+        {
+            // Canonical completion wins over a late STOP, display error, or history-file I/O warning.
+            // Preview/APPLY, skipped PROCESS, cancelled confirmation and failed runs have no such proof.
+            var proof = _stationManager.LastCompletedManualMof;
+            if (proof?.ShiftRunId == run.RunId && proof.RecipeId.Equals(run.RecipeId, StringComparison.OrdinalIgnoreCase)
+                && proof.ShiftOffsetX == run.TotalX && proof.ShiftOffsetY == run.TotalY)
+                _manualShiftOffsets.Commit(run);
+            else
+                _manualShiftOffsets.Cancel(run);
+            NotifyManualShiftOffset();
+        }
+
+        private static string DescribeManualShiftOffset(ST_MANUAL_SHIFT_OFFSET_RUN run) =>
+            $"Shift 모드  {(run.IsRelative ? "REL (완료 시 누적)" : "ABS (원점 기준)")}\n" +
+            $"입력 X/Y  {run.InputX:G} / {run.InputY:G} mm\n" +
+            $"이전 가공 완료값 X/Y  {run.BaseX:G} / {run.BaseY:G} mm\n" +
+            $"이번 가공 적용값 X/Y  {run.TotalX:0.######} / {run.TotalY:0.######} mm\n";
 
         public async Task OpenShiftOffsetDialog(Window? owner)
         {
+            if (_isShiftOffsetDialogOpen || !CanEditManualShiftOffset)
+                return;
+
+            _isShiftOffsetDialogOpen = true;
             try
             {
-                var recipes = await _recipeManager.LoadRecipes();
+                var manual = CurrentScreen.Manual;
+                var recipeId = _selectedRecipeId;
+                bool IsCurrent() => CanEditManualShiftOffset && manual == CurrentScreen.Manual && recipeId == _selectedRecipeId;
+                var recipes = await Task.Run(() => _recipeManager.LoadRecipes());
+                if (!IsCurrent() || owner is { IsLoaded: false })
+                    return;
                 var selectedRecipe = FindSelectedRecipe(recipes);
+                if (selectedRecipe is null || !selectedRecipe.Id.Equals(recipeId, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("현재 선택한 레시피를 불러올 수 없습니다.");
                 var baseParameters = CreateShiftOffsetPreviewParameters(selectedRecipe);
+                ST_REVIEW_OFFSET_FILE_DATA? savedOffsets = null;
+
+                // @성능 [수동MOF] 입력 미리보기는 축 설정만 사용한다. 저장된 원본 검증은 팝업이 열린 뒤 한 번만 수행한다.
+                async Task LoadOffsets(CancellationToken token)
+                {
+                    if (selectedRecipe is not null && !string.IsNullOrWhiteSpace(selectedRecipe.Id))
+                        savedOffsets = await Task.Run(() => _manager.ReviewOffsetFile().LoadLatest(selectedRecipe.Id, token), token);
+                }
+
                 IReadOnlyList<ST_SHIFT_OFFSET_HEAD_ROW> BuildRows(double shiftOffsetX, double shiftOffsetY)
                 {
                     return BuildShiftOffsetHeadRows(baseParameters, shiftOffsetX, shiftOffsetY);
                 }
 
-                string? ValidateApply(double shiftOffsetX, double shiftOffsetY)
+                async Task<string?> ValidateApply(double shiftOffsetX, double shiftOffsetY, CancellationToken token)
                 {
-                    var heads = CurrentScreen.Manual?.SelectedManualHeadNos.ToHashSet() ?? [];
-                    return ValidateShiftOffsetApply(baseParameters, heads, shiftOffsetX, shiftOffsetY);
+                    var heads = manual?.SelectedManualHeadNos.ToHashSet() ?? [];
+                    var error = await Task.Run(() => ValidateShiftOffsetCore(baseParameters, heads, shiftOffsetX, shiftOffsetY, savedOffsets), token);
+                    token.ThrowIfCancellationRequested();
+                    if (!IsCurrent() || (manual is not null && !heads.SetEquals(manual.SelectedManualHeadNos)))
+                        return "레시피 또는 선택한 Head가 변경되었습니다. Shift Offset을 다시 확인해 주세요.";
+                    return error;
                 }
 
                 var range = CManualMofShiftOffset.ReadRange(baseParameters);
-                var dialog = new CShiftOffsetDialog(ShiftOffsetX, ShiftOffsetY, BuildRows, ValidateApply, range)
+                var dialog = new CShiftOffsetDialog(ShiftOffsetX, ShiftOffsetY, BuildRows, ValidateApply, range,
+                    LoadOffsets, _isShiftOffsetRelative, (relative, x, y) =>
+                    {
+                        var next = PreviewManualShiftOffset(recipeId, relative, x, y);
+                        return (next.TotalX, next.TotalY);
+                    })
                 {
                     Owner = owner
                 };
-                if (dialog.ShowDialog() != true)
+                if (dialog.ShowDialog() != true || !IsCurrent())
                 {
                     return;
                 }
 
+                _isShiftOffsetRelative = dialog.ResultIsRelative;
                 ShiftOffsetX = dialog.ResultShiftOffsetX;
                 ShiftOffsetY = dialog.ResultShiftOffsetY;
+                NotifyManualShiftOffset();
                 CurrentScreen.Manual?.MofPreview.SetShiftOffset(ReadShiftOffset());
             }
             catch (Exception ex)
             {
                 CRecipeConfirmDialog.ShowWarning("Shift Offset 설정 실패", ex.Message);
+            }
+            finally
+            {
+                _isShiftOffsetDialogOpen = false;
+                StartCommand?.NotifyCanExecuteChanged();
             }
         }
 
@@ -1822,14 +1986,8 @@ namespace Drilling.UI
                 }
             }
 
-            // Use the same saved Review overlay as Station preparation. Recipe/Setting may
-            // contain old per-Shot keys; none may survive when the active CSV changes or is empty.
+            // Ignore stale recipe/setting offsets even when the active CSV is empty.
             CReviewOffsetData.RemoveFromParameters(parameters);
-            if (recipe is not null && !string.IsNullOrWhiteSpace(recipe.Id))
-            {
-                var saved = _manager.ReviewOffsetFile().LoadLatest(recipe.Id).GetAwaiter().GetResult();
-                CReviewOffsetData.ApplyToParameters(parameters, saved);
-            }
             parameters.TryAdd("HEAD_COUNT", "8");
             return parameters;
         }
@@ -1863,6 +2021,10 @@ namespace Drilling.UI
 
         private static string? ValidateShiftOffsetApply(IReadOnlyDictionary<string, string> baseParameters,
             IReadOnlySet<int> selectedHeads, double shiftOffsetX, double shiftOffsetY)
+            => ValidateShiftOffsetCore(baseParameters, selectedHeads, shiftOffsetX, shiftOffsetY, null);
+
+        private static string? ValidateShiftOffsetCore(IReadOnlyDictionary<string, string> baseParameters,
+            IReadOnlySet<int> selectedHeads, double shiftOffsetX, double shiftOffsetY, ST_REVIEW_OFFSET_FILE_DATA? savedOffsets)
         {
             try
             {
@@ -1870,7 +2032,8 @@ namespace Drilling.UI
                 if (CManualMofShiftOffset.RangeError(shiftOffsetX, shiftOffsetY, range) is { } error)
                     return error;
                 var parameters = CreateShiftOffsetParameters(baseParameters, shiftOffsetX, shiftOffsetY);
-                _ = CShotCoordinatePlanBuilder.BuildManualMof(parameters, selectedHeads);
+                var inputs = savedOffsets is null ? parameters : CReviewOffsetData.WithOffsets(parameters, savedOffsets);
+                _ = CShotCoordinatePlanBuilder.BuildManualMof(inputs, selectedHeads);
                 return null;
             }
             catch (InvalidOperationException error)
@@ -1899,7 +2062,9 @@ namespace Drilling.UI
 
         private static double ReadShiftOffsetValue(string value)
         {
-            return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0.0;
+            if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) || !double.IsFinite(parsed))
+                throw new ArgumentException("Shift Offset must be a finite number (mm).");
+            return parsed;
         }
 
         private static string NormalizeShiftOffsetText(string? value)
@@ -1914,17 +2079,42 @@ namespace Drilling.UI
 
         private async Task StartCycle()
         {
+            ST_MANUAL_SHIFT_OFFSET_RUN? shiftRun = null;
+            try
+            {
+                if (!CanStartAutoCycle()) return;
+                if (!CheckHeavyAlarmForOperation("START") ||
+                    !CheckStageMotionOwnership((title, message) => CRecipeConfirmDialog.ShowWarning(title, message), "START")) return;
+                await WaitForInitialProcessModelPreparation(CancellationToken.None);
+                var recipe = FindSelectedRecipe(await _recipeManager.LoadRecipes());
+                if (recipe is null) throw new InvalidOperationException("현재 선택한 레시피를 불러올 수 없습니다.");
+                shiftRun = BeginManualShiftOffset(recipe);
+                await RunConfirmedCycle(shiftRun);
+            }
+            catch (Exception exception)
+            {
+                StatusMessage = $"Start failed: {exception.Message}";
+                CRecipeConfirmDialog.ShowWarning("공정 시작 불가", exception.Message);
+            }
+            finally
+            {
+                if (shiftRun is not null) FinishManualShiftOffset(shiftRun, false);
+            }
+        }
+
+        private async Task RunConfirmedCycle(ST_MANUAL_SHIFT_OFFSET_RUN shiftRun)
+        {
             if (!CheckHeavyAlarmForOperation("START"))
                 return;
             if (!CheckStageMotionOwnership((title, message) => CRecipeConfirmDialog.ShowWarning(title, message), "START"))
                 return;
             var recipeFileText = GetSelectedRecipeFileText();
-            var confirmShiftOffset = IsManualStartEligible() ? ReadShiftOffset() : (X: 0.0, Y: 0.0);
-            var confirmMessage = $"현재 레시피 : {recipeFileText}\n" + $"Shift Offset X : {confirmShiftOffset.X.ToString("0.###", CultureInfo.InvariantCulture)} mm\n" + $"Shift Offset Y : {confirmShiftOffset.Y.ToString("0.###", CultureInfo.InvariantCulture)} mm\n" + "Start 하시겠습니까?";
+            var confirmMessage = $"현재 레시피 : {recipeFileText}\n" + DescribeManualShiftOffset(shiftRun) + "Start 하시겠습니까?";
             if (!CRecipeConfirmDialog.ShowConfirmation("공정 시작", confirmMessage))
             {
                 return;
             }
+            if (!CheckHeavyAlarmForOperation("START")) return;
             if (!CheckStageMotionOwnership((title, message) => CRecipeConfirmDialog.ShowWarning(title, message), "START"))
                 return;
 
@@ -1949,7 +2139,7 @@ namespace Drilling.UI
             try
             {
                 await WaitForInitialProcessModelPreparation(cycleCts.Token);
-                await PrepareInitialProcess(applyShiftOffset: true, cancellationToken: cycleCts.Token);
+                await PrepareInitialProcess(applyShiftOffset: true, cancellationToken: cycleCts.Token, shiftRun: shiftRun);
                 if (!IsManualStartEligible())
                 {
                     StatusMessage = "Main START was canceled because AUTO mode was selected.";
@@ -1959,6 +2149,7 @@ namespace Drilling.UI
                     return;
 
                 cycleCts.Token.ThrowIfCancellationRequested();
+                if (!CheckHeavyAlarmForOperation("START")) return;
                 SetAutoCycleState(EN_AUTO_CYCLE_STATE.Running);
                 _stationManager.Start(cycleCts.Token);
                 var finalStatus = await WaitForStationCycleFinished(cycleCts.Token);
@@ -2164,6 +2355,7 @@ namespace Drilling.UI
             }
 
             _autoCycleState = state;
+            NotifyManualShiftOffset();
             RefreshOperationModeAccess();
             NotifyOperationCommandStates();
         }
@@ -2358,7 +2550,8 @@ namespace Drilling.UI
 
             void SetSelectedRecipeId(string value)
             {
-                _selectedRecipeId = NormalizeRecipeId(value);
+                SetAppliedRecipeId(NormalizeRecipeId(value));
+                NotifyManualShiftOffset();
             }
 
             string SelectViewRecipeId()
@@ -2539,7 +2732,9 @@ namespace Drilling.UI
                 SetManualStatusMessage, 
                 RefreshShellStatusItems, 
                 RefreshCurrentScreen, 
-                ReadShiftOffset
+                ReadShiftOffset,
+                BeginManualShiftOffset,
+                FinishManualShiftOffset
             ), 
                 new CMenuRecipe(
                 recipeManager, 
@@ -2585,7 +2780,9 @@ namespace Drilling.UI
                 RefreshShellStatusItems, 
                 RefreshCurrentScreen, 
                 CanExecuteMonitorWriteCommand, 
-                _manager.Log().LogDirectory
+                _manager.Log().LogDirectory,
+                powerConfigRoot: _manager.ConfigRoot,
+                onPowerLogWarning: CRecipeConfirmDialog.PostPowerLogWarning
             ), 
                 correctionMenu, 
                 new CMenuPm(interfaceManager, recipeManager, settingManager, _manager.Log(), SelectSelectedRecipeId, GetPMLockStatus)
@@ -2599,7 +2796,9 @@ namespace Drilling.UI
             reviewMenu.SampleReviewBlockReason = () => _operationMode != EN_SYSTEM_MODE.Manual
                 ? "MANUAL 모드에서만 검사할 수 있습니다."
                 : _pmLockStatus.IsLocked ? "PM 잠금을 해제한 후 검사하세요."
-                : correctionMenu.ManualInspection.IsBusy ? "Manual Inspection 작업이 진행 중입니다."
+                : correctionMenu.ManualInspection.BlocksNavigation ? "검사·이동 또는 보정 저장이 끝난 후 다시 시도해 주세요."
+                : correctionMenu.ManualInspection.IsRefreshingData ? "검사 데이터가 갱신 중입니다. 갱신된 내용을 확인한 후 다시 시도해 주세요."
+                : correctionMenu.ManualInspection.IsBusy ? "다른 작업이 끝난 후 다시 시도해 주세요."
                 : correctionMenu.DefaultOffset.IsBusy ? "Default Offset 작업이 진행 중입니다."
                 : TryGetManualOperationBlocker(out var blocker) ? blocker : null;
             correctionMenu.ManualInspectionBlockReason = () => _operationMode != EN_SYSTEM_MODE.Manual
@@ -2617,6 +2816,19 @@ namespace Drilling.UI
         private static CScreenViewModel CreateLoadingScreen(EN_MENU menu, string title)
         {
             return new CScreenViewModel(menu, title, "Loading screen state.", [], []);
+        }
+
+        private void SetAppliedRecipeId(string recipeId)
+        {
+            if (_selectedRecipeId.Equals(recipeId, StringComparison.OrdinalIgnoreCase)) return;
+            _selectedRecipeId = recipeId;
+
+            // @화면 [Recipe] VIEW 이동은 제외한다. SELECT 또는 활성 Recipe 이름 변경 시
+            // 이전 화면과 진행 중인 Build가 새 선택을 덮어쓰지 않도록 함께 무효화한다.
+            RestartScreenBuild();
+            _screenCache.Clear();
+            if (_menus.TryGetValue(EN_MENU.Correction, out var correction) && correction is CMenuCorrection menu)
+                menu.OnAppliedRecipeChanged();
         }
 
         private string GetHeaderRecipeId(ST_SYSTEM_STATUS status)
@@ -2656,7 +2868,7 @@ namespace Drilling.UI
 
         private static string NormalizeRecipeId(string value)
         {
-            return Path.GetFileNameWithoutExtension((value ?? "").Trim());
+            return CRecipeId.FromName(value);
         }
 
         private IReadOnlyList<ST_HEADER_STATUS_ITEM> CreateMonitorFooterStatusItems()
@@ -2867,6 +3079,14 @@ namespace Drilling.UI
             return false;
         }
 
+        internal void AttachStartupAlarm(Window main)
+        {
+            // @화면 [시작] Main이 표시되기 전에 발생한 알람도 Main 위에 유지하고 함께 닫는다.
+            if (_alarmPopup is not { Owner: null, IsVisible: true } popup) return;
+            popup.Owner = main;
+            if (popup.WindowState != WindowState.Minimized) popup.Activate();
+        }
+
         private void ShowAlarmPopup()
         {
             if (_alarmPopup is { } open)
@@ -3063,7 +3283,8 @@ namespace Drilling.UI
             {
                 if (run is not null) await run.DisposeAsync().ConfigureAwait(false);
                 var recipe = await _recipeManager.RefreshRecipe(_selectedRecipeId, token).ConfigureAwait(false) ?? throw new InvalidOperationException("선택된 Recipe가 없습니다.");
-                run = Drilling.File.PowerTable.CPowerTableFile.CreateRun(_manager, recipe, CPowerMeasureRun.AutoTargets(_manager.Setting()), automatic: true);
+                run = Drilling.File.PowerTable.CPowerTableFile.CreateRun(_manager, recipe, CPowerMeasureRun.AutoTargets(_manager.Setting()), automatic: true,
+                    onLogWarning: CRecipeConfirmDialog.PostPowerLogWarning);
                 await run.Prepare(token).ConfigureAwait(false);
             }, token => (run ?? throw new InvalidOperationException("TPM 준비가 필요합니다.")).Measure(token),
                token => (run ?? throw new InvalidOperationException("TPM 측정이 필요합니다.")).Save(token),

@@ -100,6 +100,7 @@ public partial class CMonitorView : UserControl
         }
 
         _monitorMenu?.HideAndLockMelsecWrite();
+        _monitorMenu?.LockTiltOperation();
         _monitorMenu = null;
     }
 
@@ -362,6 +363,13 @@ public partial class CMonitorView : UserControl
         }
     }
 
+    private void XpsOperationLockClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (GetMonitorMenu() is { IsMotor: true } monitor)
+            monitor.ToggleTiltLock(Window.GetWindow(this));
+    }
+
     private void OpenMotorOperationInput(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: ST_MONITOR_PARAMETER_ROW row } button)
@@ -370,7 +378,11 @@ public partial class CMonitorView : UserControl
         }
 
         e.Handled = true;
-        var dialog = new CValueInputDialog(row.Parameter, row.Value, EN_RECIPE_DATA_TYPE.Double, 0, 0)
+        var monitor = GetMonitorMenu();
+        if (monitor is { IsMotor: true, IsXpsOperationUnlocked: false })
+            return;
+        var max = monitor?.IsMotor == true ? monitor.XpsInputMaximum(row.Parameter) : 0.0;
+        var dialog = new CValueInputDialog(row.Parameter, row.Value, EN_RECIPE_DATA_TYPE.Double, 0, max)
         {
             Owner = Window.GetWindow(this)
         };

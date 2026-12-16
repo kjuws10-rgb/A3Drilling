@@ -939,6 +939,8 @@ public sealed class CReviewOffsetFile : CReviewOffsetFileBase
         return Load(recipeId, full, token);
     }
 
+    private static ST_REVIEW_OFFSET_FILE_DATA? _lastParsed;
+
     private static ST_REVIEW_OFFSET_FILE_DATA Load(string recipeId, string path, CancellationToken token)
     {
         try
@@ -947,38 +949,46 @@ public sealed class CReviewOffsetFile : CReviewOffsetFileBase
             // describe exactly the same file even if another program attempts an in-place edit.
             using var immutable = OpenStableRead(path);
             var contentSha256 = Digest(immutable);
-            CCsvParser.ValidateRequiredHeaders(
-                path,
-                "Review Offset",
-                RequiredHeaderGroups);
-
-            var lineNumbers = new List<int>();
-            var hasMeasurementState = CCsvParser.ReadHeaders(path)
-                .Any(header => string.Equals(header.Trim(), "MEASUREMENT_STATE", StringComparison.OrdinalIgnoreCase));
-            var sourceRows = CCsvParser.Read(path, lineNumbers);
-            var parsed = new ST_REVIEW_OFFSET_ROW[sourceRows.Count];
-            for (var index = 0; index < sourceRows.Count; index++)
-            {
-                token.ThrowIfCancellationRequested();
-                try { parsed[index] = ToOffsetRow(sourceRows[index], lineNumbers[index]); }
-                catch (InvalidDataException error)
-                {
-                    throw new CReviewOffsetValidationException(path, lineNumbers[index], error.Message);
-                }
-            }
-            var rows = CReviewOffsetData.ValidateRows(parsed, path, lineNumbers, token);
+            token.ThrowIfCancellationRequested();
             var fileInfo = new FileInfo(path);
             var savedAt = TryParseSavedAt(fileInfo.Name) ?? fileInfo.LastWriteTime;
-            // Freeze the legacy state-column fallback once, so an unrelated later save cannot
-            // move this row's reset boundary and hide measurements acquired in the meantime.
-            rows = rows.Select(row => row.IsMeasurementOffsetInitialized && !row.MeasurementInitializedAt.HasValue
-                ? row with { MeasurementInitializedAt = savedAt } : row).ToArray();
-            return new ST_REVIEW_OFFSET_FILE_DATA(
+            // Always verify persisted bytes, including when an editor has preserved the timestamp.
+            var cached = Volatile.Read(ref _lastParsed);
+            if (cached is not null && cached.FilePath == fileInfo.FullName && cached.RecipeId == recipeId &&
+                cached.SavedAt.EqualsExact(savedAt) && cached.ContentSha256 == contentSha256)
+                return cached;
+            var csv = new CCsvParser.CsvCursor(path, "Review Offset", RequiredHeaderGroups);
+            var columns = new OffsetColumns(csv);
+            var hasMeasurementState = columns.State >= 0;
+            var lineNumbers = new List<int>();
+            var parsed = new List<ST_REVIEW_OFFSET_ROW>();
+            CReviewOffsetValidationException? invalid = null;
+            while (csv.Read())
+            {
+                token.ThrowIfCancellationRequested();
+                // Parsing the complete CSV used to precede all row-level validation.
+                // Keep scanning for malformed quotes before reporting a bad field.
+                if (invalid is not null) continue;
+                try
+                {
+                    parsed.Add(ToOffsetRow(csv, columns, savedAt));
+                    lineNumbers.Add(csv.LineNumber);
+                }
+                catch (InvalidDataException error)
+                {
+                    invalid = new CReviewOffsetValidationException(path, csv.LineNumber, error.Message);
+                }
+            }
+            if (invalid is not null) throw invalid;
+            var rows = CReviewOffsetData.FreezeRows(parsed, path, lineNumbers, token);
+            var result = new ST_REVIEW_OFFSET_FILE_DATA(
                 recipeId,
                 fileInfo.FullName,
                 fileInfo.Name,
                 savedAt,
                 rows) { ContentSha256 = contentSha256, HasMeasurementStateMetadata = hasMeasurementState };
+            Volatile.Write(ref _lastParsed, result);
+            return result;
         }
         catch (InvalidDataException error) { throw new CReviewOffsetValidationException(path, 0, error.Message); }
     }
@@ -988,34 +998,41 @@ public sealed class CReviewOffsetFile : CReviewOffsetFileBase
         return Path.Combine(_recipeRoot, $"{SanitizeFileName(recipeId)}_reviewoffset");
     }
 
-    private static ST_REVIEW_OFFSET_ROW ToOffsetRow(
-        IReadOnlyDictionary<string, string> row,
-        int rowNo)
+    private sealed class OffsetColumns(CCsvParser.CsvCursor csv)
     {
-        var cellId = CCsvParser.ReadRequiredInt(
-            CCsvParser.Get(row, "CELLID"),
-            "Review Offset",
-            rowNo,
-            "CELLID");
-        var shotId = CCsvParser.RequireText(
-            row,
-            "Review Offset",
-            rowNo,
-            "SHOTID").Trim().ToUpperInvariant();
-        double Number(string name) => double.TryParse(CCsvParser.Get(row, name), NumberStyles.Float,
+        public readonly int Cell = csv.Column("CELLID");
+        public readonly int Shot = csv.Column("SHOTID");
+        public readonly int X = csv.Column("REVIEWOFFSETX");
+        public readonly int Y = csv.Column("REVIEWOFFSETY");
+        public readonly int Space = csv.Column("COORDINATE_SPACE");
+        public readonly int State = csv.Column("MEASUREMENT_STATE");
+        public readonly int InitializedAt = csv.Column("MEASUREMENT_INITIALIZED_AT");
+    }
+
+    private static ST_REVIEW_OFFSET_ROW ToOffsetRow(
+        CCsvParser.CsvCursor row, OffsetColumns columns, DateTimeOffset savedAt)
+    {
+        var rowNo = row.LineNumber;
+        var cellId = CCsvParser.ReadRequiredInt(row.Field(columns.Cell).ToString(), "Review Offset", rowNo, "CELLID");
+        var shotId = row.Field(columns.Shot).Trim().ToString().ToUpperInvariant();
+        if (shotId.Length == 0)
+            throw new InvalidDataException($"Review Offset validation failed. Row {rowNo} / SHOTID cannot be empty.");
+        static double Number(ReadOnlySpan<char> field, string name) => double.TryParse(field, NumberStyles.Float,
             CultureInfo.InvariantCulture, out var value) ? value
-            : throw new InvalidDataException($"{name} 값이 숫자가 아닙니다: '{CCsvParser.Get(row, name)}'.");
-        var offsetX = Number("REVIEWOFFSETX");
-        var offsetY = Number("REVIEWOFFSETY");
-        var space = CCsvParser.Get(row, "COORDINATE_SPACE").Trim().ToUpperInvariant();
+            : throw new InvalidDataException($"{name} 값이 숫자가 아닙니다: '{field.ToString()}'.");
+        var offsetX = Number(row.Field(columns.X), "REVIEWOFFSETX");
+        var offsetY = Number(row.Field(columns.Y), "REVIEWOFFSETY");
+        var spaceText = row.Field(columns.Space).Trim();
+        var space = spaceText switch { "SCANNER" => "SCANNER", "DESIGN" => "DESIGN", _ => spaceText.ToString().ToUpperInvariant() };
         if (space is not ("" or "SCANNER" or "DESIGN"))
             throw new InvalidDataException($"Review Offset row {rowNo}: invalid COORDINATE_SPACE {space}.");
-        var state = CCsvParser.Get(row, "MEASUREMENT_STATE").Trim().ToUpperInvariant();
+        var stateText = row.Field(columns.State).Trim();
+        var state = stateText switch { "MEASURED" => "MEASURED", "INITIALIZED" => "INITIALIZED", _ => stateText.ToString().ToUpperInvariant() };
         if (state is not ("" or "MEASURED" or "INITIALIZED"))
             throw new InvalidDataException($"Review Offset row {rowNo}: invalid MEASUREMENT_STATE {state}.");
         if (state == "INITIALIZED" && (offsetX != 0 || offsetY != 0))
             throw new InvalidDataException($"Review Offset row {rowNo}: 초기화된 측정 Offset은 X/Y 모두 0이어야 합니다.");
-        var initializedAtText = CCsvParser.Get(row, "MEASUREMENT_INITIALIZED_AT").Trim();
+        var initializedAtText = row.Field(columns.InitializedAt).Trim();
         DateTimeOffset? initializedAt = null;
         if (initializedAtText.Length > 0)
         {
@@ -1028,7 +1045,7 @@ public sealed class CReviewOffsetFile : CReviewOffsetFileBase
         {
             IsDesignCoordinate = space == "DESIGN",
             IsMeasurementOffsetInitialized = state == "INITIALIZED",
-            MeasurementInitializedAt = initializedAt
+            MeasurementInitializedAt = state == "INITIALIZED" ? initializedAt ?? savedAt : null
         };
     }
 
@@ -1067,7 +1084,7 @@ public sealed class CReviewOffsetFile : CReviewOffsetFileBase
 
     private static string NormalizeRecipeId(string value)
     {
-        return Path.GetFileNameWithoutExtension(value?.Trim() ?? "");
+        return CRecipeId.FromName(value);
     }
 
     private static string FormatDouble(double value)

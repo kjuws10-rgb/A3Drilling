@@ -384,7 +384,7 @@ namespace Drilling.Common.Review
                         return await CreateStoppedStatus(workingPlan, reviewProductId, "Review sequence stopped.");
                     }
 
-                    await MoveVisionX(currentPoint, waitForMoveCompletion: true, cancellationToken);
+                    await MoveVisionX(currentPoint, cancellationToken);
                     if (IsStopRequested)
                     {
                         SequenceState = EN_REVIEW_SEQUENCE_STATE.Stopped;
@@ -499,6 +499,39 @@ namespace Drilling.Common.Review
             return await RunRetryPoints(orderedPoints, "Review ready point retry completed.", progress, cancellationToken);
         }
 
+        // Keep only the latest assignment. Beam and Shift affect the review target, not head assignment.
+        // The lazy point list contains immutable, unmeasured points. Each run has a new plan and state.
+        private sealed record ReviewGeometry(string RecipeId, IReadOnlyDictionary<string, string> Parameters,
+            IReadOnlyDictionary<(int CellNo, int CellShotNo), int> Heads, IReadOnlyDictionary<string, string> Exclusions)
+        {
+            public bool Matches(string id, IReadOnlyDictionary<string, string> parameters)
+            {
+                if (RecipeId != id || Parameters.Count != parameters.Count) return false;
+                foreach (var pair in parameters)
+                    if (!Parameters.TryGetValue(pair.Key, out var previous) || previous != pair.Value) return false;
+                return true;
+            }
+        }
+
+        private sealed record ReviewTargets(ReviewGeometry Geometry, ST_RECIPE_PARAMETER[] RecipeParameters,
+            ST_ALIGN_KEY_MARGINS Margins, int Beam, double ShiftX, double ShiftY,
+            WeakReference<IReadOnlyList<ST_REVIEW_PLAN_POINT>> Points);
+        private ReviewGeometry? _geometry;
+        private ReviewTargets? _targets;
+
+        private ReviewGeometry GetReviewGeometry(string id, IReadOnlyDictionary<string, string> parameters)
+        {
+            var previous = Volatile.Read(ref _geometry);
+            if (previous?.Matches(id, parameters) == true) return previous;
+            var shots = CShotCoordinatePlanBuilder.Build(parameters).Shots;
+            var heads = new Dictionary<(int, int), int>(shots.Count);
+            foreach (var shot in shots) heads[(shot.CellNo, shot.CellShotNo)] = shot.HeadNo;
+            var next = new ReviewGeometry(id, parameters, heads, BuildReviewExcludedShots(parameters, shots));
+            // A post-distortion recipe can have two additional rows for each shot. Do not retain those.
+            Volatile.Write(ref _geometry, parameters.Count <= 16384 ? next : null);
+            return next;
+        }
+
         private ST_REVIEW_PLAN CreatePlanCore(
             ST_RECIPE_DEFINITION recipe,
             Func<ST_REVIEW_PLAN_POINT, bool> useSelector,
@@ -516,22 +549,30 @@ namespace Drilling.Common.Review
             var runtimeCoordinateParameters = BuildRuntimeCoordinateParameters(recipe);
             var alignKeyMargins = settingManager.GetAlignKeyMargins();
             var stageScanDirectionY = CShotCoordinatePlanBuilder.ReadDirection(runtimeCoordinateParameters, -1.0, "STAGE_SCAN_DIRECTION_Y");
-            var processCoordinatePlan = CShotCoordinatePlanBuilder.Build(runtimeCoordinateParameters);
-            var excludedShots = BuildReviewExcludedShots(runtimeCoordinateParameters, processCoordinatePlan.Shots);
-            var assignedHeadNos = processCoordinatePlan.Shots.GroupBy(shot => (shot.CellNo, shot.CellShotNo)).ToDictionary(group => group.Key, group => group.Last().HeadNo);
-            IReadOnlyList<ST_REVIEW_PLAN_POINT> points = BuildShotPoints(
-                recipe,
-                alignKeyMargins,
-                headCount,
-                cellCount,
-                coordinateSettings,
-                assignedHeadNos,
-                stageScanDirectionY,
-                selectedBeamNo,
-                selectAllAssignedPoints,
-                excludedShots,
-                shiftOffsetX,
-                shiftOffsetY);
+            var geometry = GetReviewGeometry(recipe.Id, runtimeCoordinateParameters);
+            var excludedShots = geometry.Exclusions;
+            var previous = Volatile.Read(ref _targets);
+            IReadOnlyList<ST_REVIEW_PLAN_POINT> points;
+            if (selectAllAssignedPoints && previous is not null && ReferenceEquals(previous.Geometry, geometry)
+                && previous.Margins == alignKeyMargins && previous.Beam == selectedBeamNo
+                && previous.ShiftX.Equals(shiftOffsetX) && previous.ShiftY.Equals(shiftOffsetY)
+                && previous.RecipeParameters.SequenceEqual(recipe.Parameters)
+                && previous.Points.TryGetTarget(out var unchanged))
+            {
+                points = unchanged;
+            }
+            else
+            {
+                points = BuildShotPoints(recipe, alignKeyMargins, headCount, cellCount, coordinateSettings, geometry.Heads,
+                    stageScanDirectionY, selectedBeamNo, selectAllAssignedPoints, excludedShots, shiftOffsetX, shiftOffsetY);
+                if (selectAllAssignedPoints)
+                {
+                    var next = recipe.Parameters.Count <= 16384 && ReferenceEquals(geometry, Volatile.Read(ref _geometry))
+                        ? new ReviewTargets(geometry, recipe.Parameters.ToArray(), alignKeyMargins, selectedBeamNo,
+                            shiftOffsetX, shiftOffsetY, new(points)) : null;
+                    Volatile.Write(ref _targets, next);
+                }
+            }
             if (!selectAllAssignedPoints)
             {
                 points = points.Select(point =>
@@ -576,7 +617,9 @@ namespace Drilling.Common.Review
 
         private IReadOnlyDictionary<string, string> BuildRuntimeCoordinateParameters(ST_RECIPE_DEFINITION recipe)
         {
-            var parameters = recipe.Parameters.Where(parameter => !string.IsNullOrWhiteSpace(parameter.Key)).GroupBy(parameter => parameter.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(group => group.Key, group => group.Last().Value, StringComparer.OrdinalIgnoreCase);
+            var parameters = new Dictionary<string, string>(recipe.Parameters.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var parameter in recipe.Parameters)
+                if (!string.IsNullOrWhiteSpace(parameter.Key)) parameters[parameter.Key] = parameter.Value;
             // @좌표 [리뷰검사] 조건합성 - 실제 가공처럼 Head USE, 중심, Scan Field의 Option/Motor Setting이 Recipe보다 우선한다.
             foreach (var tab in new[]
             {
@@ -1928,16 +1971,17 @@ namespace Drilling.Common.Review
             return Task.CompletedTask;
         }
 
-        private async Task MoveVisionX(ST_REVIEW_PLAN_POINT point, bool waitForMoveCompletion, CancellationToken cancellationToken)
+        private async Task MoveVisionX(ST_REVIEW_PLAN_POINT point, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (IsStopRequested)
                 throw new OperationCanceledException("Review Stop");
             var motion = _reviewStageMotion ?? throw new InvalidOperationException("Review Stage 이동이 준비되지 않았습니다.");
-            motion.MoveReviewX(point.ReviewTargetX, cancellationToken);
+            var move = motion.MoveReviewX(point.ReviewTargetX, cancellationToken);
             WriteReviewLog("MOVE", $"Stage move. X={FormatDouble(point.ReviewTargetX)}, Y={FormatDouble(point.ReviewTargetY)}");
-            if (waitForMoveCompletion)
-                await motion.WaitForArrival(point, cancellationToken);
+            // Move already handles cancellation. Keep its session alive until STOP cleanup finishes.
+            await move;
+            cancellationToken.ThrowIfCancellationRequested();
         }
 
         private async Task<ST_REVIEW_MEASURE_RESULT> MeasureVision(ST_REVIEW_PLAN_POINT point, CancellationToken cancellationToken)
@@ -2487,7 +2531,7 @@ namespace Drilling.Common.Review
                         return await CreateStoppedStatus(workingPlan, reviewProductId, "Review retry stopped.");
                     }
 
-                    await MoveVisionX(currentPoint, waitForMoveCompletion: true, cancellationToken);
+                    await MoveVisionX(currentPoint, cancellationToken);
                     if (IsStopRequested)
                     {
                         SequenceState = EN_REVIEW_SEQUENCE_STATE.Stopped;
@@ -2590,7 +2634,6 @@ namespace Drilling.Common.Review
             private readonly ST_REVIEW_MOTION_PARAMETERS _motion;
             private readonly double _stageSpeed;
             private double? _pendingY;
-            private Task _pending = Task.CompletedTask;
             public CReviewStageMotion(CStageReviewSequences.Session session, ST_REVIEW_MOTION_PARAMETERS motion, double stageSpeed)
             {
                 _session = session;
@@ -2599,11 +2642,11 @@ namespace Drilling.Common.Review
             }
 
             public void MoveStageY(double position) => _pendingY = position;
-            public void MoveReviewX(double position, CancellationToken token)
+            public Task MoveReviewX(double position, CancellationToken token)
             {
                 var y = _pendingY ?? _session.CurrentY;
                 _pendingY = null;
-                _pending = _session.Move(new(position, y, _motion.Speed, _stageSpeed, _motion.Acceleration), token);
+                return _session.Move(new(position, y, _motion.Speed, _stageSpeed, _motion.Acceleration), token);
             }
 
             public double ReviewXPosition => _session.CurrentX;
@@ -2612,7 +2655,6 @@ namespace Drilling.Common.Review
 
             public Task MoveAndWait(ST_REVIEW_PLAN_POINT point, CancellationToken token, bool reviewXOnly = false) => _session.Move(new(point.ReviewTargetX, point.ReviewTargetY, _motion.Speed, _stageSpeed, _motion.Acceleration, reviewXOnly ? EN_STAGE_MOVE_MODE.ReviewX : EN_STAGE_MOVE_MODE.XY), token);
             public Task VerifyArrival(ST_REVIEW_PLAN_POINT point, CancellationToken token) => _session.VerifyArrival(new(point.ReviewTargetX, point.ReviewTargetY, _motion.Speed, _stageSpeed, _motion.Acceleration), token);
-            public Task WaitForArrival(ST_REVIEW_PLAN_POINT point, CancellationToken token) => _pending.WaitAsync(token);
             public Task<ST_STAGE_IOF_PLAN> PrepareIof(IReadOnlyList<ST_REVIEW_PLAN_POINT> points, CancellationToken token) => _session.PrepareIof(points.Select(point => new ST_STAGE_IOF_POINT(point.ReviewTargetX, point.ReviewTargetY)).ToArray(), false, token);
             public void Stop() => _session.Stop();
             public void Dispose() => _session.Dispose();

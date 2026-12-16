@@ -12,23 +12,59 @@ namespace Drilling.Common.Motion;
 [CCommType("XpsNet")]
 internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTION option) : CCommBase(data, option)
 {
+    private const int MoveReadTimeoutMs = 120000;
+    private const int AutoReconnectIntervalMs = 5000;
     private readonly SemaphoreSlim _commLock = new(1, 1);
     private readonly object _diagnosticLock = new();
+    // The primary and priority-stop sockets share one controller, not other devices' group names.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _jogBacklashRestore = new(StringComparer.OrdinalIgnoreCase);
+    private volatile bool _autoReconnectSuppressed;
+    private long _nextConnectAt;
     private long _diagnosticSequence;
     private long _lastAppliedDiagnosticSequence;
     private long _priorityStopGeneration;
     private XPS? _api;
+
+    public override void ResetAutoReconnectPolicy()
+    {
+        Interlocked.Exchange(ref _nextConnectAt, 0);
+        _autoReconnectSuppressed = false;
+    }
+
+    public override void SuppressAutoReconnect() => _autoReconnectSuppressed = true;
+
+    private bool IsOnline => _api is not null && ConnectionState == EN_COMM_STATE.Online;
+    private bool CanConnect => !_autoReconnectSuppressed && Environment.TickCount64 >= Interlocked.Read(ref _nextConnectAt);
+
     public override async Task Connect(CancellationToken cancellationToken = default)
     {
-        await _commLock.WaitAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (IsOnline || !CanConnect)
+            return;
+
+        await _commLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            ConnectLocked();
-        }
-        catch (Exception ex)
-        {
-            CloseApi();
-            SetPrimaryError(ex);
+            // A preceding request may have connected, started cooldown or been explicitly disconnected.
+            if (IsOnline || !CanConnect)
+                return;
+
+            await Task.Run(() =>
+            {
+                if (!CanConnect)
+                    return;
+                try
+                {
+                    ConnectLocked();
+                    Interlocked.Exchange(ref _nextConnectAt, 0);
+                }
+                catch (Exception ex)
+                {
+                    CloseApi();
+                    Interlocked.Exchange(ref _nextConnectAt, Environment.TickCount64 + AutoReconnectIntervalMs);
+                    SetPrimaryError(ex);
+                }
+            }, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -38,10 +74,12 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
 
     public override async Task Disconnect(CancellationToken cancellationToken = default)
     {
-        await _commLock.WaitAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        SuppressAutoReconnect();
+        await _commLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            CloseApi();
+            await Task.Run(CloseApi, cancellationToken).ConfigureAwait(false);
             SetPrimaryState(EN_COMM_STATE.Offline);
         }
         finally
@@ -56,60 +94,74 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
         if (IsPriorityStopCommand(function))
         {
             Interlocked.Increment(ref _priorityStopGeneration);
-            return await ExecutePriorityStop(function, cancellationToken);
+            return await ExecutePriorityStop(function, cancellationToken).ConfigureAwait(false);
         }
 
-        await _commLock.WaitAsync(cancellationToken);
-        void ThrowIfPriorityStopOccurredCallback()
-        {
-            ThrowIfPriorityStopOccurred(observedStopGeneration);
-        }
+        if (!IsOnline)
+            await Connect(cancellationToken).ConfigureAwait(false);
 
+        await _commLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (observedStopGeneration != Volatile.Read(ref _priorityStopGeneration))
-            {
-                return CreateErrorResponse("XPS command invalidated by priority stop.");
-            }
-
-            if ((_api is null || ConnectionState != EN_COMM_STATE.Online)
-                && function.StartsWith("XPS:AXIS:", StringComparison.OrdinalIgnoreCase)
-                && function.EndsWith(":READ", StringComparison.OrdinalIgnoreCase))
-            {
+            if (_autoReconnectSuppressed || !IsOnline)
                 return CreateErrorResponse("XPS primary connection is offline.");
-            }
 
-            var diagnosticSequence = BeginCommandDiagnostic(function);
-            try
-            {
-                if (_api is null || ConnectionState != EN_COMM_STATE.Online)
-                {
-                    ConnectLocked();
-                }
-
-                if (_api is null || ConnectionState != EN_COMM_STATE.Online)
-                {
-                    throw new InvalidOperationException("XPS primary connection is offline.");
-                }
-
-                cancellationToken.ThrowIfCancellationRequested();
-                ThrowIfPriorityStopOccurred(observedStopGeneration);
-                var response = ExecuteXpsFunction(_api, function, cancellationToken, ThrowIfPriorityStopOccurredCallback);
-                CompletePrimaryCommand(diagnosticSequence, response);
-                return response;
-            }
-            catch (OperationCanceledException)when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                return FailPrimaryCommand(diagnosticSequence, ex);
-            }
+            return await Task.Run(
+                () => ExecuteLocked(function, observedStopGeneration, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             _commLock.Release();
+        }
+    }
+
+    private string ExecuteLocked(string function, long observedStopGeneration, CancellationToken cancellationToken)
+    {
+        if (observedStopGeneration != Volatile.Read(ref _priorityStopGeneration))
+            return CreateErrorResponse("XPS command invalidated by priority stop.");
+
+        var diagnosticSequence = BeginCommandDiagnostic(function);
+        try
+        {
+            var api = _api ?? throw new InvalidOperationException("XPS primary connection is offline.");
+            void ValidateCommand()
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                ThrowIfPriorityStopOccurred(observedStopGeneration);
+                if (_autoReconnectSuppressed)
+                    throw new InvalidOperationException("XPS interface was disconnected.");
+            }
+
+            ValidateCommand();
+            var isMove = function.EndsWith(":HOME", StringComparison.OrdinalIgnoreCase)
+                || function.Contains(":MOVE_ABS:", StringComparison.OrdinalIgnoreCase)
+                || function.Contains(":MOVE_REL:", StringComparison.OrdinalIgnoreCase);
+            var commandTimeoutMs = Option.TimeoutMs > 0 ? Option.TimeoutMs : 3000;
+            if (isMove)
+                api.SetTimeout(commandTimeoutMs, MoveReadTimeoutMs);
+
+            string response;
+            try
+            {
+                response = ExecuteXpsFunction(api, function, cancellationToken, ValidateCommand);
+            }
+            finally
+            {
+                if (isMove)
+                    api.SetTimeout(commandTimeoutMs, commandTimeoutMs);
+            }
+
+            CompletePrimaryCommand(diagnosticSequence, response);
+            return response;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return FailPrimaryCommand(diagnosticSequence, ex);
         }
     }
 
@@ -127,7 +179,7 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
         SetPrimaryConnected();
     }
 
-    private static string ExecuteXpsFunction(XPS api, string function, CancellationToken cancellationToken, Action? validateCommandGeneration = null)
+    private string ExecuteXpsFunction(XPS api, string function, CancellationToken cancellationToken, Action? validateCommandGeneration = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         validateCommandGeneration?.Invoke();
@@ -144,7 +196,7 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
             _ => ExecuteRawCommand(api, function)};
     }
 
-    private static string ExecuteAxisFunction(XPS api, IReadOnlyList<string> tokens, CancellationToken cancellationToken, Action? validateCommandGeneration)
+    private string ExecuteAxisFunction(XPS api, IReadOnlyList<string> tokens, CancellationToken cancellationToken, Action? validateCommandGeneration)
     {
         if (tokens.Count < 5)
         {
@@ -160,14 +212,29 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
         switch (command)
         {
             case "SERVO_ON":
+                if (IsNotInitializedStatus(ReadGroupStatusText(api, groupName)))
+                {
+                    CheckResult(api, api.GroupInitialize(groupName, out var servoOnInitError), servoOnInitError);
+                    validateCommandGeneration?.Invoke();
+                }
+
                 CheckResult(api, api.GroupMotionEnable(groupName, out var servoOnError), servoOnError);
                 return $"OK:AXIS:{axisName}:SERVO_ON";
             case "SERVO_OFF":
-                CheckResult(api, api.GroupMotionDisable(groupName, out var servoOffError), servoOffError);
+                var servoOffStatusText = ReadGroupStatusText(api, groupName);
+                if (!IsNotInitializedStatus(servoOffStatusText) && !IsDisabledStatus(servoOffStatusText))
+                {
+                    CheckResult(api, api.GroupMotionDisable(groupName, out var servoOffError), servoOffError);
+                }
+
                 return $"OK:AXIS:{axisName}:SERVO_OFF";
             case "HOME":
-                CheckResult(api, api.GroupInitialize(groupName, out var initializeError), initializeError);
-                validateCommandGeneration?.Invoke();
+                if (IsNotInitializedStatus(ReadGroupStatusText(api, groupName)))
+                {
+                    CheckResult(api, api.GroupInitialize(groupName, out var initializeError), initializeError);
+                    validateCommandGeneration?.Invoke();
+                }
+
                 CheckResult(api, api.GroupHomeSearch(groupName, out var homeError), homeError);
                 return $"OK:AXIS:{axisName}:HOME";
             case "MOVE_ABS":
@@ -190,7 +257,13 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
                 try
                 {
                     validateCommandGeneration?.Invoke();
-                    CheckResult(api, api.GroupJogModeEnable(groupName, out var jogEnableError), jogEnableError);
+                    DisableJogBacklashIfNeeded(api, axisName);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    validateCommandGeneration?.Invoke();
+                    if (!IsGroupJogging(api, groupName))
+                    {
+                        CheckResult(api, api.GroupJogModeEnable(groupName, out var jogEnableError), jogEnableError);
+                    }
                     cancellationToken.ThrowIfCancellationRequested();
                     validateCommandGeneration?.Invoke();
                     CheckResult(api, api.GroupJogParametersSet(groupName, [jogVelocity], [jogAcceleration], 1, out var jogSetError), jogSetError);
@@ -201,7 +274,7 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
                 {
                     try
                     {
-                        StopJogAndDisable(api, groupName);
+                        StopJogAndDisable(api, groupName, axisName);
                     }
                     catch (Exception cleanupException)
                     {
@@ -213,51 +286,72 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
 
                 return $"OK:AXIS:{axisName}:JOG";
             case "JOG_STOP":
-                StopJogAndDisable(api, groupName);
+                StopJogAndDisable(api, groupName, axisName);
                 return $"OK:AXIS:{axisName}:JOG_STOP";
             case "STOP":
                 CheckResult(api, api.GroupMoveAbort(groupName, out var stopError), stopError);
+                if (_jogBacklashRestore.ContainsKey(axisName))
+                    StopJogAndDisable(api, groupName, axisName);
                 return $"OK:AXIS:{axisName}:STOP";
             case "RESET_ALARM":
                 CheckResult(api, api.GroupInitialize(groupName, out var resetError), resetError);
                 return $"OK:AXIS:{axisName}:RESET_ALARM";
             case "READ":
-                CheckResult(api, api.GroupPositionCurrentGet(groupName, out var position, 1, out var readError), readError);
-                var positionValue = ReadRequiredFirst(position, "position");
-                CheckResult(api, api.GroupStatusGet(groupName, out var groupStatus, out var groupStatusError), groupStatusError);
-                CheckResult(api, api.GroupStatusStringGet(groupStatus, out var groupStatusText, out var groupStatusTextError), groupStatusTextError);
-                CheckResult(api, api.GroupMotionStatusGet(groupName, out var motionStatus, 1, out var motionStatusError), motionStatusError);
-                if (motionStatus.Length == 0)
+                // A command may already be accepted when an error is reported. Only retry reads.
+                for (var attempt = 0; ; attempt++)
                 {
-                    throw new InvalidOperationException("XPS motion status response is empty.");
+                    cancellationToken.ThrowIfCancellationRequested();
+                    validateCommandGeneration?.Invoke();
+                    try
+                    {
+                        return ReadAxisFeedback(api, axisName, groupName);
+                    }
+                    catch (Exception ex) when (attempt < 10 && ex.Message.Contains("Busy socket", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (cancellationToken.WaitHandle.WaitOne(50 + attempt * 25))
+                            cancellationToken.ThrowIfCancellationRequested();
+                    }
                 }
-
-                CheckResult(api, api.PositionerHardwareStatusGet(axisName, out var hardwareStatus, out var hardwareStatusError), hardwareStatusError);
-                CheckResult(api, api.GroupVelocityCurrentGet(groupName, out var currentVelocity, 1, out var velocityError), velocityError);
-                var velocity = ReadRequiredFirst(currentVelocity, "velocity");
-                CheckResult(api, api.GroupAccelerationCurrentGet(groupName, out var currentAcceleration, 1, out var accelerationError), accelerationError);
-                var acceleration = ReadRequiredFirst(currentAcceleration, "acceleration");
-                return string.Join(
-                    ":", 
-                    "OK", 
-                    "AXIS", 
-                    axisName, 
-                    "FPOS", 
-                    positionValue.ToString("F6", CultureInfo.InvariantCulture), 
-                    "GROUP_STATUS_TEXT", 
-                    SanitizeResponseText(groupStatusText), 
-                    "MOTION_STATUS", 
-                    motionStatus[0].ToString(CultureInfo.InvariantCulture), 
-                    "HARDWARE_STATUS", 
-                    hardwareStatus.ToString(CultureInfo.InvariantCulture), 
-                    "FVEL", 
-                    velocity.ToString("F6", CultureInfo.InvariantCulture), 
-                    "FACCEL", 
-                    acceleration.ToString("F6", CultureInfo.InvariantCulture)
-                );
             default:
                 throw new InvalidOperationException($"XPS axis command is unknown: {command}");
         }
+    }
+
+    private static string ReadAxisFeedback(XPS api, string axisName, string groupName)
+    {
+        CheckResult(api, api.GroupPositionCurrentGet(groupName, out var position, 1, out var readError), readError);
+        var positionValue = ReadRequiredFirst(position, "position");
+        CheckResult(api, api.GroupStatusGet(groupName, out var groupStatus, out var groupStatusError), groupStatusError);
+        CheckResult(api, api.GroupStatusStringGet(groupStatus, out var groupStatusText, out var groupStatusTextError), groupStatusTextError);
+        CheckResult(api, api.GroupMotionStatusGet(groupName, out var motionStatus, 1, out var motionStatusError), motionStatusError);
+        if (motionStatus.Length == 0)
+        {
+            throw new InvalidOperationException("XPS motion status response is empty.");
+        }
+
+        CheckResult(api, api.PositionerHardwareStatusGet(axisName, out var hardwareStatus, out var hardwareStatusError), hardwareStatusError);
+        CheckResult(api, api.GroupVelocityCurrentGet(groupName, out var currentVelocity, 1, out var velocityError), velocityError);
+        var velocity = ReadRequiredFirst(currentVelocity, "velocity");
+        CheckResult(api, api.GroupAccelerationCurrentGet(groupName, out var currentAcceleration, 1, out var accelerationError), accelerationError);
+        var acceleration = ReadRequiredFirst(currentAcceleration, "acceleration");
+        return string.Join(
+            ":",
+            "OK",
+            "AXIS",
+            axisName,
+            "FPOS",
+            positionValue.ToString("F6", CultureInfo.InvariantCulture),
+            "GROUP_STATUS_TEXT",
+            SanitizeResponseText(groupStatusText),
+            "MOTION_STATUS",
+            motionStatus[0].ToString(CultureInfo.InvariantCulture),
+            "HARDWARE_STATUS",
+            hardwareStatus.ToString(CultureInfo.InvariantCulture),
+            "FVEL",
+            velocity.ToString("F6", CultureInfo.InvariantCulture),
+            "FACCEL",
+            acceleration.ToString("F6", CultureInfo.InvariantCulture)
+        );
     }
 
     private static string ExecuteIoFunction(XPS api, IReadOnlyList<string> tokens)
@@ -337,9 +431,10 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
         }
 
         var error = "";
+        var errorCode = int.TryParse(detail?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var controllerCode) ? controllerCode : result;
         try
         {
-            _ = api.ErrorStringGet(result, out error, out _);
+            _ = api.ErrorStringGet(errorCode, out error, out _);
         }
         catch
         {
@@ -422,6 +517,7 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
     private string FailPrimaryCommand(long sequence, Exception exception)
     {
         var response = CreateErrorResponse(exception);
+        var connectionDead = !IsConnectionAlive();
         lock (_diagnosticLock)
         {
             if (sequence < _lastAppliedDiagnosticSequence)
@@ -431,8 +527,31 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
 
             LastReceived = response;
             LastError = exception.Message;
-            SetState(EN_COMM_STATE.Offline);
+            if (connectionDead)
+            {
+                Interlocked.Exchange(ref _nextConnectAt, Environment.TickCount64 + AutoReconnectIntervalMs);
+                SetState(EN_COMM_STATE.Offline);
+            }
+
             return response;
+        }
+    }
+
+    private bool IsConnectionAlive()
+    {
+        var api = _api;
+        if (api is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            return api.ControllerStatusGet(out _, out _) == 0;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -549,21 +668,54 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
         return tokens[commandIndex].Equals("JOG_STOP", StringComparison.OrdinalIgnoreCase) || tokens[commandIndex].Equals("STOP", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static void StopJogAndDisable(XPS api, string groupName)
+    private void StopJogAndDisable(XPS api, string groupName, string positionerName)
     {
-        CheckResult(api, api.GroupMoveAbort(groupName, out var abortError), abortError);
+        if (IsGroupJogging(api, groupName))
+        {
+            var decelAcceleration = 1.0;
+            if (api.PositionerJogMaximumVelocityAndAccelerationGet(positionerName, out _, out var jogMaxAcceleration, out _) == 0 && jogMaxAcceleration > 0.0)
+            {
+                decelAcceleration = jogMaxAcceleration;
+            }
+
+            var zeroVelocityResult = api.GroupJogParametersSet(groupName, [0.0], [decelAcceleration], 1, out var zeroVelocityError);
+            if (zeroVelocityResult != 0 && IsGroupJogging(api, groupName))
+            {
+                CheckResult(api, zeroVelocityResult, zeroVelocityError);
+            }
+
+            var settleStartedAt = Stopwatch.GetTimestamp();
+            while (Stopwatch.GetElapsedTime(settleStartedAt) < TimeSpan.FromSeconds(5))
+            {
+                if (api.GroupVelocityCurrentGet(groupName, out var currentVelocity, 1, out _) == 0 && currentVelocity.Length > 0 && Math.Abs(currentVelocity[0]) < 1e-6)
+                {
+                    break;
+                }
+
+                Thread.Sleep(20);
+            }
+        }
+        else if (!IsGroupMotionIdle(api, groupName))
+        {
+            var abortResult = api.GroupMoveAbort(groupName, out var abortError);
+            if (abortResult != 0 && !IsGroupMotionIdle(api, groupName))
+            {
+                CheckResult(api, abortResult, abortError);
+            }
+        }
+
         var startedAt = Stopwatch.GetTimestamp();
         while (true)
         {
             var disableResult = api.GroupJogModeDisable(groupName, out var disableError);
             if (disableResult == 0)
             {
-                return;
+                break;
             }
 
             if (!IsGroupJogging(api, groupName))
             {
-                return;
+                break;
             }
 
             if (Stopwatch.GetElapsedTime(startedAt) >= TimeSpan.FromSeconds(2))
@@ -573,13 +725,77 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
 
             Thread.Sleep(20);
         }
+
+        RestoreJogBacklash(api, positionerName);
+    }
+
+    private void DisableJogBacklashIfNeeded(XPS api, string positionerName)
+    {
+        CheckResult(api, api.PositionerBacklashGet(positionerName, out _, out var status, out var getError), getError);
+        if (!string.Equals(status?.Trim(), "Enable", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        // Remember the original setting even if the controller drops the acknowledgement.
+        _jogBacklashRestore.TryAdd(positionerName, 0);
+        CheckResult(api, api.PositionerBacklashDisable(positionerName, out var disableError), disableError);
+    }
+
+    private void RestoreJogBacklash(XPS api, string positionerName)
+    {
+        if (!_jogBacklashRestore.TryRemove(positionerName, out _))
+            return;
+
+        try
+        {
+            var startedAt = Stopwatch.GetTimestamp();
+            while (true)
+            {
+                var result = api.PositionerBacklashEnable(positionerName, out var error);
+                if (result == 0)
+                    return;
+                if (Stopwatch.GetElapsedTime(startedAt) >= TimeSpan.FromSeconds(3))
+                    CheckResult(api, result, error);
+
+                Thread.Sleep(50);
+            }
+        }
+        catch
+        {
+            _jogBacklashRestore.TryAdd(positionerName, 0);
+            throw;
+        }
+    }
+
+    private static bool IsGroupMotionIdle(XPS api, string groupName)
+    {
+        CheckResult(api, api.GroupStatusGet(groupName, out var status, out var statusError), statusError);
+        CheckResult(api, api.GroupStatusStringGet(status, out var statusText, out var statusTextError), statusTextError);
+        var text = statusText.TrimStart();
+        return !text.StartsWith("JOGGING", StringComparison.OrdinalIgnoreCase) && !text.StartsWith("MOVING", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsGroupJogging(XPS api, string groupName)
     {
         CheckResult(api, api.GroupStatusGet(groupName, out var status, out var statusError), statusError);
         CheckResult(api, api.GroupStatusStringGet(status, out var statusText, out var statusTextError), statusTextError);
-        return statusText.Contains("JOGGING", StringComparison.OrdinalIgnoreCase);
+        return statusText.TrimStart().StartsWith("JOGGING", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ReadGroupStatusText(XPS api, string groupName)
+    {
+        CheckResult(api, api.GroupStatusGet(groupName, out var status, out var statusError), statusError);
+        CheckResult(api, api.GroupStatusStringGet(status, out var statusText, out var statusTextError), statusTextError);
+        return statusText;
+    }
+
+    private static bool IsNotInitializedStatus(string statusText)
+    {
+        return statusText.Contains("NOT INIT", StringComparison.OrdinalIgnoreCase) || statusText.Contains("NOTINIT", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsDisabledStatus(string statusText)
+    {
+        return statusText.TrimStart().StartsWith("DISABLE", StringComparison.OrdinalIgnoreCase);
     }
 
     private static double ReadPositiveDouble(IReadOnlyList<string> tokens, int index, string command)

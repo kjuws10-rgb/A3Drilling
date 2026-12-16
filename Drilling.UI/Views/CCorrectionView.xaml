@@ -138,6 +138,20 @@
             <RowDefinition Height="0" />
         </Grid.RowDefinitions>
 
+        <TextBlock Grid.Row="3" Text="{Binding CurrentScreen.Subtitle}" HorizontalAlignment="Center"
+                   VerticalAlignment="Center" Panel.ZIndex="1" IsHitTestVisible="False">
+            <TextBlock.Style>
+                <Style TargetType="TextBlock" BasedOn="{StaticResource CorrectionValueText}">
+                    <Setter Property="Visibility" Value="Collapsed" />
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding CurrentScreen.Correction}" Value="{x:Null}">
+                            <Setter Property="Visibility" Value="Visible" />
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </TextBlock.Style>
+        </TextBlock>
+
         <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />

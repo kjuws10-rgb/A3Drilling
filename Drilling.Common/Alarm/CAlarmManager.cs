@@ -12,13 +12,16 @@
     public sealed partial class CAlarmManager
     {
 #region 공유 상태·초기값
+        private const int AxisPositionRangeCode = 28001;
         private static readonly IReadOnlyDictionary<string, ST_ALARM_RULE> InterLockAlarmRules = new Dictionary<string, ST_ALARM_RULE>(StringComparer.OrdinalIgnoreCase)
         {
             ["EMS"] = new(21001, EN_ALARM_LEVEL.Critical, "INTERLOCK", "COMMON", "Release EMS and check emergency circuit"),
             ["Door"] = new(21002, EN_ALARM_LEVEL.Warning, "INTERLOCK", "COMMON", "Close door and check door lock sensor"),
             ["Leak Sensor"] = new(26001, EN_ALARM_LEVEL.Critical, "INTERLOCK", "COMMON", "Check leak sensor and fluid line"),
             ["Smoke Temp"] = new(26002, EN_ALARM_LEVEL.Critical, "INTERLOCK", "COMMON", "Check smoke and temperature sensor"),
-            ["PM Lock"] = new(27001, EN_ALARM_LEVEL.Critical, "INTERLOCK", "COMMON", "Release PM lock before operation")
+            ["PM Lock"] = new(27001, EN_ALARM_LEVEL.Critical, "INTERLOCK", "COMMON", "Release PM lock before operation"),
+            [CInterLockManager.AxisPositionRangeSignal] = new(AxisPositionRangeCode, EN_ALARM_LEVEL.Warning, "INTERLOCK", "COMMON",
+                "축 현재 위치와 SETTING > MOTOR > AXIS의 기준 위치 및 허용 편차를 확인하세요.")
         };
         private readonly object _definitionLock = new();
         private bool _definitionsInitialized;
@@ -97,6 +100,7 @@
                 return item.Level != EN_INTERLOCK_LEVEL.Ok;
             }
 
+            List<string>? axisMessages = null;
             foreach (var item in interLock.Items.Where(ShouldIncludeItem))
             {
                 if (!InterLockAlarmRules.TryGetValue(item.Signal, out var rule))
@@ -104,7 +108,19 @@
                     continue;
                 }
 
+                if (rule.Code == AxisPositionRangeCode)
+                {
+                    (axisMessages ??= []).Add(item.Detail);
+                    continue;
+                }
                 alarms.Add(new ST_ALARM_CANDIDATE(rule.Code, rule.Severity, item.Detail, rule.RecoveryAction, rule.Device, rule.StationName));
+            }
+
+            if (axisMessages is not null)
+            {
+                var rule = InterLockAlarmRules[CInterLockManager.AxisPositionRangeSignal];
+                var message = $"축 위치 허용 범위 초과 ({axisMessages.Count}축)\n" + string.Join("\n", axisMessages);
+                alarms.Add(new ST_ALARM_CANDIDATE(rule.Code, rule.Severity, message, rule.RecoveryAction, rule.Device, rule.StationName));
             }
         }
 
@@ -248,15 +264,25 @@
             // @알람 [알람] 중복억제 - 같은 Code의 활성 알람은 한 번만 등록해 팝업과 이력의 중복 발생을 막는다.
             lock (_currentLock)
             {
-                if (!_curAlarm.TryAdd(alarm.Code, alarm))
-                    return false;
-                PublishCurrent(_current.OccurrenceVersion + 1, _current.LogError);
-                // @파일 [알람] 이력비동기 - 발생 순서만 메모리 Queue에 넣고 실제 Append I/O는 전용 Worker가 직렬 처리한다.
-                if (!QueueHistory(alarm))
+                if (_curAlarm.TryAdd(alarm.Code, alarm))
                 {
-                    var error = $"알람 {alarm.Code} 로그 저장 대기열 포화: {HistoryQueueCapacity}건. 해당 이력은 저장되지 않았습니다.";
-                    Volatile.Write(ref _historyError, error);
-                    PublishCurrent(_current.OccurrenceVersion, error);
+                    PublishCurrent(_current.OccurrenceVersion + 1, _current.LogError);
+                    // @파일 [알람] 이력비동기 - 발생 순서만 메모리 Queue에 넣고 실제 Append I/O는 전용 Worker가 직렬 처리한다.
+                    if (!QueueHistory(alarm))
+                    {
+                        var error = $"알람 {alarm.Code} 로그 저장 대기열 포화: {HistoryQueueCapacity}건. 해당 이력은 저장되지 않았습니다.";
+                        Volatile.Write(ref _historyError, error);
+                        PublishCurrent(_current.OccurrenceVersion, error);
+                    }
+                }
+                else
+                {
+                    // @알람 [축 위치] 같은 경고의 축 목록과 위치만 갱신한다. 최초 발생 시각과 RESET 정책은 유지한다.
+                    var current = _curAlarm[alarm.Code];
+                    if (alarm.Code != AxisPositionRangeCode || current.Id != alarm.Id || current.Message == alarm.Message)
+                        return false;
+                    _curAlarm[alarm.Code] = current with { Message = alarm.Message };
+                    PublishCurrent(_current.OccurrenceVersion, _current.LogError);
                 }
             }
 
@@ -423,7 +449,18 @@
             {
                 token.ThrowIfCancellationRequested();
                 var status = readDeviceSnapshot();
-                Build(status, interLocks.Evaluate(status));
+                IReadOnlyDictionary<string, ST_AXIS_POSITION_LIMIT> limits;
+                try
+                {
+                    limits = CInterLockManager.ReadAxisPositionLimits(settings.LoadSection(EN_SETTING_TAB.Motor, token));
+                }
+                catch (Exception) when (!token.IsCancellationRequested)
+                {
+                    // MOTOR 설정 읽기 실패 시에도 기존 장치 알람 감시는 계속한다.
+                    Build(status, interLocks.Evaluate(status));
+                    throw;
+                }
+                Build(status, interLocks.Evaluate(status, limits));
                 return status.SnapshotError;
             }], reportError, TimeSpan.FromSeconds(1));
         }

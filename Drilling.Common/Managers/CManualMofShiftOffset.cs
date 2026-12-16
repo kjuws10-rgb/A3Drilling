@@ -1,4 +1,5 @@
 using System.Globalization;
+using Drilling.Common.Recipe;
 
 namespace Drilling.Common.Managers;
 
@@ -20,6 +21,22 @@ public static class CManualMofShiftOffset
         if (!parameters.TryGetValue(CSettingManager.ManualMofShiftOffsetRangeKey, out var text))
             return DefaultRange;
         return TryParseRange(text, out var range) ? range : throw new InvalidOperationException(InvalidRangeMessage);
+    }
+
+    public static void ValidateRequest(ST_MANUAL_SHIFT_OFFSET_RUN run, IEnumerable<ST_SYSTEM_PARAMETER> options)
+    {
+        var limits = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var option in options)
+        {
+            if (string.Equals(option.Key, RangeUseKey, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(option.Key, CSettingManager.ManualMofShiftOffsetRangeKey, StringComparison.OrdinalIgnoreCase))
+                limits[option.Key] = option.Value;
+        }
+        var range = ReadRange(limits);
+        if (RangeError(run.InputX, run.InputY, range) is { } inputError)
+            throw new InvalidOperationException(inputError);
+        if (RangeError(run.TotalX, run.TotalY, range) is { } totalError)
+            throw new InvalidOperationException("이번 가공 누적값이 범위를 벗어났습니다.\n" + totalError);
     }
 
     internal static double ReadAxis(IReadOnlyDictionary<string, string> parameters, string key)

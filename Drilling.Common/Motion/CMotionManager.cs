@@ -171,6 +171,16 @@
             return GetCachedAxisStatus();
         }
 
+        // JHMI_MOTOR already stores engineering units. SCALE does not apply to these limits.
+        public (double Speed, double Acceleration) GetXpsProfileLimits(string axisId)
+        {
+            _axisData.TryGetValue(NormalizeAxisId(axisId), out var axis);
+            var speed = axis?.MaxVel ?? 0;
+            var acceleration = axis?.MaxAcc ?? 0;
+            return (double.IsFinite(speed) && speed > 0 ? speed : 0.5,
+                    double.IsFinite(acceleration) && acceleration > 0 ? acceleration : 1.0);
+        }
+
         public IReadOnlyList<ST_MOTOR_AXIS_STATUS> GetCachedAxisStatus()
         {
             UpdateSimulatedAxisPositions();
@@ -1473,16 +1483,28 @@
         }
 
         public virtual ST_MOTOR_AXIS_STATUS? ReadAxisStatus(ST_MOTOR_DATA axis, CancellationToken cancellationToken = default)
-            => ReadAxisStatusAsync(axis, cancellationToken).GetAwaiter().GetResult();
+        {
+            // A synchronous caller can be on the UI thread. Do not wait for its own dispatcher.
+            if (Controller == "XPS" && SynchronizationContext.Current is not null)
+                return Task.Run(() => ReadAxisStatusAsync(axis, cancellationToken), cancellationToken).GetAwaiter().GetResult();
+            return ReadAxisStatusAsync(axis, cancellationToken).GetAwaiter().GetResult();
+        }
 
         public async Task<ST_MOTOR_AXIS_STATUS?> ReadAxisStatusAsync(ST_MOTOR_DATA axis, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var data = GetInterfaceData();
-            if (data is null || _interfaceManager?.IsConnect(data.Device, data.Number) != true)
+            if (data is null || _interfaceManager is null)
+                return null;
+            var isXps = data.InterfaceType == EN_INTERFACE_TYPE.XpsNet;
+            if (isXps && !_interfaceManager.IsConnect(data.Device, data.Number))
+                await _interfaceManager.AutoReconnectXps(data, cancellationToken).ConfigureAwait(false);
+            if (!_interfaceManager.IsConnect(data.Device, data.Number))
                 return null;
             var command = BuildAxisCommand(axis, EN_MOTION_COMMAND.Refresh, 0.0);
-            var response = await _interfaceManager.ExecuteFunction(data.Device, data.Number, command, cancellationToken).ConfigureAwait(false);
+            var response = isXps
+                ? await _interfaceManager.ExecuteFunctionNoLog(data.Device, data.Number, command, cancellationToken).ConfigureAwait(false)
+                : await _interfaceManager.ExecuteFunction(data.Device, data.Number, command, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             if (!_interfaceManager.IsConnect(data.Device, data.Number))
                 return null;
@@ -1558,7 +1580,10 @@
 
             if (!isPriorityXpsStop && !_interfaceManager.IsConnect(interfaceData.Device, interfaceData.Number))
             {
-                await _interfaceManager.Connect(interfaceData.Device, interfaceData.Number, cancellationToken: cancellationToken);
+                if (interfaceData.InterfaceType == EN_INTERFACE_TYPE.XpsNet)
+                    await _interfaceManager.AutoReconnectXps(interfaceData, cancellationToken);
+                else
+                    await _interfaceManager.Connect(interfaceData.Device, interfaceData.Number, cancellationToken: cancellationToken);
             }
 
             if (!isPriorityXpsStop && !_interfaceManager.IsConnect(interfaceData.Device, interfaceData.Number))

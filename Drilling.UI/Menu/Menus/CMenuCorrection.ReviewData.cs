@@ -29,6 +29,9 @@ namespace Drilling.UI.Menu.Menus
             private bool _isResultEditMode;
             private int _skipNextVisibleReload;
             private int _inspectionRefreshVersion;
+            private int _recipeVersion;
+            private string? _catalogRecipeId;
+            private string? _catalogResultType;
             private ST_REVIEW_RESULT_TREE_NODE? _selectedNode;
 
             public CReviewDataPanel(
@@ -123,6 +126,33 @@ namespace Drilling.UI.Menu.Menus
                 return Refresh(cancellationToken);
             }
 
+            internal void ResetForAppliedRecipeChange()
+            {
+                Interlocked.Increment(ref _recipeVersion);
+                Interlocked.Increment(ref _inspectionRefreshVersion);
+                Interlocked.Exchange(ref _skipNextVisibleReload, 0);
+                _catalogRecipeId = null;
+                _catalogResultType = null;
+                Nodes = BuildTree([]);
+                StatusText = "0 RESULTS";
+                ClearSelection();
+                IsBusy = false;
+                Notify(nameof(Nodes));
+                Notify(nameof(StatusText));
+            }
+
+            internal Task EnsureCurrentRecipeAsync(CancellationToken cancellationToken)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var recipeId = (_selectedRecipeIdProvider() ?? "").Trim();
+                var resultType = NormalizeInspectionResultType(_inspectionResultTypeProvider?.Invoke());
+                if (recipeId.Equals(_catalogRecipeId, StringComparison.OrdinalIgnoreCase)
+                    && resultType == _catalogResultType)
+                    return Task.CompletedTask;
+
+                return ReloadForInspectionModeChange(cancellationToken);
+            }
+
             public async Task ReloadForInspectionModeChange(CancellationToken cancellationToken = default)
             {
                 if (!_inspectionResultsOnly)
@@ -197,9 +227,12 @@ namespace Drilling.UI.Menu.Menus
                 if (!File.Exists(resultPath))
                     throw new FileNotFoundException("방금 저장한 검사 결과 파일을 찾을 수 없습니다.", resultPath);
 
+                var recipeVersion = Volatile.Read(ref _recipeVersion);
                 Interlocked.Exchange(ref _skipNextVisibleReload, 1);
                 await Refresh(cancellationToken, resultPath);
                 cancellationToken.ThrowIfCancellationRequested();
+                if (recipeVersion != Volatile.Read(ref _recipeVersion))
+                    return;
 
                 var selectedResult = _selectedNode?.Result;
                 if (selectedResult is null || !selectedResult.FilePath.Equals(resultPath, StringComparison.OrdinalIgnoreCase))
@@ -273,20 +306,33 @@ namespace Drilling.UI.Menu.Menus
                     return;
                 }
 
+                var recipeVersion = Volatile.Read(ref _recipeVersion);
+                var refreshVersion = Volatile.Read(ref _inspectionRefreshVersion);
+                var recipeId = (_selectedRecipeIdProvider() ?? "").Trim();
+                var inspectionResultType = NormalizeInspectionResultType(_inspectionResultTypeProvider?.Invoke());
+                bool IsCurrent() => refreshVersion == Volatile.Read(ref _inspectionRefreshVersion)
+                    && recipeId.Equals((_selectedRecipeIdProvider() ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
+
+                // OpenResult switches to the RESULT tab while its catalog read is still in flight.
+                // Keep that request and its preferred path when the tab is built.
+                _catalogRecipeId = preferredResultPath is null ? null : recipeId;
+                _catalogResultType = inspectionResultType;
                 IsBusy = true;
                 try
                 {
                     var selectedPath = string.IsNullOrWhiteSpace(preferredResultPath)
                         ? _selectedNode?.Result?.FilePath
                         : preferredResultPath;
-                    var selectedRecipeId = NormalizeRecipeId(_selectedRecipeIdProvider());
+                    var selectedRecipeId = NormalizeRecipeId(recipeId);
                     var allResults = await _reviewResultFile.ListCorrectionResults(cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!IsCurrent())
+                        return;
                     var recipeResults = string.IsNullOrWhiteSpace(selectedRecipeId)
                         ? Array.Empty<ST_REVIEW_RESULT_CATALOG_ITEM>()
                         : allResults
                             .Where(result => NormalizeRecipeId(result.RecipeId).Equals(selectedRecipeId, StringComparison.OrdinalIgnoreCase))
                             .ToArray();
-                    var inspectionResultType = NormalizeInspectionResultType(_inspectionResultTypeProvider?.Invoke());
                     var results = _inspectionResultsOnly
                         ? recipeResults
                             .Where(result => IsInspectionResultMatch(result, inspectionResultType))
@@ -306,6 +352,7 @@ namespace Drilling.UI.Menu.Menus
                     StatusText = _inspectionResultsOnly
                         ? $"{InspectionResultDisplayName(inspectionResultType)} / {results.Length:N0} RESULTS"
                         : $"{results.Length:N0} RESULTS";
+                    _catalogRecipeId = recipeId;
                     Notify(nameof(Nodes));
                     Notify(nameof(ResultListTitle));
                     Notify(nameof(StatusText));
@@ -325,17 +372,23 @@ namespace Drilling.UI.Menu.Menus
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
+                    if (IsCurrent())
+                        _catalogRecipeId = null;
                     throw;
                 }
                 catch (Exception exception)
                 {
+                    if (!IsCurrent())
+                        return;
+                    _catalogRecipeId = null;
                     StatusText = "LOAD FAILED";
                     Notify(nameof(StatusText));
                     _statusReporter($"Review Result list load failed: {exception.Message}");
                 }
                 finally
                 {
-                    IsBusy = false;
+                    if (recipeVersion == Volatile.Read(ref _recipeVersion))
+                        IsBusy = false;
                 }
             }
 

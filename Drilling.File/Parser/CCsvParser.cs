@@ -284,7 +284,12 @@ internal static class CCsvParser
             throw new FileNotFoundException($"{tableName} file not found.", path);
         }
 
-        var headers = ReadHeaders(path);
+        CheckRequiredHeaders(ReadHeaders(path), tableName, requiredHeaderGroups);
+    }
+
+    private static void CheckRequiredHeaders(IReadOnlyList<string> headers, string tableName,
+        IEnumerable<IEnumerable<string>> requiredHeaderGroups)
+    {
         if (headers.Count == 0)
         {
             throw new InvalidDataException($"{tableName} validation failed. Header row is empty.");
@@ -325,6 +330,77 @@ internal static class CCsvParser
         if (missing.Length > 0)
         {
             throw new InvalidDataException($"{tableName} validation failed. Missing column(s): {string.Join(", ", missing)}. " + $"Available: {string.Join(", ", headers)}");
+        }
+    }
+
+    // Single decoded snapshot for large CSVs. Fields are only valid for the current
+    // row. Ordinary rows use slices of the original text; quotes use the legacy parser.
+    internal sealed class CsvCursor
+    {
+        private readonly string _path;
+        private readonly string _text;
+        private readonly string[] _headers;
+        private readonly Range[] _fields;
+        private List<string>? _quoted;
+        private int _next;
+        private int _start;
+        private int _length;
+        private int _count;
+        public int LineNumber { get; private set; }
+
+        public CsvCursor(string path, string tableName, IEnumerable<IEnumerable<string>> requiredHeaderGroups)
+        {
+            _path = path;
+            _text = ReadCsvText(path);
+            var first = NextLine();
+            _headers = first.IsWhiteSpace() ? [] : ParseLine(first.ToString(), path, 1).Select(h => h.Trim()).ToArray();
+            // Match ReadHeaders + ValidateRequiredHeaders + Read, including which
+            // diagnostic wins when a header is both incomplete and malformed.
+            var named = _headers.Where(h => !string.IsNullOrWhiteSpace(h)).ToArray();
+            ValidateHeaders(path, named);
+            CheckRequiredHeaders(named, tableName, requiredHeaderGroups);
+            ValidateHeaders(path, _headers);
+            _fields = new Range[_headers.Length + 1]; // ignore surplus fields
+        }
+
+        public int Column(string name) =>
+            Array.FindIndex(_headers, h => h.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+        private ReadOnlySpan<char> NextLine()
+        {
+            LineNumber++;
+            _start = _next;
+            var remaining = _text.AsSpan(_start);
+            var end = remaining.IndexOfAny('\r', '\n');
+            if (end < 0)
+            {
+                _next = _text.Length;
+                return remaining;
+            }
+            _next += end + 1;
+            if (remaining[end] == '\r' && _next < _text.Length && _text[_next] == '\n') _next++;
+            return remaining[..end];
+        }
+
+        public bool Read()
+        {
+            while (_next < _text.Length)
+            {
+                var line = NextLine();
+                if (line.IsWhiteSpace()) continue;
+                _length = line.Length;
+                _quoted = line.Contains('"') ? ParseLine(line.ToString(), _path, LineNumber) : null;
+                _count = _quoted?.Count ?? line.Split(_fields, ',');
+                return true;
+            }
+            return false;
+        }
+
+        public ReadOnlySpan<char> Field(int column)
+        {
+            if ((uint)column >= (uint)_count) return default;
+            if (_quoted is not null) return _quoted[column];
+            return _text.AsSpan(_start, _length)[_fields[column]];
         }
     }
 

@@ -100,10 +100,12 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="8" />
                     <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="8" />
+                    <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
                 <Border x:Name="StageReadyPositionTile" Style="{StaticResource PositionTile}">
                     <StackPanel VerticalAlignment="Center">
-                        <TextBlock Text="CURRENT POSITION (mm)" FontSize="11" FontWeight="SemiBold" TextAlignment="Center" />
+                        <TextBlock Text="CURRENT APOS (mm)" FontSize="11" FontWeight="SemiBold" TextAlignment="Center" />
                         <TextBlock Text="{Binding CurrentPosition.Text}" ToolTip="{Binding CurrentPosition.Message}" Style="{StaticResource PositionText}" />
                         <Border BorderBrush="{DynamicResource GridLineBrush}" BorderThickness="0,1,0,0" Padding="0,2,0,0">
                             <Grid ToolTip="Setting · Stage Start Pos Y">
@@ -126,6 +128,12 @@
                     </StackPanel>
                 </Border>
                 <Border Grid.Column="2" Style="{StaticResource ReadoutTile}">
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="CURRENT FPOS (mm)" FontSize="11" FontWeight="SemiBold" TextAlignment="Center" />
+                        <TextBlock Text="{Binding CurrentFPosition.Text}" ToolTip="{Binding CurrentFPosition.Message}" Style="{StaticResource CurrentValue}" />
+                    </StackPanel>
+                </Border>
+                <Border Grid.Column="4" Style="{StaticResource ReadoutTile}">
                     <StackPanel VerticalAlignment="Center">
                         <TextBlock Text="CURRENT SPEED (mm/sec)" FontSize="11" FontWeight="SemiBold" TextAlignment="Center" />
                         <TextBlock Text="{Binding CurrentSpeed.Text}" ToolTip="{Binding CurrentSpeed.Message}" Style="{StaticResource CurrentValue}" />

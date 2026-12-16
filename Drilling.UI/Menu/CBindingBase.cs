@@ -614,6 +614,7 @@ public abstract class CBindingBase
     public event EventHandler? SaveCommandChanged;
     public event EventHandler? ScaleChanged;
     public event EventHandler? ScannerAxesChanged;
+    public event EventHandler? MotorStatusItemsChanged;
     public event EventHandler? ScannerStatusItemsChanged;
     public event EventHandler? ScannerStatusHeadTabsChanged;
     public event EventHandler? ScannerStatusVisibilityChanged;
@@ -698,6 +699,9 @@ public abstract class CBindingBase
     public event EventHandler? ShapeStopCommandChanged;
     public event EventHandler? ShiftOffsetXChanged;
     public event EventHandler? ShiftOffsetYChanged;
+    public event EventHandler? ShiftOffsetModeTextChanged;
+    public event EventHandler? ShiftOffsetNextTextChanged;
+    public event EventHandler? CanEditManualShiftOffsetChanged;
     public event EventHandler? ShotCentersChanged;
     public event EventHandler? ShotDetailDesignHeightChanged;
     public event EventHandler? ShotDetailDesignWidthChanged;
@@ -2649,6 +2653,9 @@ public abstract class CBindingBase
             case "ScannerAxes":
                 ScannerAxesChanged?.Invoke(this, EventArgs.Empty);
                 break;
+            case "MotorStatusItems":
+                MotorStatusItemsChanged?.Invoke(this, EventArgs.Empty);
+                break;
             case "ScannerStatusItems":
                 ScannerStatusItemsChanged?.Invoke(this, EventArgs.Empty);
                 break;
@@ -2900,6 +2907,15 @@ public abstract class CBindingBase
                 break;
             case "ShiftOffsetY":
                 ShiftOffsetYChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "ShiftOffsetModeText":
+                ShiftOffsetModeTextChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "ShiftOffsetNextText":
+                ShiftOffsetNextTextChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "CanEditManualShiftOffset":
+                CanEditManualShiftOffsetChanged?.Invoke(this, EventArgs.Empty);
                 break;
             case "ShotCenters":
                 ShotCentersChanged?.Invoke(this, EventArgs.Empty);

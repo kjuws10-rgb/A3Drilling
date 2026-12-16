@@ -1509,6 +1509,7 @@
 
     public static class CProgramOpenLog
     {
+        private static readonly object WriteLock = new();
         private static string? _logDirectory;
 
         private static string LogDirectory => _logDirectory ?? Path.Combine(FindProjectRoot(), "Log", "ProgramOpen");
@@ -1536,8 +1537,11 @@
         {
             try
             {
-                Directory.CreateDirectory(LogDirectory);
-                System.IO.File.AppendAllText(LogPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{title}]{Environment.NewLine}{message}{Environment.NewLine}{Environment.NewLine}");
+                lock (WriteLock)
+                {
+                    Directory.CreateDirectory(LogDirectory);
+                    System.IO.File.AppendAllText(LogPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{title}]{Environment.NewLine}{message}{Environment.NewLine}{Environment.NewLine}");
+                }
             }
             catch
             {

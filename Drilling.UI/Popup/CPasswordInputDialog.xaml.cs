@@ -10,9 +10,10 @@ public partial class CPasswordInputDialog : Window
         "Select",
         BindingFlags.Instance | BindingFlags.NonPublic);
 
-    public CPasswordInputDialog(string password = "")
+    public CPasswordInputDialog(string password = "", string heading = "PM Password")
     {
         InitializeComponent();
+        PasswordHeading.Text = heading;
         PasswordInput.Password = password;
         BuildKeys();
         Loaded += (_, _) => MoveCaretToEnd();
@@ -44,6 +45,19 @@ public partial class CPasswordInputDialog : Window
             button.Click += KeyClick;
             KeyGrid.Children.Add(button);
         }
+
+        var toggleCase = new Button { Content = "A/a", Style = (Style)FindResource("KeyButton") };
+        toggleCase.Click += (_, _) =>
+        {
+            foreach (Button key in KeyGrid.Children)
+            {
+                if (key.Tag is not string { Length: 1 } text || !char.IsLetter(text[0]))
+                    continue;
+                key.Content = key.Tag = char.IsUpper(text[0]) ? text.ToLowerInvariant() : text.ToUpperInvariant();
+            }
+            MoveCaretToEnd();
+        };
+        KeyGrid.Children.Add(toggleCase);
     }
 
     private void KeyClick(object sender, RoutedEventArgs e)

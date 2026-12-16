@@ -226,17 +226,17 @@ public sealed class CManualInspectionBackend(
                && file.IsVisionSimulation == _sourceVisionSimulation;
         _parameters = Parameters(_recipe);
         _latest = await ReadLatestOffsetOffUiAsync(_recipe.Id, token);
-        _latest = await RestoreLegacyInitializationMetadata(_latest, token);
+        _latest = await Task.Run(() => RestoreLegacyInitializationMetadata(_latest, token), token);
         ImportedInitializedOffsetKeys = new HashSet<string>(StringComparer.Ordinal);
         ImportedOffsetDescription = "";
-        CReviewOffsetData.ApplyToParameters(_parameters, _latest);
+        CReviewOffsetData.RemoveFromParameters(_parameters);
         var split = Int(_parameters, "SPLITED_BEAM_COUNT");
         if (split <= 0) throw new InvalidOperationException("SPLITED_BEAM_COUNT를 확인하세요.");
         var defaultBeam = Math.Min(11, checked(split * split));
         var completion = manager?.Station().LastCompletedManualMof;
         var product = manager?.Product().Current;
-        // The persisted completion record has no Glass/Recipe key. A completion predating this
-        // product cannot supply its Shift or prove its result run.
+        // New completions identify the Recipe; legacy records have no Recipe/Glass identity.
+        // Neither a known mismatch nor a completion predating this Product can supply its Shift.
         var resolvedCompletion = ResolveCompletion(_recipe.Id, product?.RecipeId, product?.CreatedAt, completion);
         completion = resolvedCompletion.Completion;
         var currentGlass = product is not null && product.RecipeId.Equals(_recipe.Id, StringComparison.OrdinalIgnoreCase)
@@ -295,143 +295,155 @@ public sealed class CManualInspectionBackend(
         _shiftY = file?.ShiftOffsetY ?? completion?.ShiftOffsetY ?? 0;
         _parameters["SHIFT_OFFSET_X"] = _shiftX.ToString("R", CultureInfo.InvariantCulture);
         _parameters["SHIFT_OFFSET_Y"] = _shiftY.ToString("R", CultureInfo.InvariantCulture);
-        _plans = await Task.Run(() => beamNos.ToDictionary(b => b, b => review.CreateAllPlan(_recipe, b, _shiftX, _shiftY)), token);
-        var process = await Task.Run(() => CShotCoordinatePlanBuilder.Build(_parameters), token);
-        _shots = process.Shots.ToDictionary(s => OffsetKey(s.CellNo, s.CellShotNo), StringComparer.Ordinal);
-        var baselineByRow = _latest.Rows.ToDictionary(r => $"{r.CellId}:{Normalize(r.ShotId)}", StringComparer.OrdinalIgnoreCase);
-        var fileRows = new Dictionary<string, ST_REVIEW_RESULT_FILE_ROW>(StringComparer.OrdinalIgnoreCase);
-        var observations = new Dictionary<string, ST_MANUAL_IMPORTED_OBSERVATION>(StringComparer.OrdinalIgnoreCase);
-        if (file is not null)
+        // @성능 [수동검사] 좌표 생성부터 결과 검증까지 같은 작업에서 수행하고 완성된 사전만 공개한다.
+        var loaded = await Task.Run(() =>
         {
-            foreach (var row in file.Rows)
+            var plans = beamNos.ToDictionary(b => b, b => review.CreateAllPlan(_recipe, b, _shiftX, _shiftY));
+            var process = CShotCoordinatePlanBuilder.Build(CReviewOffsetData.WithOffsets(_parameters, _latest));
+            var shots = process.Shots.ToDictionary(s => OffsetKey(s.CellNo, s.CellShotNo), StringComparer.Ordinal);
+            var baselineByRow = _latest.Rows.ToDictionary(r => $"{r.CellId}:{Normalize(r.ShotId)}", StringComparer.OrdinalIgnoreCase);
+            var fileRows = new Dictionary<string, ST_REVIEW_RESULT_FILE_ROW>(StringComparer.OrdinalIgnoreCase);
+            var observations = new Dictionary<string, ST_MANUAL_IMPORTED_OBSERVATION>(StringComparer.OrdinalIgnoreCase);
+            if (file is not null)
             {
-                var beam = row.BeamNo > 0 ? row.BeamNo : file.BeamNo;
-                var key = $"{row.CellNo}:{Normalize(row.ShotName)}:B{beam}";
-                if (!fileRows.TryAdd(key, row)) throw new InvalidDataException($"동일 Cell/Shot/Beam 결과가 중복됐습니다: {key}");
-                observations[key] = new(row, file.FilePath, file.RunType.Length > 0 ? file.RunType : "직접 연 결과");
+                foreach (var row in file.Rows)
+                {
+                    var beam = row.BeamNo > 0 ? row.BeamNo : file.BeamNo;
+                    var key = $"{row.CellNo}:{Normalize(row.ShotName)}:B{beam}";
+                    if (!fileRows.TryAdd(key, row)) throw new InvalidDataException($"동일 Cell/Shot/Beam 결과가 중복됐습니다: {key}");
+                    observations[key] = new(row, file.FilePath, file.RunType.Length > 0 ? file.RunType : "직접 연 결과");
+                }
             }
-        }
-        else
-        {
-            var projection = CManualInspectionResultProjection.Merge(currentFrame, external, _plans.Values.SelectMany(p => p.Points));
-            rejectedFiles += projection.RejectedFileCount;
-            observations = new(projection.Rows, StringComparer.OrdinalIgnoreCase);
-            foreach (var pair in observations) fileRows[pair.Key] = pair.Value.Row;
-            rejectedRows = projection.RejectedRowCount;
-        }
+            else
+            {
+                var projection = CManualInspectionResultProjection.Merge(currentFrame, external, plans.Values.SelectMany(p => p.Points));
+                rejectedFiles += projection.RejectedFileCount;
+                observations = new(projection.Rows, StringComparer.OrdinalIgnoreCase);
+                foreach (var pair in observations) fileRows[pair.Key] = pair.Value.Row;
+                rejectedRows = projection.RejectedRowCount;
+            }
+            // An explicitly opened CSV is an intentional input to the CURRENT Recipe/Run, after
+            // Recipe/Head/Beam/design-position validation below. Historical Glass identity remains
+            // provenance; it is not a blanket prohibition on reinspection or correction.
+            // Automatic observations still do not acquire a correction receipt.
+            var lineage = true;
+            var context = new ST_MANUAL_CONTEXT(_recipe.Id, capturedRun, Revision(_latest), CoordinateSignature())
+            { LineageValid = lineage, SourceResultPath = file?.FilePath ?? "" };
+            var capacity = requestedKeys?.Count ?? plans[defaultBeam].Points.Count;
+            var points = new List<ST_MANUAL_POINT>(capacity);
+            var bases = new Dictionary<string, ST_MANUAL_OFFSET>(capacity, StringComparer.Ordinal);
+            var appliedKeys = new HashSet<string>(StringComparer.Ordinal);
+            var emptyOffsetKeys = new HashSet<string>(StringComparer.Ordinal);
+            var imported = new Dictionary<string, CManualInspectionImportedResult>(StringComparer.Ordinal);
+            var targets = new Dictionary<string, ST_REVIEW_PLAN_POINT>(capacity, StringComparer.Ordinal);
+            var baseline = new Dictionary<string, ST_MANUAL_OFFSET>(capacity, StringComparer.Ordinal);
+            var matched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var beam in beamNos)
+            {
+                foreach (var target in plans[beam].Points)
+                {
+                    token.ThrowIfCancellationRequested();
+                    // One normal view uses Beam11. Additional Beams are present only where imported data exists.
+                    var matrix = CReviewShotNameFormatter.ToMatrixName(target.ShotNo, target.PixelCountX);
+                    var matrixKey = $"{target.CellNo}:{Normalize(matrix)}";
+                    var rowKey = fileRows.Count == 0 ? "" : $"{matrixKey}:B{beam}";
+                    var row = fileRows.Count == 0 ? null : fileRows.GetValueOrDefault(rowKey);
+                    if (beam != defaultBeam && row is null && requestedKeys is null) continue;
+                    if (row is not null)
+                    {
+                        if (row.HeadNo != target.HeadNo || (row.DesignX.HasValue && Math.Abs(row.DesignX.Value - target.DesignX) > .000001)
+                            || (row.DesignY.HasValue && Math.Abs(row.DesignY.Value - target.DesignY) > .000001))
+                            throw new InvalidDataException($"{rowKey}: 결과의 Head/설계 좌표와 현재 Recipe가 다릅니다.");
+                        matched.Add(rowKey);
+                    }
+                    var key = $"C{target.CellNo}/H{target.HeadNo}/S{target.ShotNo}/B{beam}";
+                    if (requestedKeys is not null && !requestedKeys.Contains(key)) continue;
+                    baselineByRow.TryGetValue(matrixKey, out var offset);
+                    var p = new ST_MANUAL_POINT(key, target.CellNo, target.HeadNo, target.ShotNo, beam, target.DesignX, target.DesignY)
+                    { Row = (target.ShotNo - 1) / Math.Max(1, target.PixelCountX), Column = (target.ShotNo - 1) % Math.Max(1, target.PixelCountX),
+                      Masked = !target.Use || target.HeadNo <= 0 || target.ExclusionReason.Length > 0,
+                      HasAppliedOffsetEvidence = offset is { IsMeasurementOffsetInitialized: false }
+                          && (offset.IsDesignCoordinate || target.HeadNo is >= 1 and <= 8) };
+                    var basis = offset is not null
+                        ? CManualInspectionCoordinateBridge.FromFile(offset, _parameters, Math.Max(1, target.HeadNo)) : ST_MANUAL_OFFSET.Zero;
+                    if (offset is not null) appliedKeys.Add(key);
+                    var offsetKey = p.OffsetKey;
+                    if (offset is null || offset.IsMeasurementOffsetInitialized) emptyOffsetKeys.Add(offsetKey);
+                    if (observations.Count != 0 && observations.TryGetValue(rowKey, out var observation))
+                        imported[key] = new(observation.FilePath, observation.Row.SavedAt, observation.Origin);
+                    if (row is not null && row.Judge is "OK" or "NG")
+                    {
+                        var design = CManualInspectionCoordinateBridge.FromStage(row.ErrorX, row.ErrorY, _parameters, Math.Max(1, target.HeadNo));
+                        var measurement = Measurement(context, key, target.HeadNo, row.Judge, design,
+                            row.ErrorX, row.ErrorY, FormattableString.Invariant($"Stage-mm:{row.ErrorX:R},{row.ErrorY:R};Judge:{row.Judge}"))
+                            with { MeasuredAt = row.SavedAt };
+                        p = p with { Judge = row.Judge, Source = "IMPORTED", ErrorXUm = design.XUm, ErrorYUm = design.YUm,
+                            // An EDITED/MANUAL legacy row has a known working value, but its missing
+                            // original raw must not be invented from that value.
+                            OriginalMeasurement = row.ResultSource is "MEASURED" or "RETAINED" ? measurement : null, MeasurementVersion = 0 };
+                        if (file is not null && fileMeasurementModeMatches)
+                            p = p with { AdoptedFileMeasurement = measurement with
+                            {
+                                RawData = $"FILE RESULT · source={row.ResultSource} · glass={file.GlassId} · {measurement.RawData}"
+                            } };
+                    }
+                    else if (row is not null && row.Judge == "ERROR") p = p with { Judge = "ERROR", Source = "IMPORTED",
+                        OriginalMeasurement = new("ERROR", null, null, "", context.RecipeId, context.RunId, context.CoordinateSignature)
+                        { RawData = "IMPORTED ERROR · 원본 수신 실패, 숫자 편차 없음", MeasuredAt = row.SavedAt } };
+                    if (row is not null && p.Source == "IMPORTED") p = p with { ExternalObservedAt = row.SavedAt };
+                    // 자동 연결 결과는 Init 이전 측정값을 현재 작업값으로 되살리지 않는다.
+                    // 다만 작업자가 직접 연 결과 파일은 의도적으로 선택한 측정 원본이므로,
+                    // 현재 저장 Offset의 Init 상태와 별개로 화면·편집·보정 계산에 유지한다.
+                    if (file is null && offset?.IsMeasurementOffsetInitialized == true
+                        && (row is null || row.SavedAt <= (offset.MeasurementInitializedAt ?? _latest.SavedAt)))
+                        p = p with { IsMeasurementOffsetInitialized = true, Judge = "UNMEASURED", Source = "OFFSET_INIT",
+                            ErrorXUm = null, ErrorYUm = null, AdoptedFileMeasurement = null };
+                    else if(offset is null && p.Judge is not ("OK" or "NG"))
+                        p=p with { IsMeasurementOffsetInitialized=true };
+                    points.Add(p); bases[key] = basis; targets[key] = target;
+                    baseline[offsetKey] = basis;
+                }
+            }
+            if (matched.Count != fileRows.Count) throw new InvalidDataException("현재 Recipe에서 찾을 수 없는 결과 위치가 있습니다. 행을 생략해 적용하지 않습니다.");
+            if (requestedKeys is not null && requestedKeys.Count != points.Count) throw new InvalidDataException("세션 위치를 실제 Recipe에서 전부 확인하지 못했습니다.");
+            return (plans, shots, targets, baseline, context, points, bases, appliedKeys, emptyOffsetKeys, imported);
+        }, token);
+        token.ThrowIfCancellationRequested();
         _sourceRun = capturedRun;
-        // An explicitly opened CSV is an intentional input to the CURRENT Recipe/Run, after
-        // Recipe/Head/Beam/design-position validation below. Historical Glass identity remains
-        // provenance; it is not a blanket prohibition on reinspection or correction.
-        // Automatic observations still do not acquire a correction receipt.
-        var lineage = true;
-        var context = new ST_MANUAL_CONTEXT(_recipe.Id, _sourceRun, Revision(_latest), CoordinateSignature())
-        { LineageValid = lineage, SourceResultPath = file?.FilePath ?? "" };
-        var points = new List<ST_MANUAL_POINT>();
-        var bases = new Dictionary<string, ST_MANUAL_OFFSET>(StringComparer.Ordinal);
-        var appliedKeys = new HashSet<string>(StringComparer.Ordinal);
-        var emptyOffsetKeys = new HashSet<string>(StringComparer.Ordinal);
-        var imported = new Dictionary<string, CManualInspectionImportedResult>(StringComparer.Ordinal);
-        _targets.Clear(); _baseline.Clear();
-        var matched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var beam in beamNos)
-        {
-            foreach (var target in _plans[beam].Points)
-            {
-                token.ThrowIfCancellationRequested();
-                // One normal view uses Beam11. Additional Beams are present only where imported data exists.
-                var matrix = CReviewShotNameFormatter.ToMatrixName(target.ShotNo, target.PixelCountX);
-                var rowKey = $"{target.CellNo}:{Normalize(matrix)}:B{beam}";
-                var row = fileRows.GetValueOrDefault(rowKey);
-                if (beam != defaultBeam && row is null && requestedKeys is null) continue;
-                if (row is not null)
-                {
-                    if (row.HeadNo != target.HeadNo || (row.DesignX.HasValue && Math.Abs(row.DesignX.Value - target.DesignX) > .000001)
-                        || (row.DesignY.HasValue && Math.Abs(row.DesignY.Value - target.DesignY) > .000001))
-                        throw new InvalidDataException($"{rowKey}: 결과의 Head/설계 좌표와 현재 Recipe가 다릅니다.");
-                    matched.Add(rowKey);
-                }
-                var key = $"C{target.CellNo}/H{target.HeadNo}/S{target.ShotNo}/B{beam}";
-                if (requestedKeys is not null && !requestedKeys.Contains(key)) continue;
-                var p = new ST_MANUAL_POINT(key, target.CellNo, target.HeadNo, target.ShotNo, beam, target.DesignX, target.DesignY)
-                { Row = (target.ShotNo - 1) / Math.Max(1, target.PixelCountX), Column = (target.ShotNo - 1) % Math.Max(1, target.PixelCountX),
-                  Masked = !target.Use || target.HeadNo <= 0 || target.ExclusionReason.Length > 0 };
-                var basis = baselineByRow.TryGetValue($"{target.CellNo}:{Normalize(matrix)}", out var offset)
-                    ? CManualInspectionCoordinateBridge.FromFile(offset, _parameters, Math.Max(1, target.HeadNo)) : ST_MANUAL_OFFSET.Zero;
-                if (offset is not null) appliedKeys.Add(key);
-                p = p with { HasAppliedOffsetEvidence=offset is { IsMeasurementOffsetInitialized: false }
-                    && (offset.IsDesignCoordinate || target.HeadNo is >= 1 and <= 8) };
-                if (offset is null || offset.IsMeasurementOffsetInitialized) emptyOffsetKeys.Add(p.OffsetKey);
-                if (observations.TryGetValue(rowKey, out var observation))
-                    imported[key] = new(observation.FilePath, observation.Row.SavedAt, observation.Origin);
-                if (row is not null && row.Judge is "OK" or "NG")
-                {
-                    var design = CManualInspectionCoordinateBridge.FromStage(row.ErrorX, row.ErrorY, _parameters, Math.Max(1, target.HeadNo));
-                    var measurement = Measurement(context, key, target.HeadNo, row.Judge, design,
-                        row.ErrorX, row.ErrorY, FormattableString.Invariant($"Stage-mm:{row.ErrorX:R},{row.ErrorY:R};Judge:{row.Judge}"))
-                        with { MeasuredAt = row.SavedAt };
-                    p = p with { Judge = row.Judge, Source = "IMPORTED", ErrorXUm = design.XUm, ErrorYUm = design.YUm,
-                        // An EDITED/MANUAL legacy row has a known working value, but its missing
-                        // original raw must not be invented from that value.
-                        OriginalMeasurement = row.ResultSource is "MEASURED" or "RETAINED" ? measurement : null, MeasurementVersion = 0 };
-                    if (file is not null && fileMeasurementModeMatches)
-                        p = p with { AdoptedFileMeasurement = measurement with
-                        {
-                            RawData = $"FILE RESULT · source={row.ResultSource} · glass={file.GlassId} · {measurement.RawData}"
-                        } };
-                }
-                else if (row is not null && row.Judge == "ERROR") p = p with { Judge = "ERROR", Source = "IMPORTED",
-                    OriginalMeasurement = new("ERROR", null, null, "", context.RecipeId, context.RunId, context.CoordinateSignature)
-                    { RawData = "IMPORTED ERROR · 원본 수신 실패, 숫자 편차 없음", MeasuredAt = row.SavedAt } };
-                if (row is not null && p.Source == "IMPORTED") p = p with { ExternalObservedAt = row.SavedAt };
-                // 자동 연결 결과는 Init 이전 측정값을 현재 작업값으로 되살리지 않는다.
-                // 다만 작업자가 직접 연 결과 파일은 의도적으로 선택한 측정 원본이므로,
-                // 현재 저장 Offset의 Init 상태와 별개로 화면·편집·보정 계산에 유지한다.
-                if (file is null && offset?.IsMeasurementOffsetInitialized == true
-                    && (row is null || row.SavedAt <= (offset.MeasurementInitializedAt ?? _latest.SavedAt)))
-                    p = p with { IsMeasurementOffsetInitialized = true, Judge = "UNMEASURED", Source = "OFFSET_INIT",
-                        ErrorXUm = null, ErrorYUm = null, AdoptedFileMeasurement = null };
-                else if(offset is null && p.Judge is not ("OK" or "NG"))
-                    p=p with { IsMeasurementOffsetInitialized=true };
-                points.Add(p); bases[key] = basis; _targets[key] = target;
-                _baseline[p.OffsetKey] = basis;
-            }
-        }
-        if (matched.Count != fileRows.Count) throw new InvalidDataException("현재 Recipe에서 찾을 수 없는 결과 위치가 있습니다. 행을 생략해 적용하지 않습니다.");
-        if (requestedKeys is not null && requestedKeys.Count != points.Count) throw new InvalidDataException("세션 위치를 실제 Recipe에서 전부 확인하지 못했습니다.");
+        (_plans, _shots, _targets, _baseline) = (loaded.plans, loaded.shots, loaded.targets, loaded.baseline);
         var widths = Enumerable.Range(1, 8).Select(h => Number(_parameters, $"H{h:00}_SCAN_FIELD_WIDTH_X", 110)).Where(x => x > 0).ToArray();
         var limits = new ST_MANUAL_LIMITS(30, 200, widths.DefaultIfEmpty(110).Min());
         var plan = _plans[defaultBeam];
         var consumed = new List<KeyValuePair<string, string>>();
         var appliedSources = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-        var receipts = Path.Combine(StateDirectory, "ApplySources", Digest(context.RunId));
+        var receipts = Path.Combine(StateDirectory, "ApplySources", Digest(loaded.context.RunId));
         if (Directory.Exists(receipts)) foreach (var path in Directory.EnumerateFiles(receipts, "point-*.json"))
         {
             token.ThrowIfCancellationRequested();
             var reservation = JsonSerializer.Deserialize<Reservation>(await System.IO.File.ReadAllTextAsync(path, token))
                 ?? throw new InvalidDataException("보정 소비 기록이 비었습니다.");
-            if (reservation.RunId != context.RunId) continue;
+            if (reservation.RunId != loaded.context.RunId) continue;
             if (!appliedSources.TryGetValue(reservation.SourcePath, out var applied))
-                appliedSources[reservation.SourcePath] = applied = await offsets.FindCommittedSourceApplication(context.RecipeId, reservation.SourcePath, token) is not null;
+                appliedSources[reservation.SourcePath] = applied = await offsets.FindCommittedSourceApplication(loaded.context.RecipeId, reservation.SourcePath, token) is not null;
             if (applied) consumed.Add(new(reservation.PointKey, reservation.MeasurementToken));
         }
         ConsumedMeasurements = consumed.AsReadOnly();
-        var legacyReason = await LegacyStateReason(legacyRun, product?.CreatedAt, context, token);
-        var source = new CManualInspectionSource(context, points, bases, limits, Field, plan.ToleranceX * 1000, plan.ToleranceY * 1000,
-            file?.FilePath ?? "", $"Beam {defaultBeam} · Shift {_shiftX:0.###}/{_shiftY:0.###} mm · DESIGN µm · {points.Count:N0}점"
-                + (imported.Count == 0 ? "" : $" · 다른 경로 결과 {imported.Count:N0}점 연결 · IMPORTED")
+        var legacyReason = await LegacyStateReason(legacyRun, product?.CreatedAt, loaded.context, token);
+        var source = new CManualInspectionSource(loaded.context, loaded.points, new ReadOnlyDictionary<string, ST_MANUAL_OFFSET>(loaded.bases), limits, Field, plan.ToleranceX * 1000, plan.ToleranceY * 1000,
+            file?.FilePath ?? "", $"Beam {defaultBeam} · Shift {_shiftX:0.###}/{_shiftY:0.###} mm · DESIGN µm · {loaded.points.Count:N0}점"
+                + (loaded.imported.Count == 0 ? "" : $" · 다른 경로 결과 {loaded.imported.Count:N0}점 연결 · IMPORTED")
                 + (file is null ? "" : " · 불러온 값을 현재 Recipe 작업에 사용 · 이동/측정/검증 후 보정 가능")
                 + (fileMeasurementModeMatches ? "" : $" · 장치 모드 불일치: 파일 Stage {Mode(file?.IsStageSimulation)}/Vision {Mode(file?.IsVisionSimulation)}, 현재 Stage {Mode(_sourceStageSimulation)}/Vision {Mode(_sourceVisionSimulation)} · 표시와 이동은 가능하지만 이 파일값으로 보정할 수 없습니다.")
                 + (file is null && !currentFrame.IsLinked ? " · 현재 기판/회차 미확인: 결과는 목록에서 선택 조회" : "")
                 + (rejectedFiles == 0 && rejectedRows == 0 ? "" : $" · 불일치/읽기 실패 {rejectedFiles:N0}파일/{rejectedRows:N0}행 자동 제외")
                 + (legacyReason.Length > 0 ? " · 이전 작업 이력은 보존합니다. 현재 Recipe 기준으로 새 측정·보정을 진행할 수 있습니다." : "")
-                + (file is null && resolvedCompletion.Ambiguous ? " · 현재 Product의 가공 Shift 출처가 달라 현재 Recipe의 Shift 0 기준을 사용합니다. 현재 위치를 확인하고 새로 측정하세요." : ""))
-        { ReadOnly = false, AppliedOffsetKeys = appliedKeys, ImportedResults = imported,StoredInitializedOffsetKeys=emptyOffsetKeys,
+                + (file is null && resolvedCompletion.Ambiguous ? " · 최근 가공 Shift의 Recipe/Product 출처가 달라 현재 Recipe의 Shift 0 기준을 사용합니다. 현재 위치를 확인하고 새로 측정하세요." : ""))
+        { ReadOnly = false, AppliedOffsetKeys = loaded.appliedKeys, ImportedResults = loaded.imported,StoredInitializedOffsetKeys=loaded.emptyOffsetKeys,
           CellLayouts = BuildCellLayouts(_parameters), GlassWidthMm = Number(_parameters,"GLASS_SIZE_X",0), GlassHeightMm = Number(_parameters,"GLASS_SIZE_Y",0),
-          RecentResults = catalog, ObservationFingerprint = ObservationFingerprint(external, file, _latest, context.CoordinateSignature),
+          RecentResults = catalog, ObservationFingerprint = await Task.Run(() => ObservationFingerprint(external, file, _latest, loaded.context.CoordinateSignature), token),
           ShiftOffsetXmm=_shiftX,ShiftOffsetYmm=_shiftY,ResultType=selectedResultType,
           ResultLineCount=file is null?0:Math.Max(file.LineCount,file.FineLineCount) };
-        source=source with { SavedOffsets=SavedSnapshot(source,_latest) };
+        source=source with { SavedOffsets=await Task.Run(() => SavedSnapshot(source,_latest), token) };
         // Loading is read-only, but the published coordinate context must be internally current.
         // This also detects same-path offset replacement through the store's content identity.
         await EnsureCurrentAsync(source, token);
@@ -639,7 +651,7 @@ public sealed class CManualInspectionBackend(
 
     public async Task<CManualInspectionSavedOffsetSnapshot?> ReadSavedOffsetSnapshotAsync(
         CManualInspectionSource source,CancellationToken token)
-        => (await ReadSavedState(source,token)).Source.SavedOffsets;
+        => (await ReadSavedState(source,token, snapshotOnly:true)).Source.SavedOffsets;
 
     public async Task<CManualInspectionSavedOffsetSnapshot?> ExportFinalOffsetBundleAsync(
         CManualInspectionSource source,string path,CancellationToken token)
@@ -754,7 +766,7 @@ public sealed class CManualInspectionBackend(
 
     private sealed record SavedRead(CManualInspectionBackend Adapter,CManualInspectionSource Source);
 
-    private async Task<SavedRead> ReadSavedState(CManualInspectionSource source,CancellationToken token)
+    private async Task<SavedRead> ReadSavedState(CManualInspectionSource source,CancellationToken token,bool snapshotOnly=false)
     {
         // None of the fields belonging to the live motion/candidate adapter are modified here.
         // This permits a read while a different tab saves, or this workspace keeps a pending draft.
@@ -776,57 +788,73 @@ public sealed class CManualInspectionBackend(
         reader._latest=await Task.Run(()=>offsets.LoadLatest(selected,token),token);
         if(!reader._latest.RecipeId.Equals(selected,StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("최종 보정 파일의 모델이 다릅니다.");
-        reader._latest=await reader.RestoreLegacyInitializationMetadata(reader._latest,token);
-        CReviewOffsetData.ApplyToParameters(reader._parameters,reader._latest);
+        reader._latest=await Task.Run(()=>reader.RestoreLegacyInitializationMetadata(reader._latest,token),token);
+        CReviewOffsetData.RemoveFromParameters(reader._parameters);
         reader._parameters["SHIFT_OFFSET_X"]=reader._shiftX.ToString("R",CultureInfo.InvariantCulture);
         reader._parameters["SHIFT_OFFSET_Y"]=reader._shiftY.ToString("R",CultureInfo.InvariantCulture);
         var split=Int(reader._parameters,"SPLITED_BEAM_COUNT");
         if(split<1) throw new InvalidDataException("최종 보정의 Beam 구성을 확인하세요.");
-        var beams=source.Points.Select(point=>point.BeamNo).Append(Math.Min(11,checked(split*split))).Distinct().ToArray();
-        if(beams.Any(beam=>beam<1 || beam>checked(split*split))) throw new InvalidDataException("최종 보정의 Beam 범위가 다릅니다.");
-        reader._plans=await Task.Run(()=>beams.ToDictionary(beam=>beam,
-            beam=>review.CreateAllPlan(reader._recipe,beam,reader._shiftX,reader._shiftY)),token);
-        var process=await Task.Run(()=>CShotCoordinatePlanBuilder.Build(reader._parameters),token);
-        reader._shots=process.Shots.ToDictionary(shot=>OffsetKey(shot.CellNo,shot.CellShotNo),StringComparer.Ordinal);
-        var rows=reader._latest.Rows.ToDictionary(row=>$"{row.CellId}:{Normalize(row.ShotId)}",StringComparer.OrdinalIgnoreCase);
-        var points=new List<ST_MANUAL_POINT>();
-        var values=new Dictionary<string,ST_MANUAL_OFFSET>(StringComparer.Ordinal);
-        var applied=new HashSet<string>(StringComparer.Ordinal);
-        var empty=new HashSet<string>(StringComparer.Ordinal);
-        foreach(var target in reader._plans.Values.SelectMany(plan=>plan.Points))
+        var current=await Task.Run(()=>
         {
-            token.ThrowIfCancellationRequested();
-            var key=$"C{target.CellNo}/H{target.HeadNo}/S{target.ShotNo}/B{target.BeamNo}";
-            var point=new ST_MANUAL_POINT(key,target.CellNo,target.HeadNo,target.ShotNo,target.BeamNo,target.DesignX,target.DesignY)
+            var beams=source.Points.Select(point=>point.BeamNo).Append(Math.Min(11,checked(split*split))).Distinct().ToArray();
+            if(beams.Any(beam=>beam<1 || beam>checked(split*split))) throw new InvalidDataException("최종 보정의 Beam 범위가 다릅니다.");
+            reader._plans=beams.ToDictionary(beam=>beam,
+                beam=>review.CreateAllPlan(reader._recipe,beam,reader._shiftX,reader._shiftY));
+            // The map reads design offsets only. Validate the saved rows in every case.
+            // Export still prepares process coordinates and its field evaluator.
+            var parameters=CReviewOffsetData.WithOffsets(reader._parameters, reader._latest);
+            if(!snapshotOnly)
             {
-                Row=(target.ShotNo-1)/Math.Max(1,target.PixelCountX),Column=(target.ShotNo-1)%Math.Max(1,target.PixelCountX),
-                Masked=!target.Use || target.HeadNo<=0 || target.ExclusionReason.Length>0
+                var process=CShotCoordinatePlanBuilder.Build(parameters);
+                reader._shots=process.Shots.ToDictionary(shot=>OffsetKey(shot.CellNo,shot.CellShotNo),StringComparer.Ordinal);
+            }
+            var rows=reader._latest.Rows.ToDictionary(row=>$"{row.CellId}:{Normalize(row.ShotId)}",StringComparer.OrdinalIgnoreCase);
+            var capacity=reader._plans.Values.Sum(plan=>plan.Points.Count);
+            var points=new List<ST_MANUAL_POINT>(capacity);
+            var values=new Dictionary<string,ST_MANUAL_OFFSET>(capacity,StringComparer.Ordinal);
+            var applied=new HashSet<string>(StringComparer.Ordinal);
+            var empty=new HashSet<string>(StringComparer.Ordinal);
+            foreach(var target in reader._plans.Values.SelectMany(plan=>plan.Points))
+            {
+                token.ThrowIfCancellationRequested();
+                var key=$"C{target.CellNo}/H{target.HeadNo}/S{target.ShotNo}/B{target.BeamNo}";
+                var point=new ST_MANUAL_POINT(key,target.CellNo,target.HeadNo,target.ShotNo,target.BeamNo,target.DesignX,target.DesignY)
+                {
+                    Row=(target.ShotNo-1)/Math.Max(1,target.PixelCountX),Column=(target.ShotNo-1)%Math.Max(1,target.PixelCountX),
+                    Masked=!target.Use || target.HeadNo<=0 || target.ExclusionReason.Length>0
+                };
+                var matrix=CReviewShotNameFormatter.ToMatrixName(target.ShotNo,target.PixelCountX);
+                rows.TryGetValue($"{target.CellNo}:{Normalize(matrix)}",out var row);
+                if(row is { IsDesignCoordinate:false,IsMeasurementOffsetInitialized:false } && target.HeadNo is <1 or >8)
+                    throw new InvalidDataException($"최종 보정의 Head가 미배정되어 SCANNER→DESIGN 변환을 확정할 수 없습니다. 파일: {reader._latest.FilePath} · Cell {target.CellNo} / Shot {matrix}. 실제 Head 배정 또는 원본 좌표계를 확인하세요.");
+                var basis=row is null?ST_MANUAL_OFFSET.Zero:CManualInspectionCoordinateBridge.FromFile(row,reader._parameters,Math.Max(1,target.HeadNo));
+                if(row is not null) applied.Add(key);
+                var offsetKey=point.OffsetKey;
+                if(row is null || row.IsMeasurementOffsetInitialized) empty.Add(offsetKey);
+                point=point with { IsMeasurementOffsetInitialized=empty.Contains(offsetKey),HasAppliedOffsetEvidence=row is { IsMeasurementOffsetInitialized:false }
+                    && (row.IsDesignCoordinate || target.HeadNo is >=1 and <=8) };
+                points.Add(point);values.Add(key,basis);
+                if(!snapshotOnly)
+                {
+                    reader._targets.Add(key,target);
+                    reader._baseline[offsetKey]=basis;
+                }
+            }
+            var geometry=points.ToDictionary(point=>point.Key,StringComparer.Ordinal);
+            foreach(var original in source.Points)
+                if(!geometry.TryGetValue(original.Key,out var actual) || original.CellNo!=actual.CellNo || original.HeadNo!=actual.HeadNo
+                    || original.ShotNo!=actual.ShotNo || original.BeamNo!=actual.BeamNo || original.Masked!=actual.Masked
+                    || original.XMm!=actual.XMm || original.YMm!=actual.YMm)
+                    throw new InvalidDataException("작업 화면과 현재 모델의 실제 위치가 달라 최종 저장 보정을 연결하지 않았습니다.");
+            var result=source with
+            {
+                Context=source.Context with { RevisionId=Revision(reader._latest),SourceResultPath="" },
+                Points=points.AsReadOnly(),Values=new ReadOnlyDictionary<string,ST_MANUAL_OFFSET>(values),AppliedOffsetKeys=applied.ToFrozenSet(StringComparer.Ordinal),
+                StoredInitializedOffsetKeys=empty.ToFrozenSet(StringComparer.Ordinal),SourcePath="",SavedOffsets=null,
+                InitializationCellNos=[],InitializationOffsetKeys=new HashSet<string>(StringComparer.Ordinal),HasExplicitMeasurementState=true
             };
-            var matrix=CReviewShotNameFormatter.ToMatrixName(target.ShotNo,target.PixelCountX);
-            rows.TryGetValue($"{target.CellNo}:{Normalize(matrix)}",out var row);
-            if(row is { IsDesignCoordinate:false,IsMeasurementOffsetInitialized:false } && target.HeadNo is <1 or >8)
-                throw new InvalidDataException($"최종 보정의 Head가 미배정되어 SCANNER→DESIGN 변환을 확정할 수 없습니다. 파일: {reader._latest.FilePath} · Cell {target.CellNo} / Shot {matrix}. 실제 Head 배정 또는 원본 좌표계를 확인하세요.");
-            var basis=row is null?ST_MANUAL_OFFSET.Zero:CManualInspectionCoordinateBridge.FromFile(row,reader._parameters,Math.Max(1,target.HeadNo));
-            if(row is not null) applied.Add(key);
-            if(row is null || row.IsMeasurementOffsetInitialized) empty.Add(point.OffsetKey);
-            point=point with { IsMeasurementOffsetInitialized=empty.Contains(point.OffsetKey),HasAppliedOffsetEvidence=row is { IsMeasurementOffsetInitialized:false }
-                && (row.IsDesignCoordinate || target.HeadNo is >=1 and <=8) };
-            points.Add(point);values.Add(key,basis);reader._targets.Add(key,target);reader._baseline[point.OffsetKey]=basis;
-        }
-        var geometry=points.ToDictionary(point=>point.Key,StringComparer.Ordinal);
-        foreach(var original in source.Points)
-            if(!geometry.TryGetValue(original.Key,out var actual) || original.CellNo!=actual.CellNo || original.HeadNo!=actual.HeadNo
-                || original.ShotNo!=actual.ShotNo || original.BeamNo!=actual.BeamNo || original.Masked!=actual.Masked
-                || original.XMm!=actual.XMm || original.YMm!=actual.YMm)
-                throw new InvalidDataException("작업 화면과 현재 모델의 실제 위치가 달라 최종 저장 보정을 연결하지 않았습니다.");
-        var current=source with
-        {
-            Context=source.Context with { RevisionId=Revision(reader._latest),SourceResultPath="" },
-            Points=points.ToArray(),Values=new ReadOnlyDictionary<string,ST_MANUAL_OFFSET>(values),AppliedOffsetKeys=applied.ToFrozenSet(StringComparer.Ordinal),
-            StoredInitializedOffsetKeys=empty.ToFrozenSet(StringComparer.Ordinal),SourcePath="",SavedOffsets=null,
-            InitializationCellNos=[],InitializationOffsetKeys=new HashSet<string>(StringComparer.Ordinal),HasExplicitMeasurementState=true
-        };
-        current=current with { SavedOffsets=SavedSnapshot(current,reader._latest) };
+            return result with { SavedOffsets=SavedSnapshot(result,reader._latest) };
+        },token);
         await reader.EnsureCurrentAsync(current,token);
         return new(reader,current);
     }
@@ -834,7 +862,7 @@ public sealed class CManualInspectionBackend(
     private static CManualInspectionSavedOffsetSnapshot SavedSnapshot(CManualInspectionSource source,ST_REVIEW_OFFSET_FILE_DATA file)
         => new(source.Context.RecipeId,source.Context.RunId,source.Context.CoordinateSignature,Revision(file),file.FilePath,file.FileName,
             string.IsNullOrWhiteSpace(file.FilePath)?null:file.SavedAt,file.ContentSha256,file.Rows.Count,file.Rows.Count(row=>row.IsMeasurementOffsetInitialized),
-            new ReadOnlyDictionary<string,ST_MANUAL_OFFSET>(source.Values.ToDictionary(pair=>pair.Key,pair=>pair.Value,StringComparer.Ordinal)),
+            source.Values,
             (source.StoredInitializedOffsetKeys??source.Points.Where(point=>point.IsMeasurementOffsetInitialized).Select(point=>point.OffsetKey).ToHashSet(StringComparer.Ordinal)).ToFrozenSet(StringComparer.Ordinal),
             source.AppliedOffsetKeys.ToFrozenSet(StringComparer.Ordinal));
 
@@ -1038,8 +1066,8 @@ public sealed class CManualInspectionBackend(
             nextLookup.TryGetValue($"{p.CellNo}:{Normalize(CReviewShotNameFormatter.ToMatrixName(p.ShotNo, _targets[p.Key].PixelCountX))}", out var row)
                 ? CManualInspectionCoordinateBridge.FromFile(row, _parameters, Math.Max(1, p.HeadNo)) : ST_MANUAL_OFFSET.Zero);
         var nextParameters = new Dictionary<string, string>(_parameters, StringComparer.OrdinalIgnoreCase);
-        CReviewOffsetData.ApplyToParameters(nextParameters, _latest! with { Rows = nextRows });
-        var rebuilt = await Task.Run(() => CShotCoordinatePlanBuilder.Build(nextParameters), token);
+        CReviewOffsetData.RemoveFromParameters(nextParameters);
+        var rebuilt = await Task.Run(() => CShotCoordinatePlanBuilder.Build(CReviewOffsetData.WithOffsets(nextParameters, _latest! with { Rows = nextRows })), token);
         var nextShots = rebuilt.Shots.ToDictionary(s => OffsetKey(s.CellNo, s.CellShotNo), StringComparer.Ordinal);
         manager?.Station().InvalidatePreparedReviewOffset();
         try
@@ -1193,8 +1221,8 @@ public sealed class CManualInspectionBackend(
         }).OrderBy(r=>r.CellNo).ThenBy(r=>r.ShotId,StringComparer.Ordinal).ToArray();
         var knownKeys=known.Select(r=>$"{r.CellNo}:{Normalize(r.ShotId)}").ToHashSet(StringComparer.OrdinalIgnoreCase);
         var parameters=new Dictionary<string,string>(_parameters,StringComparer.OrdinalIgnoreCase);
-        CReviewOffsetData.ApplyToParameters(parameters,_latest! with { Rows=workingRows });
-        var plan=await Task.Run(()=>CShotCoordinatePlanBuilder.Build(parameters),token);
+        CReviewOffsetData.RemoveFromParameters(parameters);
+        var plan=await Task.Run(()=>CShotCoordinatePlanBuilder.Build(CReviewOffsetData.WithOffsets(parameters, _latest! with { Rows=workingRows })),token);
         var bundle=new ST_MANUAL_OFFSET_BUNDLE
         {
             SchemaVersion=CManualInspectionOffsetBundle.Schema,ProgramVersion=CManualInspectionOffsetBundle.ProgramVersion,
@@ -1387,7 +1415,11 @@ public sealed class CManualInspectionBackend(
     private static (ST_MANUAL_MOF_COMPLETION? Completion, bool Ambiguous) ResolveCompletion(
         string selectedRecipeId, string? productRecipeId, DateTimeOffset? createdAt, ST_MANUAL_MOF_COMPLETION? completion)
     {
-        if (completion is null || createdAt is not null && completion.CompletedAt < createdAt) return (null, false);
+        if (completion is null) return (null, false);
+        if (!string.IsNullOrWhiteSpace(completion.RecipeId) &&
+            !completion.RecipeId.Trim().Equals(selectedRecipeId.Trim(), StringComparison.OrdinalIgnoreCase))
+            return (null, true);
+        if (createdAt is not null && completion.CompletedAt < createdAt) return (null, false);
         if (productRecipeId is not null && !productRecipeId.Equals(selectedRecipeId, StringComparison.OrdinalIgnoreCase))
             // The old completion format has no Recipe/Glass identity. Do not silently borrow its
             // nonzero Shift for another selected Recipe, or silently authorize a zero-shift move.
@@ -1426,7 +1458,14 @@ public sealed class CManualInspectionBackend(
     private static string DigestFile(string path) { using var stream = System.IO.File.OpenRead(path); return Convert.ToHexString(SHA256.HashData(stream)); }
     private static string Revision(ST_REVIEW_OFFSET_FILE_DATA value) => string.IsNullOrEmpty(value.FilePath) ? "INITIAL_ZERO"
         : Path.GetFullPath(value.FilePath) + (value.ContentSha256.Length > 0 ? "|SHA256:" + value.ContentSha256 : "");
-    private static string Normalize(string value) => new(value.Where(char.IsLetterOrDigit).Select(char.ToUpperInvariant).ToArray());
+    private static string Normalize(string value)
+    {
+        // Matrix names from the planner and the normal CSV path are already canonical.
+        foreach (var c in value)
+            if (!char.IsLetterOrDigit(c) || char.ToUpperInvariant(c) != c)
+                return new(value.Where(char.IsLetterOrDigit).Select(char.ToUpperInvariant).ToArray());
+        return value;
+    }
     private static bool SamePath(string left,string right)
     {
         if(string.IsNullOrWhiteSpace(left)||string.IsNullOrWhiteSpace(right))return false;

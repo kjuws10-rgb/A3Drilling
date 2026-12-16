@@ -30,6 +30,8 @@ namespace Drilling.UI.Menu.Menus
         private readonly Dictionary<string, object?> _lastNotifiedLiveValues = new(StringComparer.Ordinal);
         private static readonly object LivePropertyCacheLock = new();
         private static readonly Dictionary<string, PropertyInfo?> LivePropertyCache = new(StringComparer.Ordinal);
+        private readonly string _powerConfigRoot;
+        private readonly Action<string>? _onPowerLogWarning;
         private readonly CInterfaceManager _interfaceManager;
         private readonly CMotionManager _motionManager;
         private readonly CInterLockManager _interLockManager;
@@ -82,6 +84,8 @@ namespace Drilling.UI.Menu.Menus
         private bool _xpsJogStopPending;
         private string _xpsJogAxisId = "";
         private CancellationTokenSource? _picoJogCancellationSource;
+        private int _picoJogMotorNo;
+        private int _picoJogRequestVersion;
         private Task? _picoAllMoveTask;
         private Task? _picoMotionTask;
         private CancellationTokenSource? _powerMeterTuneCts;
@@ -108,7 +112,7 @@ namespace Drilling.UI.Menu.Menus
         private IReadOnlyList<ST_SYSTEM_PARAMETER>? _coordinateDisplayOptions, _coordinateDisplayMotors;
         private sealed record CoordinatePlanCache(string RecipeId, string OffsetVersion,
             IReadOnlyDictionary<string, string> SourceParameters, IReadOnlyDictionary<string, string> Parameters,
-            ST_SHOT_COORDINATE_PLAN? Plan = null);
+            ST_SHOT_COORDINATE_PLAN? Plan = null, ILookup<int, ST_HEAD_SHOT_POINT>? ShotsByCell = null);
         private sealed record CoordinateSelectionContext(string RecipeSelection, string Basis, int CellNo,
             ST_RECIPE_DEFINITION Recipe, ST_REVIEW_OFFSET_FILE_DATA Offset,
             IReadOnlyDictionary<string, string> Parameters, IReadOnlyList<ST_MONITOR_COORDINATE_VALUE_ROW> ValueRows,
@@ -228,9 +232,13 @@ namespace Drilling.UI.Menu.Menus
             Action refreshShellStatus, 
             Func<Task> refreshCurrentScreen, 
             Func<bool> canExecuteMonitorWriteCommand, 
-            string? logDirectory = null
+            string? logDirectory = null,
+            string? powerConfigRoot = null,
+            Action<string>? onPowerLogWarning = null
         )
         {
+            _powerConfigRoot = powerConfigRoot ?? Path.Combine(AppContext.BaseDirectory, "Config");
+            _onPowerLogWarning = onPowerLogWarning;
             LogViewer = new CMonitorLogViewerPanel(logDirectory ?? Path.Combine(AppContext.BaseDirectory, "Log"));
             _interfaceManager = interfaceManager;
             _motionManager = motionManager;
@@ -828,7 +836,6 @@ namespace Drilling.UI.Menu.Menus
                 SaveOperationFieldValues(selectedTab);
             }
 
-            var operationFields = CreateOperationFields(selectedTab, picoMotorStatus);
             var talonStatus = selectedTab == "LASER" ? monitorSnapshot.TalonStatus : ST_TALON_STATUS.Empty;
             var selectedLaserStatus = snapshot.Laser;
             var axisRows = CreateAxisRows(snapshot, _selectedAxisId);
@@ -852,10 +859,11 @@ namespace Drilling.UI.Menu.Menus
                 MultiMoveAxisRows = [];
             }
 
-            HeadSelectRows = CreateHeadSelectRows(selectedTab, GetSelectedHeadNumber(selectedTab), GetHeadDeviceModule(selectedTab), GetHeadDeviceNickPrefix(selectedTab));
+            HeadSelectRows = UpdateDisplayRows(HeadSelectRows, CreateHeadSelectRows(selectedTab, GetSelectedHeadNumber(selectedTab), GetHeadDeviceModule(selectedTab), GetHeadDeviceNickPrefix(selectedTab)));
+            var operationFields = CreateOperationFields(selectedTab, picoMotorStatus);
             LaserControlRows = CreateLaserControlRows(selectedTab, selectedLaserStatus, talonStatus, operationFields);
-            AttenuatorStatusItems = CreateAttenuatorStatusItems(selectedTab, snapshot);
-            AttenuatorSettingItems = CreateAttenuatorSettingItems(selectedTab, snapshot);
+            AttenuatorStatusItems = UpdateDisplayRows(AttenuatorStatusItems, CreateAttenuatorStatusItems(selectedTab, snapshot));
+            AttenuatorSettingItems = UpdateDisplayRows(AttenuatorSettingItems, CreateAttenuatorSettingItems(selectedTab, snapshot));
             ApplyProductDetails(product, productError, productRecipeDefinition);
             Apply(
                 CreateTabSections(tabs), 
@@ -893,10 +901,10 @@ namespace Drilling.UI.Menu.Menus
             ApplyCoordinateViewerData(coordinateViewerData);
             if (selectedTab == "PICO MOTOR")
             {
-                StatusRows = CreatePicoMotorStatusRows(picoMotorStatus);
+                StatusRows = UpdateDisplayRows(StatusRows, CreatePicoMotorStatusRows(picoMotorStatus));
                 OperationButtons = CreatePicoMotorOperationButtons();
                 ParameterRows = CreatePicoErrorRows();
-                PositionRows = CreatePicoMotorPositionRows(picoMotorStatus);
+                PositionRows = UpdateDisplayRows(PositionRows, CreatePicoMotorPositionRows(picoMotorStatus));
             }
 
             _lastLiveRefreshHash = CreateLiveRefreshHash(selectedTab, monitorSnapshot);
@@ -978,9 +986,9 @@ namespace Drilling.UI.Menu.Menus
                     var picoStatus = monitorSnapshot.PicoMotorStatus;
                     _selectedPicoMotorNo = Math.Clamp(picoStatus.SelectedMotorNo, 1, 4);
                     _picoMotorIsConnected = picoStatus.IsConnected;
-                    StatusRows = CreatePicoMotorStatusRows(picoStatus);
+                    StatusRows = UpdateDisplayRows(StatusRows, CreatePicoMotorStatusRows(picoStatus));
                     ParameterRows = CreatePicoErrorRows();
-                    PositionRows = CreatePicoMotorPositionRows(picoStatus);
+                    PositionRows = UpdateDisplayRows(PositionRows, CreatePicoMotorPositionRows(picoStatus));
                     UpdatePicoMotorOperationFields(picoStatus);
                     NotifyMonitorLiveProperties(nameof(StatusRows), nameof(ParameterRows), nameof(PositionRows), nameof(OperationFields), nameof(PicoConnectionButtons), nameof(PicoMotorSelectButtons));
                     return Task.CompletedTask;
@@ -990,18 +998,18 @@ namespace Drilling.UI.Menu.Menus
                 {
                     var talonStatus = monitorSnapshot.TalonStatus;
                     var selectedLaserStatus = snapshot.Laser;
-                    StatusRows = CreateStatusRows(selectedTab, snapshot, communication, GetSelectedHeadConnectionText(selectedTab), talonStatus);
+                    StatusRows = UpdateDisplayRows(StatusRows, CreateStatusRows(selectedTab, snapshot, communication, GetSelectedHeadConnectionText(selectedTab), talonStatus));
                     OperationButtons = CreateOperationButtons(selectedTab, selectedLaserStatus, talonStatus);
-                    HeadSelectRows = CreateHeadSelectRows(selectedTab, _selectedLaserNumber, EN_EQP_MODULE.TalonLaser, "TALON");
+                    HeadSelectRows = UpdateDisplayRows(HeadSelectRows, CreateHeadSelectRows(selectedTab, _selectedLaserNumber, EN_EQP_MODULE.TalonLaser, "TALON"));
                     LaserControlRows = CreateLaserControlRows(selectedTab, selectedLaserStatus, talonStatus, OperationFields);
-                    SummaryItems = CreateSummaryItems(selectedTab, snapshot);
+                    SummaryItems = UpdateDisplayRows(SummaryItems, CreateSummaryItems(selectedTab, snapshot));
                     PwmSettingRows = CreatePwmSettingRows(selectedTab);
-                    PwmDeviceRows = CreatePwmDeviceRows(selectedTab, snapshot);
+                    PwmDeviceRows = UpdateDisplayRows(PwmDeviceRows, CreatePwmDeviceRows(selectedTab, snapshot));
                     NotifyMonitorLiveProperties(nameof(StatusRows), nameof(OperationButtons), nameof(HeadSelectRows), nameof(LaserControlRows), nameof(SelectedHeadDeviceName), nameof(SummaryItems), nameof(PwmSettingRows), nameof(PwmDeviceRows));
                     return Task.CompletedTask;
                 }
 
-                StatusRows = CreateStatusRows(selectedTab, snapshot, communication, GetSelectedHeadConnectionText(selectedTab), ST_TALON_STATUS.Empty);
+                StatusRows = UpdateDisplayRows(StatusRows, CreateStatusRows(selectedTab, snapshot, communication, GetSelectedHeadConnectionText(selectedTab), ST_TALON_STATUS.Empty));
                 switch (selectedTab)
                 {
                     case "XPS":
@@ -1014,30 +1022,30 @@ namespace Drilling.UI.Menu.Menus
                             OnPropertyChanged(nameof(SelectedAxisRow));
                         }
 
-                        AxisRows = axisRows;
+                        AxisRows = UpdateAxisFeedback(axisRows);
                         UpdateMultiMoveAxisRows(snapshot);
                         NotifyMonitorLiveProperties(nameof(AxisRows), nameof(MultiMoveAxisRows), nameof(StatusRows), nameof(SelectedAxisRow));
                         break;
                     case "ATTENUATOR":
-                        HeadSelectRows = CreateHeadSelectRows(selectedTab, _selectedAttenuatorNumber, EN_EQP_MODULE.Attenuator, "ATT");
-                        SummaryItems = CreateSummaryItems(selectedTab, snapshot);
-                        AttenuatorStatusItems = CreateAttenuatorStatusItems(selectedTab, snapshot);
-                        AttenuatorSettingItems = CreateAttenuatorSettingItems(selectedTab, snapshot);
-                        PositionRows = CreatePositionRows(selectedTab, snapshot);
+                        HeadSelectRows = UpdateDisplayRows(HeadSelectRows, CreateHeadSelectRows(selectedTab, _selectedAttenuatorNumber, EN_EQP_MODULE.Attenuator, "ATT"));
+                        SummaryItems = UpdateDisplayRows(SummaryItems, CreateSummaryItems(selectedTab, snapshot));
+                        AttenuatorStatusItems = UpdateDisplayRows(AttenuatorStatusItems, CreateAttenuatorStatusItems(selectedTab, snapshot));
+                        AttenuatorSettingItems = UpdateDisplayRows(AttenuatorSettingItems, CreateAttenuatorSettingItems(selectedTab, snapshot));
+                        PositionRows = UpdateDisplayRows(PositionRows, CreatePositionRows(selectedTab, snapshot));
                         NotifyMonitorLiveProperties(nameof(StatusRows), nameof(HeadSelectRows), nameof(SelectedHeadDeviceName), nameof(SummaryItems), nameof(AttenuatorStatusItems), nameof(AttenuatorSettingItems), nameof(PositionRows));
                         break;
                     case "BET":
-                        HeadSelectRows = CreateHeadSelectRows(selectedTab, _selectedBetNumber, EN_EQP_MODULE.Bet, "BET");
-                        SummaryItems = CreateSummaryItems(selectedTab, snapshot);
-                        PositionRows = CreatePositionRows(selectedTab, snapshot);
+                        HeadSelectRows = UpdateDisplayRows(HeadSelectRows, CreateHeadSelectRows(selectedTab, _selectedBetNumber, EN_EQP_MODULE.Bet, "BET"));
+                        SummaryItems = UpdateDisplayRows(SummaryItems, CreateSummaryItems(selectedTab, snapshot));
+                        PositionRows = UpdateDisplayRows(PositionRows, CreatePositionRows(selectedTab, snapshot));
                         NotifyMonitorLiveProperties(nameof(StatusRows), nameof(HeadSelectRows), nameof(SelectedHeadDeviceName), nameof(SummaryItems), nameof(PositionRows));
                         break;
                     case "POWER METER":
                         UpdatePowerMeterGraph();
-                        HeadSelectRows = CreateHeadSelectRows(selectedTab, _selectedAttenuatorNumber, EN_EQP_MODULE.Attenuator, "ATT");
-                        SummaryItems = CreateSummaryItems(selectedTab, snapshot);
+                        HeadSelectRows = UpdateDisplayRows(HeadSelectRows, CreateHeadSelectRows(selectedTab, _selectedAttenuatorNumber, EN_EQP_MODULE.Attenuator, "ATT"));
+                        SummaryItems = UpdateDisplayRows(SummaryItems, CreateSummaryItems(selectedTab, snapshot));
                         PwmSettingRows = CreatePwmSettingRows(selectedTab);
-                        PwmDeviceRows = CreatePwmDeviceRows(selectedTab, snapshot);
+                        PwmDeviceRows = UpdateDisplayRows(PwmDeviceRows, CreatePwmDeviceRows(selectedTab, snapshot));
                         PwmRunButtons = CreatePwmRunButtons(selectedTab);
                         NotifyMonitorLiveProperties(
                             nameof(StatusRows), 
@@ -1199,16 +1207,11 @@ namespace Drilling.UI.Menu.Menus
 
         private static void AddMelsecValuesHash(ref HashCode hash, IReadOnlyDictionary<string, ST_MONITOR_MELSEC_VALUE> values)
         {
-            foreach (var item in values.OrderBy(GetMelsecValueKey, StringComparer.OrdinalIgnoreCase))
+            foreach (var item in values)
             {
                 hash.Add(item.Key, StringComparer.OrdinalIgnoreCase);
                 hash.Add(item.Value);
             }
-        }
-
-        private static string GetMelsecValueKey(KeyValuePair<string, ST_MONITOR_MELSEC_VALUE> item)
-        {
-            return item.Key;
         }
 
         private ST_MONITOR_STATUS_SNAPSHOT RefreshPowerMeterSnapshotFromCache(ST_MONITOR_STATUS_SNAPSHOT monitorSnapshot, CancellationToken cancellationToken)
@@ -1237,7 +1240,7 @@ namespace Drilling.UI.Menu.Menus
         {
             var tab = NormalizeMonitorTab(selectedTab);
             IReadOnlyList<ST_IO_STATUS> io = [];
-            var motors = tab is "ALL" or "XPS" ? _motionManager.GetAxisStatus(cancellationToken) : [];
+            var motors = tab is "ALL" or "XPS" ? _motionManager.GetCachedAxisStatus() : [];
             var laserStatus = tab is "ALL" ? _interfaceManager.GetLaserStatus(_selectedLaserNumber, cancellationToken) : CreateEmptyLaserStatus();
             var attenuatorStatus = tab is "ALL" or "ATTENUATOR" ? _interfaceManager.GetAttenuatorStatus(_selectedAttenuatorNumber, cancellationToken) : CreateEmptyAttenuatorStatus();
             var betStatus = tab is "ALL" or "BET" ? _interfaceManager.GetBETStatus(_selectedBetNumber, cancellationToken) : CreateEmptyBETStatus();
@@ -1273,6 +1276,8 @@ namespace Drilling.UI.Menu.Menus
                 ResetMelsecWriteLock();
             }
 
+            if (selectedTab != SelectedTab)
+                LockTiltOperation();
             _selectedTabSetter(selectedTab);
             _setStatusMessage($"Monitor tab {selectedTab} selected.");
             _refreshShellStatus();
@@ -1331,6 +1336,14 @@ namespace Drilling.UI.Menu.Menus
 
             _setStatusMessage($"Monitor {SelectedTab} H{number + 1:00} selected.");
             _refreshShellStatus();
+            if (SelectedTab is "ATTENUATOR" or "LASER" && !_liveRefreshRunning
+                && NormalizeMonitorScreenTab(_selectedTabAccessor()) == SelectedTab)
+            {
+                _lastLiveRefreshHash = null;
+                await RefreshLiveData();
+                NotifyMonitorLiveProperties(nameof(SelectedLaserName), nameof(SelectedHeadDeviceName));
+                return;
+            }
             await _refreshCurrentScreen();
         }
 
@@ -1372,7 +1385,14 @@ namespace Drilling.UI.Menu.Menus
                 return;
             }
 
+            var tab = SelectedTab;
+            var session = _tiltSession;
             var confirmationKey = NormalizeMonitorOperation(label);
+            if (!CanOperateTilt(tab, confirmationKey))
+            {
+                _setStatusMessage(TiltLockedMessage);
+                return;
+            }
             if ((isPowerMeterCommand || SelectedTab == "POWER METER") && confirmationKey != "STOP" && TryNotifyPowerMeterTuneLocked("DEVICE COMMAND"))
             {
                 return;
@@ -1405,6 +1425,9 @@ namespace Drilling.UI.Menu.Menus
                 return;
             }
 
+            if (tab != SelectedTab || (tab is "XPS" or "PICO MOTOR" && session != _tiltSession))
+                return;
+
             SaveOperationFieldValues(SelectedTab);
             if (isPowerMeterCommand || SelectedTab == "POWER METER")
             {
@@ -1422,6 +1445,10 @@ namespace Drilling.UI.Menu.Menus
                 "PICO MOTOR" => await ExecutePicoMotorOperation(label),
                 _ => new ST_DEVICE_COMMAND_RESULT(false, $"Monitor {SelectedTab} command is not connected yet: {label}")};
             _setStatusMessage(result.Message);
+            if (!result.IsSuccess && tab == "XPS")
+                CRecipeConfirmDialog.ShowWarning("XPS 동작 실패", result.Message);
+            if (!result.IsSuccess && tab == "BET" && result.Message.Contains("ERR:BET_MOVE_TIMEOUT:", StringComparison.Ordinal))
+                CRecipeConfirmDialog.ShowWarning("BET 위치 도달 시간 초과", result.Message);
             if (SelectedTab == "XPS")
             {
                 await _statusPollingService.RefreshMotorNowAsync();
@@ -1714,7 +1741,11 @@ namespace Drilling.UI.Menu.Menus
             public double InitialAttPosition { get; init; } = (AttMinimum + AttMaximum) / 2.0;
         }
 
-        private sealed record ST_POWER_METER_READ_RESULT(bool IsSuccess, double Power, string Message);
+        private sealed record ST_POWER_METER_READ_RESULT(bool IsSuccess, double Power, string Message)
+        {
+            public IReadOnlyList<double> Readings { get; init; } = Array.Empty<double>();
+            public DateTimeOffset? LastReadCompletedUtc { get; init; }
+        }
         private sealed record ST_POWER_METER_GRAPH_DATA(PointCollection Line, double TargetLineY, string MinText, string MaxText, string TargetText);
         private double ReadOperationField(string parameter, double defaultValue)
         {
@@ -1789,6 +1820,8 @@ namespace Drilling.UI.Menu.Menus
         )
         {
             DeviceTabs = deviceTabs;
+            if (selectedTab != SelectedTab)
+                LockTiltOperation();
             SelectedTab = selectedTab;
             Title = title;
             Subtitle = subtitle;
@@ -1797,19 +1830,19 @@ namespace Drilling.UI.Menu.Menus
             ParameterPanelTitle = parameterPanelTitle;
             TrendPanelTitle = trendPanelTitle;
             Tabs = tabs;
-            AxisRows = axisRows;
-            StatusRows = statusRows;
+            AxisRows = UpdateAxisFeedback(axisRows);
+            StatusRows = UpdateDisplayRows(StatusRows, statusRows);
             OperationButtons = operationButtons;
             OperationFields = operationFields;
             ParameterRows = parameterRows;
             BetTableRows = betTableRows;
             TrendPoints = trendPoints;
-            SummaryItems = summaryItems;
-            PositionRows = positionRows;
+            SummaryItems = UpdateDisplayRows(SummaryItems, summaryItems);
+            PositionRows = UpdateDisplayRows(PositionRows, positionRows);
             ProductItems = productItems;
             ProductHistoryRows = productHistoryRows;
             PwmSettingRows = pwmSettingRows;
-            PwmDeviceRows = pwmDeviceRows;
+            PwmDeviceRows = UpdateDisplayRows(PwmDeviceRows, pwmDeviceRows);
             PwmRunButtons = pwmRunButtons;
             PowerMeterTuneRows = powerMeterTuneRows;
             PowerMeterGraphLine = powerMeterGraphLine;
@@ -1973,6 +2006,30 @@ namespace Drilling.UI.Menu.Menus
                     NotifyMonitorLiveProperties(nameof(StatusRows), nameof(OperationButtons), nameof(OperationFields), nameof(ParameterRows), nameof(TrendPoints), nameof(SummaryItems));
                     break;
             }
+        }
+
+        private IReadOnlyList<ST_MONITOR_AXIS_ROW> UpdateAxisFeedback(IReadOnlyList<ST_MONITOR_AXIS_ROW> next)
+        {
+            if (AxisRows.Count != next.Count) return next;
+            for (int i = 0; i < next.Count; i++)
+            {
+                var row = AxisRows[i];
+                if (row.AxisId != next[i].AxisId || row.Axis != next[i].Axis || row.Name != next[i].Name)
+                    return next;
+            }
+            for (int i = 0; i < next.Count; i++) AxisRows[i].UpdateFeedback(next[i]);
+            return AxisRows;
+        }
+
+        // Keep the ItemsSource stable while polling. Editable fields retain their dedicated update paths.
+        private static IReadOnlyList<T> UpdateDisplayRows<T>(IReadOnlyList<T> current, IReadOnlyList<T> next)
+        {
+            if (current is not ObservableCollection<T> rows || rows.Count != next.Count)
+                return new ObservableCollection<T>(next);
+            for (int i = 0; i < next.Count; i++)
+                if (!EqualityComparer<T>.Default.Equals(rows[i], next[i]))
+                    rows[i] = next[i];
+            return rows;
         }
 
         private void NotifyMonitorLiveProperties(params string[] propertyNames)
@@ -2383,15 +2440,15 @@ namespace Drilling.UI.Menu.Menus
             {
                 "XPS" => [
                     CreateOperationField(tab, "ABS Target Position", "0.000", "mm"), 
-                    CreateOperationField(tab, "ABS Speed", "10.000", "mm/sec"), 
-                    CreateOperationField(tab, "ABS Acceleration", "100.000", "mm/sec2"), 
+                    CreateOperationField(tab, "ABS Speed", "0.500", "mm/sec"), 
+                    CreateOperationField(tab, "ABS Acceleration", "1.000", "mm/sec2"), 
                     CreateOperationField(tab, "REL Distance", "0.000", "mm"), 
-                    CreateOperationField(tab, "REL Speed", "10.000", "mm/sec"), 
-                    CreateOperationField(tab, "REL Acceleration", "100.000", "mm/sec2"), 
-                    CreateOperationField(tab, "Jog Speed", "10.000", "mm/sec"), 
-                    CreateOperationField(tab, "Jog Acceleration", "100.000", "mm/sec2"), 
-                    CreateOperationField(tab, "Multi Speed", "10.000", "mm/sec"), 
-                    CreateOperationField(tab, "Multi Acceleration", "100.000", "mm/sec2")
+                    CreateOperationField(tab, "REL Speed", "0.500", "mm/sec"), 
+                    CreateOperationField(tab, "REL Acceleration", "1.000", "mm/sec2"), 
+                    CreateOperationField(tab, "Jog Speed", "0.500", "mm/sec"), 
+                    CreateOperationField(tab, "Jog Acceleration", "1.000", "mm/sec2"), 
+                    CreateOperationField(tab, "Multi Speed", "0.500", "mm/sec"), 
+                    CreateOperationField(tab, "Multi Acceleration", "1.000", "mm/sec2")
                 ],
                 "LASER" => [
                     CreateOperationField(tab, "QSW", "20000", "Hz"), 
@@ -2436,6 +2493,12 @@ namespace Drilling.UI.Menu.Menus
 
         private ST_MONITOR_PARAMETER_ROW CreateOperationField(string tab, string parameter, string defaultValue, string unit, string commandLabel = "", IReadOnlyList<string>? valueOptions = null)
         {
+            if (tab == "XPS")
+            {
+                var maximum = XpsInputMaximum(parameter);
+                if (maximum > 0 && double.TryParse(defaultValue, NumberStyles.Float, CultureInfo.InvariantCulture, out var initial) && initial > maximum)
+                    defaultValue = maximum.ToString("G", CultureInfo.InvariantCulture);
+            }
             var value = _operationFieldValues.TryGetValue(CreateOperationFieldKey(tab, parameter), out var storedValue) ? NormalizeOperationFieldValue(storedValue, valueOptions) ?? defaultValue : defaultValue;
             return new ST_MONITOR_PARAMETER_ROW(parameter, value, unit, commandLabel: commandLabel, valueOptions: valueOptions ?? []);
         }
@@ -3257,7 +3320,7 @@ namespace Drilling.UI.Menu.Menus
                 || sourceParameters.Any(pair => !cached.SourceParameters.TryGetValue(pair.Key, out var value) || value != pair.Value))
             {
                 var parameters = await Task.Run(() => CReviewOffsetDisplaySnapshot.Create(recipe.Id, reviewOffsetFile)
-                    .ApplyToCopy(sourceParameters), cancellationToken);
+                    .ApplyForDisplay(sourceParameters), cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!SameSelection()) return SelectionChanged();
                 _coordinatePlanCache = cached = new(recipe.Id, offsetVersion, sourceParameters, parameters);
@@ -3281,10 +3344,18 @@ namespace Drilling.UI.Menu.Menus
             {
                 try
                 {
-                    coordinatePlan = cached.Plan ?? await Task.Run(() => CShotCoordinatePlanBuilder.Build(parameterMap), cancellationToken);
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (!SameSelection()) return SelectionChanged();
-                    if (cached.Plan is null) _coordinatePlanCache = cached with { Plan = coordinatePlan };
+                    if (cached.Plan is null)
+                    {
+                        var projected = await Task.Run(() =>
+                        {
+                            var plan = CShotCoordinatePlanBuilder.Build(parameterMap);
+                            return cached with { Plan = plan, ShotsByCell = plan.Shots.ToLookup(shot => shot.CellNo) };
+                        }, cancellationToken);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (!SameSelection()) return SelectionChanged();
+                        _coordinatePlanCache = cached = projected;
+                    }
+                    coordinatePlan = cached.Plan;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -3303,26 +3374,6 @@ namespace Drilling.UI.Menu.Menus
                 _coordinateSelectedShotKey = "";
             }
 
-            bool MatchesCellNo(global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT shot)
-            {
-                return shot.CellNo == _coordinateSelectedCellNo;
-            }
-
-            int SelectGroupRow(global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT shot)
-            {
-                return shot.GroupRow;
-            }
-
-            int SelectGroupColumn(global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT shot)
-            {
-                return shot.GroupColumn;
-            }
-
-            int SelectCellShotNo(global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT shot)
-            {
-                return shot.CellShotNo;
-            }
-
             ST_HEAD_SHOT_POINT? selectedShot = null;
             IReadOnlyList<ST_MONITOR_COORDINATE_SHOT_MATRIX_ROW> shotMatrixRows = [];
             var shotMap = new ST_COORDINATE_SHOT_MAP_RENDER(null, 680.0, 420.0);
@@ -3335,7 +3386,8 @@ namespace Drilling.UI.Menu.Menus
             CoordinateSelectionContext? selectionContext = null;
             if (_coordinateIsCellDetailVisible && coordinatePlan is not null)
             {
-                var selectedCellShots = coordinatePlan.Shots.Where(MatchesCellNo).OrderBy(SelectGroupRow).ThenBy(SelectGroupColumn).ThenBy(SelectCellShotNo).ToArray();
+                var selectedCellShots = cached.ShotsByCell![_coordinateSelectedCellNo]
+                    .OrderBy(shot => shot.GroupRow).ThenBy(shot => shot.GroupColumn).ThenBy(shot => shot.CellShotNo).ToArray();
                 bool MatchesItem(global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT shot)
                 {
                     return shot.ShotKey.Equals(_coordinateSelectedShotKey, StringComparison.OrdinalIgnoreCase);
@@ -3351,7 +3403,7 @@ namespace Drilling.UI.Menu.Menus
                 }
 
                 selectedShot = selectedCellShots.FirstOrDefault(MatchesItem);
-                shotMatrixRows = BuildCoordinateShotMatrixRows(coordinatePlan, parameterMap);
+                shotMatrixRows = BuildCoordinateShotMatrixRows(selectedCellShots, parameterMap);
                 var shotStates = shotMatrixRows
                     .SelectMany(row => row.Shots)
                     .ToDictionary(shot => shot.ShotKey, StringComparer.OrdinalIgnoreCase);
@@ -3361,7 +3413,8 @@ namespace Drilling.UI.Menu.Menus
                 string? yAxisLabel = null;
                 foreach (var shot in selectedCellShots)
                 {
-                    var calculation = BuildCoordinateCalculationRows(shot, parameterMap);
+                    var isSelected = shot.ShotKey.Equals(_coordinateSelectedShotKey, StringComparison.OrdinalIgnoreCase);
+                    var calculation = CalculateCoordinate(shot, parameterMap, details: isSelected);
                     xAxisLabel ??= calculation.XAxisLabel;
                     yAxisLabel ??= calculation.YAxisLabel;
                     shotStates.TryGetValue(shot.ShotKey, out var shotState);
@@ -3370,7 +3423,6 @@ namespace Drilling.UI.Menu.Menus
                         : shotState?.IsChessSkipped == true
                             ? "CHESS"
                             : "SHOT";
-                    var isSelected = shot.ShotKey.Equals(_coordinateSelectedShotKey, StringComparison.OrdinalIgnoreCase);
                     coordinateRows.Add(new ST_MONITOR_COORDINATE_SHOT_COORDINATE_ROW(
                         shot.ShotKey,
                         CReviewShotNameFormatter.ToMatrixName(shot.CellShotNo, shot.GroupCountX),
@@ -3634,6 +3686,13 @@ namespace Drilling.UI.Menu.Menus
             ST_HEAD_SHOT_POINT point,
             IReadOnlyDictionary<string, string> parameters)
         {
+            return CalculateCoordinate(point, parameters, details: true);
+        }
+
+        // Keep the arithmetic and accumulation order identical in the list and the selected shot.
+        private ST_MONITOR_COORDINATE_CALCULATION_RESULT CalculateCoordinate(
+            ST_HEAD_SHOT_POINT point, IReadOnlyDictionary<string, string> parameters, bool details)
+        {
             var basis = NormalizeCoordinateBasis(_coordinateBasis);
             var scannerTransform = CScannerAxisTransform.Read(parameters, point.HeadNo);
             var stageScanDirectionY = ReadCoordinateDirection(parameters, -1.0, "STAGE_SCAN_DIRECTION_Y");
@@ -3657,7 +3716,7 @@ namespace Drilling.UI.Menu.Menus
                 ("RECIPE", "RECIPE OFFSET", recipeDesignOffset.X, recipeDesignOffset.Y, point.RecipeOffsetX, point.RecipeOffsetY, "Per-shot recipe offset"),
                 ("HEAD_DEFAULT", "HEAD DEFAULT OFFSET", point.HeadDefaultOffsetX, point.HeadDefaultOffsetY, headDefaultScannerOffset.X, headDefaultScannerOffset.Y, "Head installation correction"),
                 ("FIRST_BEAM", "FIRST BEAM OFFSET", point.FirstBeamOffsetX, point.FirstBeamOffsetY, firstBeamScannerOffset.X, firstBeamScannerOffset.Y, "DOE first-beam correction"),
-                ("REVIEW", "REVIEW OFFSET", reviewDesignOffset.X, reviewDesignOffset.Y, point.ReviewOffsetX, point.ReviewOffsetY, BuildCoordinateReviewOffsetDescription(point, parameters)),
+                ("REVIEW", "REVIEW OFFSET", reviewDesignOffset.X, reviewDesignOffset.Y, point.ReviewOffsetX, point.ReviewOffsetY, details ? BuildCoordinateReviewOffsetDescription(point, parameters) : ""),
                 ("ALIGN", "ALIGN OFFSET", point.AlignOffsetX, point.AlignOffsetY, point.AlignScannerOffsetX, point.AlignScannerOffsetY, "Align / distortion correction"),
                 ("SHIFT", "SHIFT OFFSET", point.ShiftOffsetX, point.ShiftOffsetY, point.ShiftScannerOffsetX, point.ShiftScannerOffsetY, "Current manual process shift")
             };
@@ -3684,18 +3743,21 @@ namespace Drilling.UI.Menu.Menus
                 baseY = scannerBaseY;
                 xAxisLabel = $"H{point.HeadNo:00} GX";
                 yAxisLabel = $"H{point.HeadNo:00} GY";
-                var scannerXDesignDirection = CScannerAxisTransform.ScannerOffsetToDesign(
-                    parameters,
-                    point.HeadNo,
-                    1.0,
-                    0.0);
-                var scannerYDesignDirection = CScannerAxisTransform.ScannerOffsetToDesign(
-                    parameters,
-                    point.HeadNo,
-                    0.0,
-                    1.0);
-                xPositiveDirection = new Vector(scannerXDesignDirection.X, scannerXDesignDirection.Y);
-                yPositiveDirection = new Vector(scannerYDesignDirection.X, scannerYDesignDirection.Y);
+                if (details)
+                {
+                    var scannerXDesignDirection = CScannerAxisTransform.ScannerOffsetToDesign(
+                        parameters,
+                        point.HeadNo,
+                        1.0,
+                        0.0);
+                    var scannerYDesignDirection = CScannerAxisTransform.ScannerOffsetToDesign(
+                        parameters,
+                        point.HeadNo,
+                        0.0,
+                        1.0);
+                    xPositiveDirection = new Vector(scannerXDesignDirection.X, scannerXDesignDirection.Y);
+                    yPositiveDirection = new Vector(scannerYDesignDirection.X, scannerYDesignDirection.Y);
+                }
             }
             else if (basis == "REVIEW_CAMERA")
             {
@@ -3714,7 +3776,7 @@ namespace Drilling.UI.Menu.Menus
                 yAxisLabel = "DESIGN Y";
             }
 
-            var rows = new List<ST_MONITOR_COORDINATE_CALCULATION_ROW>(components.Length + 2)
+            var rows = !details ? null : new List<ST_MONITOR_COORDINATE_CALCULATION_ROW>(components.Length + 2)
             {
                 new("BASE", "BASE POSITION", FormatCoordinateValue(baseX), FormatCoordinateValue(baseY), "mm", $"{GetCoordinateBasisName(basis)} position before selectable offsets", false, false)
             };
@@ -3740,6 +3802,7 @@ namespace Drilling.UI.Menu.Menus
                     deltaY += converted.Y;
                 }
 
+                if (rows is null) continue;
                 var emptyReview = component.Key == "REVIEW" && !CReviewOffsetData.HasMeasurementValue(parameters, CoordinateReviewOffsetPrefix(point));
                 rows.Add(new ST_MONITOR_COORDINATE_CALCULATION_ROW(
                     component.Key,
@@ -3754,7 +3817,7 @@ namespace Drilling.UI.Menu.Menus
                     selected));
             }
 
-            if (isReviewCamera)
+            if (isReviewCamera && rows is not null)
             {
                 rows.Add(new ST_MONITOR_COORDINATE_CALCULATION_ROW(
                     "MACHINING_RESULT",
@@ -3770,7 +3833,7 @@ namespace Drilling.UI.Menu.Menus
 
             var appliedX = baseX + deltaX;
             var appliedY = baseY + deltaY;
-            rows.Add(new ST_MONITOR_COORDINATE_CALCULATION_ROW(
+            rows?.Add(new ST_MONITOR_COORDINATE_CALCULATION_ROW(
                 "RESULT",
                 isReviewCamera ? "INSPECTION POSITION" : "APPLIED POSITION",
                 FormatCoordinateValue(appliedX),
@@ -3781,7 +3844,7 @@ namespace Drilling.UI.Menu.Menus
                 false,
                 true));
             return new ST_MONITOR_COORDINATE_CALCULATION_RESULT(
-                rows,
+                rows is null ? Array.Empty<ST_MONITOR_COORDINATE_CALCULATION_ROW>() : rows,
                 xAxisLabel,
                 yAxisLabel,
                 baseX,
@@ -3821,34 +3884,9 @@ namespace Drilling.UI.Menu.Menus
             ];
         }
 
-        private IReadOnlyList<ST_MONITOR_COORDINATE_SHOT_MATRIX_ROW> BuildCoordinateShotMatrixRows(ST_SHOT_COORDINATE_PLAN coordinatePlan, IReadOnlyDictionary<string, string> parameters)
+        private IReadOnlyList<ST_MONITOR_COORDINATE_SHOT_MATRIX_ROW> BuildCoordinateShotMatrixRows(IReadOnlyList<ST_HEAD_SHOT_POINT> sortedCellShots, IReadOnlyDictionary<string, string> parameters)
         {
             var shotMaskingPlan = CRecipeShotMaskingPlan.Build(parameters);
-            bool MatchesCellNo(global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT shot)
-            {
-                return shot.CellNo == _coordinateSelectedCellNo;
-            }
-
-            int SelectGroupRow(global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT shot)
-            {
-                return shot.GroupRow;
-            }
-
-            int SelectKey(global::System.Linq.IGrouping<int, global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT> group)
-            {
-                return group.Key;
-            }
-
-            int SelectGroupColumn(global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT shot)
-            {
-                return shot.GroupColumn;
-            }
-
-            int SelectCellShotNo(global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT shot)
-            {
-                return shot.CellShotNo;
-            }
-
             global::Drilling.UI.Menu.Menus.ST_MONITOR_COORDINATE_SHOT_BUTTON BuildMonitor(global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT shot)
             {
                 var maskingState = shotMaskingPlan.EvaluateShot(shot);
@@ -3868,12 +3906,9 @@ namespace Drilling.UI.Menu.Menus
                 );
             }
 
-            global::Drilling.UI.Menu.Menus.ST_MONITOR_COORDINATE_SHOT_MATRIX_ROW BuildMonitor2(global::System.Linq.IGrouping<int, global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT> group)
-            {
-                return new ST_MONITOR_COORDINATE_SHOT_MATRIX_ROW(group.Key + 1, group.OrderBy(SelectGroupColumn).ThenBy(SelectCellShotNo).Select(BuildMonitor).ToArray());
-            }
-
-            return coordinatePlan.Shots.Where(MatchesCellNo).GroupBy(SelectGroupRow).OrderBy(SelectKey).Select(BuildMonitor2).ToArray();
+            return sortedCellShots.GroupBy(shot => shot.GroupRow)
+                .Select(group => new ST_MONITOR_COORDINATE_SHOT_MATRIX_ROW(group.Key + 1, group.Select(BuildMonitor).ToArray()))
+                .ToArray();
         }
 
         private static ST_COORDINATE_SHOT_MAP_RENDER BuildCoordinateShotMap(
@@ -5063,6 +5098,10 @@ namespace Drilling.UI.Menu.Menus
         private async Task<ST_DEVICE_COMMAND_RESULT> ExecuteMotorOperation(string label)
         {
             var key = NormalizeMonitorOperation(label);
+            var session = _tiltSession;
+            var axisId = _selectedAxisId;
+            if (SelectedTab != "XPS" || !CanOperateTilt("XPS", key))
+                return new(false, TiltLockedMessage);
             if (key == "MULTIABSMOVE")
             {
                 return await ExecuteXpsMultiMove();
@@ -5097,6 +5136,8 @@ namespace Drilling.UI.Menu.Menus
                 }
             }
 
+            if (session != _tiltSession || axisId != _selectedAxisId)
+                return new(false, "XPS 잠금 상태 또는 선택 축이 변경되었습니다.");
             if (command.Command is EN_MOTION_COMMAND.MoveAbs or EN_MOTION_COMMAND.MoveRel)
             {
                 var profileName = command.Command == EN_MOTION_COMMAND.MoveAbs ? "ABS" : "REL";
@@ -5107,7 +5148,9 @@ namespace Drilling.UI.Menu.Menus
                 }
             }
 
-            var result = await _motionManager.ExecuteMotionCommand(_selectedAxisId, command.Command, command.Parameter);
+            if (session != _tiltSession || axisId != _selectedAxisId)
+                return new(false, "XPS 잠금 상태 또는 선택 축이 변경되었습니다.");
+            var result = await _motionManager.ExecuteMotionCommand(axisId, command.Command, command.Parameter);
             var message = result.IsSuccess ? $"Motion {_selectedAxisId} {command.Name} command OK." : result.Message;
             return new ST_DEVICE_COMMAND_RESULT(result.IsSuccess, message);
         }
@@ -5119,16 +5162,17 @@ namespace Drilling.UI.Menu.Menus
                 return row.IsSelected;
             }
 
+            var session = _tiltSession;
+            if (!IsXpsOperationUnlocked)
+                return new(false, TiltLockedMessage);
             var selectedRows = MultiMoveAxisRows.Where(IsIsSelected).ToArray();
             if (selectedRows.Length == 0)
             {
                 return new ST_DEVICE_COMMAND_RESULT(false, "Select at least one XPS axis for MULTI MOVE.");
             }
 
-            if (!TryReadPositiveOperationField("Multi Speed", out var speed) || !TryReadPositiveOperationField("Multi Acceleration", out var acceleration))
-            {
-                return new ST_DEVICE_COMMAND_RESULT(false, "XPS MULTI MOVE speed and acceleration must be greater than 0.");
-            }
+            if (!TryReadXpsProfile("Multi", out var speed, out var acceleration))
+                return new(false, XpsProfileLimitMessage("Multi"));
 
             var requests = new List<ST_MOTION_ABS_MOVE_REQUEST>(selectedRows.Length);
             foreach (var row in selectedRows)
@@ -5147,6 +5191,8 @@ namespace Drilling.UI.Menu.Menus
                 return new ST_DEVICE_COMMAND_RESULT(false, $"XPS MULTI MOVE blocked by InterLock. {blockDetail}");
             }
 
+            if (session != _tiltSession || !IsXpsOperationUnlocked)
+                return new(false, TiltLockedMessage);
             return await _motionManager.ExecuteAbsoluteMoves(requests);
         }
 
@@ -5157,6 +5203,8 @@ namespace Drilling.UI.Menu.Menus
                 return;
             }
 
+            if (!IsXpsOperationUnlocked || !EnsureMonitorWriteCommandAllowed("XPS JOG"))
+                return;
             SaveOperationFieldValues(SelectedTab);
             var requestVersion = ++_xpsJogRequestVersion;
             var axisId = _selectedAxisId;
@@ -5174,15 +5222,21 @@ namespace Drilling.UI.Menu.Menus
                 {
                     CancelXpsJogRequest(requestVersion);
                     _setStatusMessage($"Motion {axisId} JOG blocked by InterLock. {blockDetail}");
+                    CRecipeConfirmDialog.ShowWarning("XPS JOG 차단", blockDetail);
                     return;
                 }
 
-                var velocity = Math.Abs(ReadOperationField("Jog Speed", 0.0));
-                var acceleration = Math.Abs(ReadOperationField("Jog Acceleration", 0.0));
-                if (velocity <= 0.0 || acceleration <= 0.0)
+                if (axisId != _selectedAxisId)
                 {
                     CancelXpsJogRequest(requestVersion);
-                    _setStatusMessage("XPS JOG velocity and acceleration must be greater than 0.");
+                    return;
+                }
+                if (!TryReadXpsProfile("Jog", out var velocity, out var acceleration))
+                {
+                    CancelXpsJogRequest(requestVersion);
+                    var error = XpsProfileLimitMessage("Jog");
+                    _setStatusMessage(error);
+                    CRecipeConfirmDialog.ShowWarning("XPS JOG 입력 오류", error);
                     return;
                 }
 
@@ -5201,6 +5255,11 @@ namespace Drilling.UI.Menu.Menus
                     return;
                 }
 
+                if (!result.IsSuccess)
+                {
+                    CancelXpsJogRequest(requestVersion);
+                    CRecipeConfirmDialog.ShowWarning("XPS JOG 실패", result.Message);
+                }
                 _setStatusMessage(result.IsSuccess ? $"Motion {axisId} JOG {(positive ? "+" : "-")} started." : result.Message);
                 _refreshShellStatus();
             }
@@ -5259,24 +5318,23 @@ namespace Drilling.UI.Menu.Menus
         public void ReportXpsJogFailure(Exception exception)
         {
             _setStatusMessage($"XPS JOG command failed. {exception.Message}");
+            CRecipeConfirmDialog.ShowWarning("XPS JOG 실패", exception.Message);
             _refreshShellStatus();
         }
 
         private async Task<ST_DEVICE_COMMAND_RESULT> ApplyXpsMoveProfile(string profileName)
         {
-            var velocity = Math.Abs(ReadOperationField($"{profileName} Speed", 0.0));
-            var acceleration = Math.Abs(ReadOperationField($"{profileName} Acceleration", 0.0));
-            if (velocity <= 0.0 || acceleration <= 0.0)
-            {
-                return new ST_DEVICE_COMMAND_RESULT(false, "XPS move velocity and acceleration must be greater than 0.");
-            }
+            if (!IsXpsOperationUnlocked)
+                return new(false, TiltLockedMessage);
+            if (!TryReadXpsProfile(profileName, out var velocity, out var acceleration))
+                return new(false, XpsProfileLimitMessage(profileName));
 
             return await _motionManager.ExecuteMotionCommand(_selectedAxisId, EN_MOTION_COMMAND.SetProfile, velocity, parameter2: acceleration);
         }
 
         private bool IsCurrentXpsJogRequest(int requestVersion, string axisId)
         {
-            return _xpsJogRequested && requestVersion == _xpsJogRequestVersion && _xpsJogAxisId.Equals(axisId, StringComparison.OrdinalIgnoreCase);
+            return IsXpsOperationUnlocked && _xpsJogRequested && requestVersion == _xpsJogRequestVersion && _xpsJogAxisId.Equals(axisId, StringComparison.OrdinalIgnoreCase);
         }
 
         private void CancelXpsJogRequest(int requestVersion)
@@ -5485,11 +5543,12 @@ namespace Drilling.UI.Menu.Menus
 
         private async Task<ST_DEVICE_COMMAND_RESULT> ExecuteBETOperation(string label)
         {
+            var head = _selectedBetNumber;
             var key = NormalizeMonitorOperation(label);
             if (key == "REFRESH")
             {
-                var status = await Task.Run(() => _interfaceManager.RefreshBETStatus(_selectedBetNumber));
-                return new ST_DEVICE_COMMAND_RESULT(true, $"H{_selectedBetNumber + 1:00} BET refreshed. MAG {status.CurrentMagnification.ToString("F3", CultureInfo.InvariantCulture)}, DIV {status.CurrentDivergence.ToString("F3", CultureInfo.InvariantCulture)}.");
+                var status = await Task.Run(() => _interfaceManager.RefreshBETStatus(head));
+                return new ST_DEVICE_COMMAND_RESULT(true, $"H{head + 1:00} BET refreshed. MAG {status.CurrentMagnification.ToString("F3", CultureInfo.InvariantCulture)}, DIV {status.CurrentDivergence.ToString("F3", CultureInfo.InvariantCulture)}.");
             }
 
             if (key == "SAVETABLE")
@@ -5507,8 +5566,8 @@ namespace Drilling.UI.Menu.Menus
                 }
 
                 var tableIndex = Math.Max(0, tableNo);
-                var tableResult = await _interfaceManager.ExecuteBETCommand(_selectedBetNumber, EN_BET_COMMAND.MoveTable, tableIndex);
-                var tableMessage = tableResult.IsSuccess ? $"H{_selectedBetNumber + 1:00} BET MOVE TABLE {tableIndex} command OK. Response: {tableResult.Message}" : $"H{_selectedBetNumber + 1:00} BET MOVE TABLE {tableIndex} command failed. {tableResult.Message}";
+                var tableResult = await _interfaceManager.ExecuteBETCommand(head, EN_BET_COMMAND.MoveTable, tableIndex);
+                var tableMessage = tableResult.IsSuccess ? $"H{head + 1:00} BET MOVE TABLE {tableIndex} command OK. Response: {tableResult.Message}" : $"H{head + 1:00} BET MOVE TABLE {tableIndex} command failed. {tableResult.Message}";
                 return new ST_DEVICE_COMMAND_RESULT(tableResult.IsSuccess, tableMessage);
             }
 
@@ -5527,8 +5586,8 @@ namespace Drilling.UI.Menu.Menus
                 return new ST_DEVICE_COMMAND_RESULT(false, $"Unknown BET monitor command: {label}");
             }
 
-            var result = await _interfaceManager.ExecuteBETCommand(_selectedBetNumber, command.Command, command.Parameter1, command.Parameter2);
-            var message = result.IsSuccess ? $"H{_selectedBetNumber + 1:00} BET {command.Name} command OK. Response: {result.Message}" : $"H{_selectedBetNumber + 1:00} BET {command.Name} command failed. {result.Message}";
+            var result = await _interfaceManager.ExecuteBETCommand(head, command.Command, command.Parameter1, command.Parameter2);
+            var message = result.IsSuccess ? $"H{head + 1:00} BET {command.Name} command OK. Response: {result.Message}" : $"H{head + 1:00} BET {command.Name} command failed. {result.Message}";
             return new ST_DEVICE_COMMAND_RESULT(result.IsSuccess, message);
         }
 
@@ -5576,6 +5635,8 @@ namespace Drilling.UI.Menu.Menus
         private async Task<ST_DEVICE_COMMAND_RESULT> ExecutePicoMotorOperation(string label)
         {
             var key = NormalizeMonitorOperation(label);
+            if (SelectedTab != "PICO MOTOR" || !CanOperateTilt("PICO MOTOR", key))
+                return new(false, TiltLockedMessage);
             if (key is "ALLMOTOR1" or "ALLMOTOR2" or "ALLMOTOR3" or "ALLMOTOR4")
             {
                 var motorNo = key[^1] - '0';
@@ -5682,7 +5743,7 @@ namespace Drilling.UI.Menu.Menus
 
         private async Task StartPicoJog(object? parameter)
         {
-            if (!EnsureMonitorWriteCommandAllowed("PICO_MOTOR JOG"))
+            if (!IsDoeOperationUnlocked || !EnsureMonitorWriteCommandAllowed("PICO_MOTOR JOG"))
             {
                 return;
             }
@@ -5695,17 +5756,20 @@ namespace Drilling.UI.Menu.Menus
 
             var label = GetMonitorOperationLabel(parameter);
             var command = label.Contains('+', StringComparison.Ordinal) ? EN_PICO_MOTOR_COMMAND.JogPositive : EN_PICO_MOTOR_COMMAND.JogNegative;
+            var request = ++_picoJogRequestVersion;
+            var motor = _selectedPicoMotorNo;
             await _picoJogCommandLock.WaitAsync();
             try
             {
-                _picoJogCancellationSource?.Cancel();
-                _picoJogCancellationSource?.Dispose();
+                if (request != _picoJogRequestVersion || !IsDoeOperationUnlocked || motor != _selectedPicoMotorNo || _picoJogCancellationSource != null)
+                    return;
+                _picoJogMotorNo = motor;
                 _picoJogCancellationSource = new CancellationTokenSource();
-                var result = await _interfaceManager.ExecutePicoMotorCommand(command, _selectedPicoMotorNo);
+                var result = await _interfaceManager.ExecutePicoMotorCommand(command, motor);
                 _setStatusMessage(result.IsSuccess ? $"PICO_MOTOR {label} started." : $"PICO_MOTOR {label} failed. {result.Message}");
-                if (result.IsSuccess && IsPicoMotorSimulation())
+                if (result.IsSuccess && IsPicoMotorSimulation() && request == _picoJogRequestVersion && IsDoeOperationUnlocked)
                 {
-                    _ = RunPicoJogSimulation(command, _picoJogCancellationSource.Token);
+                    _ = RunPicoJogSimulation(command, motor, _picoJogCancellationSource.Token);
                 }
             }
             finally
@@ -5716,23 +5780,17 @@ namespace Drilling.UI.Menu.Menus
 
         private async Task StopPicoJog()
         {
-            if (!EnsureMonitorWriteCommandAllowed("PICO_MOTOR JOG STOP"))
-            {
-                return;
-            }
-
-            if (SelectedTab != "PICO MOTOR")
-            {
-                return;
-            }
-
+            // A pending press must not start after mouse release, re-lock or navigation.
+            ++_picoJogRequestVersion;
+            _picoJogCancellationSource?.Cancel();
             await _picoJogCommandLock.WaitAsync();
             try
             {
-                _picoJogCancellationSource?.Cancel();
-                _picoJogCancellationSource?.Dispose();
+                if (_picoJogCancellationSource == null)
+                    return;
+                _picoJogCancellationSource.Dispose();
                 _picoJogCancellationSource = null;
-                var result = await _interfaceManager.ExecutePicoMotorCommand(EN_PICO_MOTOR_COMMAND.StopMotion, _selectedPicoMotorNo);
+                var result = await _interfaceManager.ExecutePicoMotorCommand(EN_PICO_MOTOR_COMMAND.StopMotion, _picoJogMotorNo);
                 _setStatusMessage(result.IsSuccess ? "PICO_MOTOR JOG stopped." : $"PICO_MOTOR JOG stop failed. {result.Message}");
             }
             finally
@@ -5752,14 +5810,14 @@ namespace Drilling.UI.Menu.Menus
             return data is not null && _interfaceManager.IsSimul(data.Device, data.Number);
         }
 
-        private async Task RunPicoJogSimulation(EN_PICO_MOTOR_COMMAND command, CancellationToken cancellationToken)
+        private async Task RunPicoJogSimulation(EN_PICO_MOTOR_COMMAND command, int motor, CancellationToken cancellationToken)
         {
             try
             {
                 while (!cancellationToken.IsCancellationRequested && SelectedTab == "PICO MOTOR")
                 {
                     await Task.Delay(300, cancellationToken);
-                    await _interfaceManager.ExecutePicoMotorCommand(command, _selectedPicoMotorNo, 0.001, cancellationToken);
+                    await _interfaceManager.ExecutePicoMotorCommand(command, motor, 0.001, cancellationToken);
                     await RefreshPicoMotorValuesIfVisible(cancellationToken);
                 }
             }
@@ -5872,6 +5930,7 @@ namespace Drilling.UI.Menu.Menus
 
             var tuneAttenuatorNumber = _selectedAttenuatorNumber;
             var tunePowerMeterNumber = _selectedPowerMeterNumber;
+            var tuneRecipeId = _selectedRecipeIdProvider();
             ST_ATTENUATOR_STATUS ReadTuneAttenuatorStatus()
             {
                 return _interfaceManager.GetAttenuatorStatus(tuneAttenuatorNumber, CancellationToken.None);
@@ -5892,6 +5951,10 @@ namespace Drilling.UI.Menu.Menus
             SetPowerMeterTuneState("RUN", $"H{tuneAttenuatorNumber + 1:00} ATT / POWER METER {tunePowerMeterNumber + 1:00} target {settings.TargetPower.ToString("F4", CultureInfo.InvariantCulture)} W tune started.");
             RefreshPowerMeterTuneDisplay();
             var cancellationToken = tuneCts.Token;
+            var powerLog = new PowerTuneLog(tuneRecipeId, tuneAttenuatorNumber + 1, tunePowerMeterNumber,
+                _interfaceManager.IsSimul(EN_EQP_MODULE.Attenuator, tuneAttenuatorNumber)
+                    || _interfaceManager.IsSimul(EN_EQP_MODULE.PowerMeter, tunePowerMeterNumber), settings);
+            powerLog.Add("START", 0, "Monitor START; Table/Recipe save NOT_APPLICABLE; Recipe is the selected identifier.");
             try
             {
                 var bestAtt = settings.AttMinimum;
@@ -5901,8 +5964,10 @@ namespace Drilling.UI.Menu.Menus
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var targetAtt = SelectNextPowerMeterTuneAtt(settings, _powerMeterTuneSamples);
+                    powerLog.Decision(attempt, settings, _powerMeterTuneSamples, targetAtt);
                     SetPowerMeterTuneState("RUN", $"Attempt {attempt:00}: ATT {targetAtt.ToString("F4", CultureInfo.InvariantCulture)} DEG 측정 중.");
                     RefreshPowerMeterTuneDisplay();
+                    powerLog.Add("MOVE_REQUEST", attempt, "MoveAbs request; not proof of arrival.", targetAtt);
                     var moveResult = await _interfaceManager.ExecuteAttenuatorCommand(tuneAttenuatorNumber, EN_ATTENUATOR_COMMAND.MoveAbs, targetAtt, cancellationToken);
                     if (!moveResult.IsSuccess)
                     {
@@ -5912,7 +5977,9 @@ namespace Drilling.UI.Menu.Menus
                         return new ST_DEVICE_COMMAND_RESULT(false, _powerMeterTuneMessage);
                     }
 
+                    powerLog.Add("MOVE_COMMAND_ACCEPTED", attempt, moveResult.Message, targetAtt);
                     await DelayPowerMeterStep(settings.SettleTimeMs, cancellationToken);
+                    var attEvidence = _interfaceManager.AttenuatorSnapshots.GetSnapshot(tuneAttenuatorNumber);
                     var powerResult = await ReadPowerMeterAverage(tunePowerMeterNumber, settings.MeasureCount, settings.MeasureIntervalMs, cancellationToken);
                     if (!powerResult.IsSuccess)
                     {
@@ -5924,6 +5991,7 @@ namespace Drilling.UI.Menu.Menus
                     var error = powerResult.Power - settings.TargetPower;
                     var absError = Math.Abs(error);
                     var resultText = absError <= settings.ToleranceW ? "OK" : error < 0.0 ? "LOW" : "HIGH";
+                    powerLog.Measured(attempt, targetAtt, powerResult, resultText, attEvidence);
                     _powerMeterTuneSamples.Add(new ST_POWER_METER_TUNE_SAMPLE(attempt, targetAtt, powerResult.Power, error, resultText));
                     if (absError < bestError)
                     {
@@ -5951,8 +6019,14 @@ namespace Drilling.UI.Menu.Menus
                 RefreshPowerMeterTuneDisplay();
                 return new ST_DEVICE_COMMAND_RESULT(false, _powerMeterTuneMessage);
             }
+            catch (Exception error)
+            {
+                SetPowerMeterTuneState("ERROR", error.Message);
+                throw;
+            }
             finally
             {
+                var warning = await powerLog.TrySaveAsync(_powerConfigRoot, _powerMeterTuneState, _powerMeterTuneMessage);
                 if (ReferenceEquals(_powerMeterTuneCts, tuneCts))
                 {
                     _powerMeterTuneCts.Dispose();
@@ -5966,6 +6040,7 @@ namespace Drilling.UI.Menu.Menus
 
                     RefreshPowerMeterTuneDisplay();
                 }
+                if (warning is not null) CPowerLogWarning.Notify(_onPowerLogWarning, warning);
             }
         }
 
@@ -6008,6 +6083,7 @@ namespace Drilling.UI.Menu.Menus
         private async Task<ST_POWER_METER_READ_RESULT> ReadPowerMeterAverage(int powerMeterNumber, int measureCount, int measureIntervalMs, CancellationToken cancellationToken)
         {
             var samples = new List<double>(measureCount);
+            DateTimeOffset? lastReadCompletedUtc = null;
             for (var sampleIndex = 0; sampleIndex < measureCount; sampleIndex++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -6018,13 +6094,15 @@ namespace Drilling.UI.Menu.Menus
                 }
 
                 samples.Add(_interfaceManager.GetPowerMeterStatus(powerMeterNumber, cancellationToken).MeasuredPower);
+                lastReadCompletedUtc = DateTimeOffset.UtcNow;
                 if (sampleIndex + 1 < measureCount)
                 {
                     await DelayPowerMeterStep(measureIntervalMs, cancellationToken);
                 }
             }
 
-            return new ST_POWER_METER_READ_RESULT(true, samples.Average(), "");
+            return new ST_POWER_METER_READ_RESULT(true, samples.Average(), "")
+            { Readings = samples.AsReadOnly(), LastReadCompletedUtc = lastReadCompletedUtc };
         }
 
         private void RefreshPowerMeterTuneDisplay()
@@ -7354,21 +7432,83 @@ namespace Drilling.UI.Menu.Menus
         }
     }
 
-    public sealed record ST_MONITOR_AXIS_ROW(
-        string AxisId, 
-        string Axis, 
-        string Name, 
-        string CurrentPosition, 
-        string FeedbackVelocity, 
-        string FeedbackAcceleration, 
-        string Servo, 
-        string Home, 
-        string LimitPlus, 
-        string LimitMinus, 
-        string Alarm, 
-        bool IsSelected = false
-    )
+    public sealed class ST_MONITOR_AXIS_ROW(
+        string axisId, string axis, string name,
+        string currentPosition, string feedbackVelocity, string feedbackAcceleration,
+        string servo, string home, string limitPlus, string limitMinus, string alarm,
+        bool isSelected = false) : INotifyPropertyChanged
     {
+        public event PropertyChangedEventHandler? PropertyChanged;
+        public string AxisId { get; } = axisId;
+        public string Axis { get; } = axis;
+        public string Name { get; } = name;
+        public string CurrentPosition { get; private set; } = currentPosition;
+        public string FeedbackVelocity { get; private set; } = feedbackVelocity;
+        public string FeedbackAcceleration { get; private set; } = feedbackAcceleration;
+        public string Servo { get; private set; } = servo;
+        public string Home { get; private set; } = home;
+        public string LimitPlus { get; private set; } = limitPlus;
+        public string LimitMinus { get; private set; } = limitMinus;
+        public string Alarm { get; private set; } = alarm;
+        public bool IsSelected { get; private set; } = isSelected;
+
+        internal void UpdateFeedback(ST_MONITOR_AXIS_ROW next)
+        {
+            if (CurrentPosition != next.CurrentPosition)
+            {
+                CurrentPosition = next.CurrentPosition;
+                Changed(nameof(CurrentPosition));
+            }
+            if (FeedbackVelocity != next.FeedbackVelocity)
+            {
+                FeedbackVelocity = next.FeedbackVelocity;
+                Changed(nameof(FeedbackVelocity));
+            }
+            if (FeedbackAcceleration != next.FeedbackAcceleration)
+            {
+                FeedbackAcceleration = next.FeedbackAcceleration;
+                Changed(nameof(FeedbackAcceleration));
+            }
+            if (Servo != next.Servo)
+            {
+                Servo = next.Servo;
+                Changed(nameof(Servo));
+                Changed(nameof(ServoBrush));
+            }
+            if (Home != next.Home)
+            {
+                Home = next.Home;
+                Changed(nameof(Home));
+                Changed(nameof(HomeBrush));
+            }
+            if (LimitPlus != next.LimitPlus)
+            {
+                LimitPlus = next.LimitPlus;
+                Changed(nameof(LimitPlus));
+                Changed(nameof(LimitPlusBrush));
+            }
+            if (LimitMinus != next.LimitMinus)
+            {
+                LimitMinus = next.LimitMinus;
+                Changed(nameof(LimitMinus));
+                Changed(nameof(LimitMinusBrush));
+            }
+            if (Alarm != next.Alarm)
+            {
+                Alarm = next.Alarm;
+                Changed(nameof(Alarm));
+                Changed(nameof(AlarmBrush));
+            }
+            if (IsSelected != next.IsSelected)
+            {
+                IsSelected = next.IsSelected;
+                Changed(nameof(IsSelected));
+                Changed(nameof(RowBrush));
+            }
+        }
+
+        private void Changed(string property) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(property));
+
         public Brush ServoBrush
         {
             get

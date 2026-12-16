@@ -161,7 +161,7 @@ public partial class CManualInspectionSampleView
         }
     }
 
-    private void OffsetApply_Click(object sender, RoutedEventArgs e)
+    private async void OffsetApply_Click(object sender, RoutedEventArgs e)
     {
         if (_offsetWriteBusy || _offsetCalculation is not null || _sampleResultPending
             || InspectionPreviewProvider is not { IsSampleReviewActive: false } provider
@@ -172,6 +172,8 @@ public partial class CManualInspectionSampleView
         UpdateSampleOffsetControls(frame, showingPreview: true);
         try
         {
+            if (!await ReadyForInspectionConfirmationAsync() || !ReferenceEquals(provider, InspectionPreviewProvider)
+                || !ReferenceEquals(frame, CurrentLoadedSampleResult()) || !ReferenceEquals(preview, CurrentSampleOffsetWritePreview())) return;
             var dialog = CRecipeConfirmDialog.CreateOffsetApplyConfirmation(
                 frame.OffsetMethodLabel, preview.Mode == ENSampleOffsetApplyMode.Accumulate);
             dialog.Owner = Window.GetWindow(this);
@@ -205,12 +207,14 @@ public partial class CManualInspectionSampleView
 
     private async Task RunSampleOffsetHistoryAction(bool initialize)
     {
-        if (_offsetWriteBusy || InspectionPreviewProvider is not { } provider) return;
+        if (_offsetWriteBusy || _sampleStartClickInProgress || _sampleResultPending
+            || InspectionPreviewProvider is not { IsSampleReviewActive: false } provider) return;
         _offsetWriteBusy = true;
         InspectionModeSelector.IsEnabled = ResultEditFilesPanel.IsEnabled = false;
         UpdateSampleOffsetControls(CurrentLoadedSampleResult(), CurrentSampleOffsetPreview() is not null);
         try
         {
+            if (!await ReadyForInspectionConfirmationAsync() || !ReferenceEquals(provider, InspectionPreviewProvider)) return;
             if (await provider.RunSampleOffsetHistoryActionAsync(initialize))
             {
                 ClearSampleOffsetPreview();

@@ -233,7 +233,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
     private static IReadOnlyList<string> BuildShotCoordinateCsvLines(ST_PROCESS_MODEL processModel, DateTimeOffset createdAt, IReadOnlyList<ST_HEAD_PROCESS_PLAN> activeHeads)
     {
         var lines = new List<string>();
-        var common = new Dictionary<string, string>(processModel.Parameters, StringComparer.OrdinalIgnoreCase);
+        var common = CReviewOffsetData.Snapshot(processModel.Parameters);
         var simulatorMode = ReadBool(common, false, Automation1SimulatorUseKey);
         var maskingPlan = CRecipeShotMaskingPlan.Build(common);
         lines.Add(CreateCsvLine(
@@ -458,7 +458,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         // @흐름 [스크립트] Head생성 - Head별 축, Encoder, Laser 지연, Shot 순서와 MOF 준비번호를 한 Script로 고정한다.
         suppressedShotLines = [];
         var lines = new List<string>();
-        var common = new Dictionary<string, string>(processModel.Parameters, StringComparer.OrdinalIgnoreCase);
+        var common = CReviewOffsetData.Snapshot(processModel.Parameters);
         var simulatorMode = ReadBool(common, false, Automation1SimulatorUseKey);
         var xAxis = ReadText(common, "GX", CreateHeadKeys(head.HeadNo, "X_AXIS"));
         xAxis = ValidateAeroScriptAxisName("X_AXIS", xAxis);

@@ -1,0 +1,92 @@
+<Window x:Class="Drilling.UI.Popup.CStartupProgressWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Laser Drilling 시작" Width="492" SizeToContent="Height"
+        WindowStyle="None" ResizeMode="NoResize" WindowStartupLocation="CenterScreen"
+        Background="White" Foreground="#193650" UseLayoutRounding="True"
+        FontFamily="Segoe UI, Malgun Gothic" FontSize="14">
+    <Window.Resources>
+        <Style TargetType="TextBlock">
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+    </Window.Resources>
+    <Border BorderThickness="1" BorderBrush="#4C6F91">
+        <StackPanel>
+            <Border BorderThickness="0,4,0,0" BorderBrush="#4682B4" Padding="24,16,24,14">
+                <DockPanel>
+                    <TextBlock x:Name="VersionText" DockPanel.Dock="Right" FontSize="13" Foreground="#526B80" />
+                    <TextBlock Text="A3 LASER DRILLING" FontSize="22" FontWeight="Bold" />
+                </DockPanel>
+            </Border>
+            <ItemsControl x:Name="StageList" Margin="16,0">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <Border x:Name="Row" Padding="10,0" MinHeight="32" CornerRadius="4">
+                            <DockPanel>
+                                <Grid Width="16" Height="16" Margin="0,0,12,0">
+                                    <Ellipse x:Name="Ring" Stroke="#A0B3C4" StrokeThickness="1.5" />
+                                    <Ellipse x:Name="Dot" Fill="#17629F" Margin="4" Visibility="Collapsed" />
+                                    <Path x:Name="Check" Data="M 3.5,8 L 7,11.5 12.5,5" Stroke="White"
+                                          StrokeThickness="1.8" StrokeLineJoin="Round" Visibility="Collapsed" />
+                                    <TextBlock x:Name="Alert" Text="!" FontWeight="Bold" Foreground="White"
+                                               FontSize="12" HorizontalAlignment="Center" Visibility="Collapsed" />
+                                </Grid>
+                                <TextBlock x:Name="StateText" DockPanel.Dock="Right" Text="{Binding Status}"
+                                           FontSize="13" Margin="12,0,0,0" Foreground="#667A8B" />
+                                <TextBlock x:Name="NameText" Text="{Binding Name}" Foreground="#536B80"
+                                           TextWrapping="Wrap" />
+                            </DockPanel>
+                        </Border>
+                        <DataTemplate.Triggers>
+                            <DataTrigger Binding="{Binding Running}" Value="True">
+                                <Setter TargetName="Row" Property="Background" Value="#E6F1FB" />
+                                <Setter TargetName="Ring" Property="Stroke" Value="#17629F" />
+                                <Setter TargetName="Dot" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="NameText" Property="Foreground" Value="#134D7E" />
+                                <Setter TargetName="NameText" Property="FontWeight" Value="Bold" />
+                                <Setter TargetName="StateText" Property="Foreground" Value="#17629F" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding Completed}" Value="True">
+                                <Setter TargetName="Ring" Property="Stroke" Value="#2E8B57" />
+                                <Setter TargetName="Ring" Property="Fill" Value="#2E8B57" />
+                                <Setter TargetName="Check" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="NameText" Property="Foreground" Value="#193650" />
+                                <Setter TargetName="StateText" Property="Foreground" Value="#1F6E42" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding Warning}" Value="True">
+                                <Setter TargetName="Ring" Property="Stroke" Value="#A96000" />
+                                <Setter TargetName="Ring" Property="Fill" Value="#A96000" />
+                                <Setter TargetName="Check" Property="Visibility" Value="Collapsed" />
+                                <Setter TargetName="Alert" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="StateText" Property="Foreground" Value="#914A00" />
+                                <Setter TargetName="Row" Property="Background" Value="#FFF5DE" />
+                            </DataTrigger>
+                        </DataTemplate.Triggers>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <StackPanel Margin="24,16,24,18">
+                <DockPanel Margin="0,0,0,7">
+                    <TextBlock x:Name="PercentText" DockPanel.Dock="Right" Margin="12,0,0,0" Text="0%"
+                               Foreground="#17629F" FontWeight="Bold" FontSize="17" />
+                    <TextBlock x:Name="DetailText" Text="프로그램을 시작하고 있습니다."
+                               FontWeight="SemiBold" TextWrapping="Wrap" />
+                </DockPanel>
+                <ProgressBar x:Name="StageProgress" Height="8" Background="#E0EAF2" Foreground="#4682B4"
+                             AutomationProperties.Name="시작 진행률">
+                    <ProgressBar.Template>
+                        <ControlTemplate TargetType="ProgressBar">
+                            <Grid x:Name="PART_Track" Background="{TemplateBinding Background}">
+                                <Border x:Name="PART_Indicator" HorizontalAlignment="Left" Background="{TemplateBinding Foreground}" />
+                            </Grid>
+                        </ControlTemplate>
+                    </ProgressBar.Template>
+                </ProgressBar>
+                <DockPanel Margin="0,8,0,0" TextElement.Foreground="#526B80" TextElement.FontSize="13">
+                    <TextBlock x:Name="ElapsedText" DockPanel.Dock="Right" Text="경과 시간  00:00:00" />
+                    <TextBlock x:Name="CountText" />
+                </DockPanel>
+            </StackPanel>
+        </StackPanel>
+    </Border>
+</Window>

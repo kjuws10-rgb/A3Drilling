@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Collections.Frozen;
 using System.Collections.ObjectModel;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
@@ -64,6 +65,7 @@ public sealed class CManualInspectionController : IManualInspectionController
     private long _fileChangeVersion, _loadedFileChangeVersion;
     private string _synchronizationText = "같은 Recipe·기판의 최근 측정과 활성 보정을 자동 확인합니다.";
     private CManualInspectionUpdateMonitor? _updateMonitor;
+    private bool _retired;
     private CManualInspectionSavedOffsetSnapshot? _finalOffsets;
     private IReadOnlyDictionary<string,CManualInspectionUiOffset> _finalUiPoints=new Dictionary<string,CManualInspectionUiOffset>(StringComparer.Ordinal);
     private IReadOnlySet<string> _finalInitializedPointKeys=FrozenSet<string>.Empty;
@@ -89,6 +91,42 @@ public sealed class CManualInspectionController : IManualInspectionController
     public bool IsBusy => _busy || _engine.IsBusy;
     /// <summary>결과 로드·동기화가 아니라 장비 제어 또는 Offset 저장 정리가 진행 중일 때만 화면 이동을 막습니다.</summary>
     public bool BlocksNavigation => _waitForControlStop && IsBusy;
+    private int _refreshDepth;
+    private TaskCompletionSource<bool>? _refreshCompletion;
+    public bool IsRefreshingData => _refreshCompletion is not null;
+    public event EventHandler? IsRefreshingDataChanged;
+    public Task<bool>? PendingDataRefresh => BlocksNavigation || _engine.IsBusy ? null : _refreshCompletion?.Task;
+
+    // A tab check can lead to a saved-offset read and a full resync. Keep the same signal
+    // across all of them, including the gap where the controller releases its command gate.
+    private IDisposable BeginDataRefresh(CancellationToken token)
+    {
+        if (++_refreshDepth == 1)
+        {
+            _refreshCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            NotifyRefreshChanged();
+        }
+        return new RefreshScope(this, token);
+    }
+
+    private sealed class RefreshScope(CManualInspectionController owner, CancellationToken token) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (--owner._refreshDepth != 0) return;
+            var completed = owner._refreshCompletion!;
+            owner._refreshCompletion = null;
+            completed.TrySetResult(!token.IsCancellationRequested && !owner._retired
+                && owner._source is { ReadOnly: false } && !owner.IsBusy);
+            owner.NotifyRefreshChanged();
+        }
+    }
+
+    private void NotifyRefreshChanged()
+    {
+        try { IsRefreshingDataChanged?.Invoke(this, EventArgs.Empty); }
+        catch (Exception error) { TraceObserverFailure("data refresh observer", error); }
+    }
     public Func<bool, string?, string?> ChooseFile { get; set; } = DefaultChooseFile;
     public Action<string, string> ShowDetails { get; set; } = (title, text) =>
         Popup.CRecipeConfirmDialog.ShowWarning(title, text);
@@ -109,9 +147,11 @@ public sealed class CManualInspectionController : IManualInspectionController
         var dispatcher=Application.Current?.Dispatcher;
         if(dispatcher is not null&&!dispatcher.CheckAccess())
         { await dispatcher.InvokeAsync(()=>EnsureLoaded(token)).Task.Unwrap();return; }
+        if (_retired) return;
+        if (IsBusy || (_source is not null && _backend != _production)) return;
+        using var refreshScope = BeginDataRefresh(token);
         if (_source is not null)
         {
-            if (_backend != _production || IsBusy) return;
             var refresh = _syncPending || _source.ReadOnly || _fileChangeVersion != _loadedFileChangeVersion;
             if (!refresh)
             {
@@ -144,7 +184,6 @@ public sealed class CManualInspectionController : IManualInspectionController
             if(refresh) await SynchronizeExternalAsync(token);
             return;
         }
-        if (IsBusy) return;
         await ExecuteAsync(EN_MANUAL_INSPECTION_UI_ACTION.LoadCurrentRecipe,
             new() { ExpectedVersion = Snapshot.Version }, token);
     }
@@ -163,6 +202,16 @@ public sealed class CManualInspectionController : IManualInspectionController
     }
 
     public void DisableAutomaticUpdates() { _updateMonitor?.Dispose(); _updateMonitor = null; }
+
+    internal void Retire()
+    {
+        _retired = true;
+        DisableAutomaticUpdates();
+        // Recipe changes are blocked while motion or offset writes own the controller.
+        // Cancel an outstanding read without issuing any device STOP.
+        try { _cancellation?.Cancel(); }
+        catch (Exception error) { TraceObserverFailure("recipe change cancellation", error); }
+    }
 
     /// <summary>
     /// Retain unknown external writes until tab entry/Refresh. Received already publishes our own
@@ -304,7 +353,7 @@ public sealed class CManualInspectionController : IManualInspectionController
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is not null && !dispatcher.CheckAccess())
         { await dispatcher.InvokeAsync(() => SynchronizeExternalAsync(cancellationToken)).Task.Unwrap(); return; }
-        if (_source is null || _backend != _production) return;
+        if (_retired || _source is null || _backend != _production) return;
         // Keep a real other-Review notification without starting even a saved-map read while busy.
         if(IsBusy || _command.CurrentCount==0)
         {
@@ -314,7 +363,9 @@ public sealed class CManualInspectionController : IManualInspectionController
         }
         // The saved map is a separate read-only projection, so drafts, incomplete runs and an
         // explicitly opened result keep their raw/candidate state while still seeing the latest file.
+        using var refreshScope = BeginDataRefresh(cancellationToken);
         await RefreshFinalOffsets(cancellationToken);
+        if (_retired) return;
         if (_explicitResultView)
         { _synchronizationText = "선택한 파일 작업 유지 · 자동으로 다른 자료로 전환하지 않습니다. 원래 작업은 파일 메뉴에서 돌아가세요."; Publish(reusePoints: true); return; }
         _syncQueued = true;
@@ -378,6 +429,7 @@ public sealed class CManualInspectionController : IManualInspectionController
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is not null && !dispatcher.CheckAccess())
         { await dispatcher.InvokeAsync(() => ExecuteAsync(action, request, cancellationToken)).Task.Unwrap(); return; }
+        if (_retired) throw new InvalidOperationException("현재 Recipe가 변경되었습니다. 검사 화면을 다시 열어 주세요.");
         if (action == EN_MANUAL_INSPECTION_UI_ACTION.Stop) { RequestStop(); return; }
         if (action == EN_MANUAL_INSPECTION_UI_ACTION.MoveMeasureCorrect)
             throw new InvalidOperationException("이동 후 측정 및 보정은 제공하지 않습니다. 이동 후 측정한 뒤 일괄 보정을 사용하세요.");
@@ -398,6 +450,10 @@ public sealed class CManualInspectionController : IManualInspectionController
         _waitForControlStop |= action==EN_MANUAL_INSPECTION_UI_ACTION.LocateCurrentPosition;
         _cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var token = _cancellation.Token;
+        using var refreshScope = action is EN_MANUAL_INSPECTION_UI_ACTION.LoadCurrentRecipe
+            or EN_MANUAL_INSPECTION_UI_ACTION.Refresh or EN_MANUAL_INSPECTION_UI_ACTION.LoadResultFile
+            or EN_MANUAL_INSPECTION_UI_ACTION.ReturnToPreviousWorkspace or EN_MANUAL_INSPECTION_UI_ACTION.ImportSession
+            ? BeginDataRefresh(token) : null;
         _loadFailureRecovered=false;
         SetProgress("PREPARING","작업 기준을 확인하는 중");
         try
@@ -599,7 +655,7 @@ public sealed class CManualInspectionController : IManualInspectionController
             try
             {
                 Publish();
-                try { _report(_status); }
+                try { if (!_retired) _report(_status); }
                 catch (Exception error) { TraceObserverFailure("status reporter", error); }
             }
             finally { _idle?.TrySetResult(); _command.Release(); }
@@ -614,7 +670,7 @@ public sealed class CManualInspectionController : IManualInspectionController
         if (path is not null) { await OpenResultWorkspace(path, token,preserveFileWork); await RefreshFinalOffsets(token,true); return; }
         var fileChangeAtStart=_fileChangeVersion;
         var previous = _source is not null && !IsOffsetDraftRecoveryBlocked(SessionPath()) ? _engine.CaptureSession() : null;
-        if (previous is not null) await SaveLocalSessionAsync();
+        if (previous is not null) await SaveCapturedSessionAsync(previous);
         if (!keepBackend) _backend = _production;
         _status = "실제 Recipe·Setting·보정·측정 위치를 확인하는 중…"; Publish();
         var next = await _backend.LoadAsync(path, token);
@@ -640,10 +696,8 @@ public sealed class CManualInspectionController : IManualInspectionController
                     _engine.RestoreSession(ExpandSession(previous!, next), next.Context, next.Points, next.Values, next.FieldEvaluator,next.StoredInitializedOffsetKeys);
                 else
                 {
-                    var bytes = await System.IO.File.ReadAllBytesAsync(saved, token);
-                    using var reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-                    var bundle = JsonSerializer.Deserialize<SessionBundle>(await reader.ReadToEndAsync(token))
-                        ?? throw new InvalidDataException("빈 보관 자료");
+                    var (bytes, loaded) = await ReadSessionFileAsync(saved, token);
+                    var bundle = loaded ?? throw new InvalidDataException("빈 보관 자료");
                     var verified=new CManualInspectionWorkspace();
                     // Validate the complete original operation/candidate before deciding whether
                     // automatic startup recovery should defer any unfinished work.
@@ -653,7 +707,8 @@ public sealed class CManualInspectionController : IManualInspectionController
                     if(deferredOffsetDraft || deferredIncomplete)
                     {
                         backingUpOffsetDraft = true;
-                        ArchiveOffsetDraft(bytes,deferredIncomplete?deferredOffsetDraft?"startup-workspace":"incomplete-operation":"offset-draft");
+                        var kind = deferredIncomplete ? deferredOffsetDraft ? "startup-workspace" : "incomplete-operation" : "offset-draft";
+                        await Task.Run(() => ArchiveOffsetDraft(bytes, kind));
                         backingUpOffsetDraft = false;
                         if (IsOffsetDraftRecoveryBlocked(saved)) _offsetDraftRecoveryBlockedPath = null;
                         if(deferredOffsetDraft)
@@ -959,7 +1014,7 @@ public sealed class CManualInspectionController : IManualInspectionController
                 && n.BeamNo==p.BeamNo && n.Masked==p.Masked && n.XMm==p.XMm && n.YMm==p.YMm);
         var context=next.Context with { LineageValid=true };
         var nextCheckpoint=SessionPathFor(context,nextExplicitResultView?next.SourcePath:null);
-        ArchiveCheckpoint(nextCheckpoint);
+        await Task.Run(() => ArchiveCheckpoint(nextCheckpoint));
         var connected=_engine;
         if (same)
         {
@@ -968,8 +1023,13 @@ public sealed class CManualInspectionController : IManualInspectionController
         else
         {
             // Preserve old in-progress evidence before exposing the new real coordinate frame.
-            var recovery=Path.Combine(_backend.StateDirectory,"Recovery",CManualInspectionBackend.Digest(JsonSerializer.Serialize(old))+".json");
-            if (!System.IO.File.Exists(recovery)) CManualInspectionBackend.AtomicText(recovery,JsonSerializer.Serialize(Bundle(),JsonOptions));
+            var recoveryDirectory = Path.Combine(_backend.StateDirectory, "Recovery");
+            var captured = BundleWithSession(old);
+            await Task.Run(() =>
+            {
+                var recovery = Path.Combine(recoveryDirectory, SessionDigest(old) + ".json");
+                if (!System.IO.File.Exists(recovery)) WriteSessionFile(recovery, captured, JsonOptions);
+            });
             var trusted=next.Context.LineageValid && !next.ReadOnly;
             var points=trusted?next.Points:next.Points.Select(p=>p with { Source="IMPORTED",ProxySource=null,AdoptedFileMeasurement=null }).ToArray();
             var replacement=new CManualInspectionWorkspace();
@@ -978,7 +1038,7 @@ public sealed class CManualInspectionController : IManualInspectionController
             {
                 try
                 {
-                    var saved=JsonSerializer.Deserialize<SessionBundle>(await System.IO.File.ReadAllTextAsync(nextCheckpoint,token));
+                    var saved = (await ReadSessionFileAsync(nextCheckpoint, token)).Bundle;
                     if (saved is null || saved.SchemaVersion!=1 || saved.Simulation!=(_backend is CManualInspectionReplayBackend))
                         throw new InvalidDataException("이전 작업 형식 또는 실행 모드가 다릅니다.");
                     replacement.RestoreSession(ExpandSession(saved.Session,next),context,points,next.Values,next.FieldEvaluator,next.StoredInitializedOffsetKeys);
@@ -1430,7 +1490,7 @@ public sealed class CManualInspectionController : IManualInspectionController
     private async Task ImportSession(CancellationToken token)
     {
         var file = ChooseFile(false, "json"); if (file is null) return;
-        var bundle = JsonSerializer.Deserialize<SessionBundle>(await System.IO.File.ReadAllTextAsync(file, token))
+        var bundle = (await ReadSessionFileAsync(file, token)).Bundle
             ?? throw new InvalidDataException("세션 파일이 비어 있습니다.");
         if (bundle.SchemaVersion != 1) throw new InvalidDataException("지원하지 않는 네이티브 세션 버전입니다.");
         if (bundle.Simulation)
@@ -1457,7 +1517,7 @@ public sealed class CManualInspectionController : IManualInspectionController
         if (_source is null) throw new InvalidOperationException("내보낼 작업 상태가 없습니다.");
         var file = ChooseFile(true, "json"); if (file is null) return;
         var captured=Bundle();
-        await Task.Run(() => CManualInspectionBackend.AtomicText(file, JsonSerializer.Serialize(captured,JsonOptions)), token);
+        await Task.Run(() => WriteSessionFile(file, captured, JsonOptions), token);
         _status = "현재 세션을 JSON으로 내보냈습니다.";
     }
 
@@ -1582,8 +1642,63 @@ public sealed class CManualInspectionController : IManualInspectionController
 
     private void ClearMeasurementReceipt() { _lastMeasuredPointKey=null;_lastMeasurementText=""; }
 
-    private SessionBundle Bundle() => new(1, _backend is CManualInspectionReplayBackend, _simulationScenario,
-        _engine.CaptureSession(), _allowManual, _levelMetric, _levelBounds, _levelNames);
+    private SessionBundle Bundle() => BundleWithSession(_engine.CaptureSession());
+    private SessionBundle BundleWithSession(ST_MANUAL_SESSION session) =>
+        new(1, _backend is CManualInspectionReplayBackend, _simulationScenario,
+            session, _allowManual, _levelMetric, _levelBounds, _levelNames);
+
+    private static Task<(byte[] Bytes, SessionBundle? Bundle)> ReadSessionFileAsync(string path, CancellationToken token) =>
+        Task.Run(async () =>
+        {
+            // Preserve the exact disk image until draft recovery has been decided.
+            var bytes = await System.IO.File.ReadAllBytesAsync(path, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            var bundle = ParseSession(bytes);
+            token.ThrowIfCancellationRequested();
+            return (bytes, bundle);
+        }, token);
+
+    private static SessionBundle? ParseSession(byte[] bytes)
+    {
+        ReadOnlySpan<byte> json = bytes;
+        if (json.StartsWith(Encoding.UTF8.Preamble))
+            json = json[Encoding.UTF8.Preamble.Length..];
+        else if (json.StartsWith(Encoding.Unicode.Preamble) || json.StartsWith(Encoding.BigEndianUnicode.Preamble)
+            || json.StartsWith(Encoding.UTF32.Preamble) || json.StartsWith(new byte[] { 0, 0, 0xfe, 0xff }))
+        {
+            // Legacy exports can use UTF-16 or UTF-32 in either byte order.
+            using var reader = new StreamReader(new MemoryStream(bytes, writable: false), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            return JsonSerializer.Deserialize<SessionBundle>(reader.ReadToEnd());
+        }
+        return JsonSerializer.Deserialize<SessionBundle>(json);
+    }
+
+    private static string SessionDigest(ST_MANUAL_SESSION session)
+    {
+        // Hash the same compact UTF-8 JSON used by existing Recovery filenames.
+        using var hash = SHA256.Create();
+        using var sink = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write);
+        JsonSerializer.Serialize(sink, session);
+        sink.FlushFinalBlock();
+        return Convert.ToHexString(hash.Hash!);
+    }
+
+    private static void WriteSessionFile(string path, SessionBundle captured, JsonSerializerOptions options)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                JsonSerializer.Serialize(stream, captured, options);
+            System.IO.File.Move(temporary, path, overwrite: true);
+        }
+        finally
+        {
+            if (System.IO.File.Exists(temporary)) System.IO.File.Delete(temporary);
+        }
+    }
+
     private void RestoreOptions(SessionBundle bundle)
     {
         UpdateLevels(new() { LevelMetric = bundle.LevelMetric, LevelBoundsUm = bundle.LevelBounds, LevelNames = bundle.LevelNames });
@@ -1600,12 +1715,12 @@ public sealed class CManualInspectionController : IManualInspectionController
     {
         if (!System.IO.File.Exists(path)) return;
         var bytes=System.IO.File.ReadAllBytes(path);
-        var hash=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        var hash=Convert.ToHexString(SHA256.HashData(bytes));
         var directory=Path.Combine(_backend.StateDirectory,"Recovery");Directory.CreateDirectory(directory);
         var destination=Path.Combine(directory,"checkpoint-"+hash+".json");
         if (System.IO.File.Exists(destination))
         {
-            if (!System.IO.File.ReadAllBytes(destination).AsSpan().SequenceEqual(bytes)) throw new IOException("복구 보관 파일의 내용이 일치하지 않습니다.");
+            if (!ArchiveMatches(destination, bytes)) throw new IOException("복구 보관 파일의 내용이 일치하지 않습니다.");
             return;
         }
         using var file=new FileStream(destination,FileMode.CreateNew,FileAccess.Write,FileShare.Read);
@@ -1619,9 +1734,24 @@ public sealed class CManualInspectionController : IManualInspectionController
             + "-" + Guid.NewGuid().ToString("N") + ".json");
         using (var file = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
         { file.Write(bytes); file.Flush(true); }
-        if (!System.IO.File.ReadAllBytes(destination).AsSpan().SequenceEqual(bytes))
+        if (!ArchiveMatches(destination, bytes))
             throw new IOException("미저장 Offset 복구 백업의 원문 검증에 실패했습니다.");
     }
+    private static bool ArchiveMatches(string path, ReadOnlySpan<byte> original)
+    {
+        using var file = System.IO.File.OpenRead(path);
+        if (file.Length != original.Length) return false;
+        Span<byte> buffer = stackalloc byte[8192];
+        while (!original.IsEmpty)
+        {
+            var block = buffer[..Math.Min(buffer.Length, original.Length)];
+            file.ReadExactly(block);
+            if (!block.SequenceEqual(original[..block.Length])) return false;
+            original = original[block.Length..];
+        }
+        return true;
+    }
+
     private async Task FlushDueCheckpointAsync(CancellationToken token)
     {
         var dispatcher=Application.Current?.Dispatcher;
@@ -1632,18 +1762,21 @@ public sealed class CManualInspectionController : IManualInspectionController
         try { await SaveLocalSessionAsync(); }
         catch { _checkpointDue=true;throw; }
     }
-    private async Task SaveLocalSessionAsync()
+    private Task SaveLocalSessionAsync() => SaveCapturedSessionAsync(null);
+
+    private async Task SaveCapturedSessionAsync(ST_MANUAL_SESSION? session)
     {
         if(_source is null||_source.ReadOnly)return;
         var path=SessionPath();if(IsOffsetDraftRecoveryBlocked(path))return;
         // Capture the immutable engine/session snapshot on its owner thread. Only serialization
         // and atomic file I/O run on a worker; command/STOP guards stay held until it completes.
-        var captured=Bundle();var previous=(_progressStage,_progressText,_isProgressIndeterminate);
+        var captured = session is null ? Bundle() : BundleWithSession(session);
+        var previous = (_progressStage, _progressText, _isProgressIndeterminate);
         await _sessionWriteGate.WaitAsync();_sessionWriteInProgress=true;
         try
         {
             SetProgress("SAVING","작업 결과를 자동 보관하는 중");await YieldToPresentation();
-            await Task.Run(()=>CManualInspectionBackend.AtomicText(path,JsonSerializer.Serialize(captured,CheckpointJsonOptions)));
+            await Task.Run(() => WriteSessionFile(path, captured, CheckpointJsonOptions));
             _lastCheckpoint=DateTimeOffset.UtcNow;_persistence="자동 보관 "+DateTimeOffset.Now.ToString("HH:mm:ss");
         }
         finally

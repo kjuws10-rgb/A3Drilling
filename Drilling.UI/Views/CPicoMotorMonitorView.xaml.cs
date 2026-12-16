@@ -107,9 +107,16 @@ public partial class CPicoMotorMonitorView : UserControl
         }
     }
 
+    private void DoeOperationLockClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (DataContext is CRootView root && root.CurrentScreen.Monitor is { IsPicoMotor: true } monitor)
+            monitor.ToggleTiltLock(Window.GetWindow(this));
+    }
+
     private void PicoJogButtonPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (sender is Button { DataContext: { } parameter } button && DataContext is CRootView rootView && rootView.CurrentScreen.Monitor is { } monitor)
+        if (sender is Button { DataContext: { } parameter } button && DataContext is CRootView rootView && rootView.CurrentScreen.Monitor is { IsDoeOperationUnlocked: true } monitor)
         {
             Mouse.Capture(button);
             monitor.PicoJogStartCommand.Execute(parameter);
@@ -147,7 +154,8 @@ public partial class CPicoMotorMonitorView : UserControl
 
     private void OpenPicoValueInput(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: ST_MONITOR_PARAMETER_ROW row } button)
+        if (DataContext is not CRootView root || root.CurrentScreen.Monitor?.IsDoeOperationUnlocked != true
+            || sender is not Button { Tag: ST_MONITOR_PARAMETER_ROW row } button)
         {
             return;
         }

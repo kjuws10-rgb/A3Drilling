@@ -110,7 +110,7 @@
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="ButtonChrome" Property="Background" Value="{DynamicResource PanelAltBackgroundBrush}" />
                                 <Setter TargetName="ButtonChrome" Property="BorderBrush" Value="{DynamicResource PanelBorderBrush}" />
-                                <Setter TargetName="ButtonContent" Property="TextElement.Foreground" Value="{DynamicResource TextMutedBrush}" />
+                                <Setter TargetName="ButtonContent" Property="Opacity" Value="0.42" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -119,6 +119,7 @@
             <Style.Triggers>
                 <Trigger Property="IsEnabled" Value="False">
                     <Setter Property="Cursor" Value="Arrow" />
+                    <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
                 </Trigger>
             </Style.Triggers>
         </Style>
@@ -529,6 +530,10 @@
                                 </ItemsControl>
 
                                 <DataGrid x:Name="ParameterGrid"
+                                          EnableRowVirtualization="True"
+                                          EnableColumnVirtualization="True"
+                                          VirtualizingPanel.VirtualizationMode="Recycling"
+                                          ScrollViewer.CanContentScroll="True"
                                           Grid.Row="1"
                                           ItemsSource="{Binding CurrentScreen.Setting.ParameterRows}"
                                           IsReadOnly="False"
@@ -571,7 +576,7 @@
                                                                             FontWeight="SemiBold" VerticalAlignment="Center" />
                                                              </Grid>
                                                          </Button>
-                                                        <Button Content="{Binding Value}"
+                                                        <Button
                                                                 FontWeight="SemiBold"
                                                                 HorizontalContentAlignment="Left"
                                                                 Padding="6,0"
@@ -579,6 +584,7 @@
                                                             <Button.Style>
                                                                 <Style TargetType="Button" BasedOn="{StaticResource SettingParameterValueButton}">
                                                                     <Setter Property="Visibility" Value="Visible" />
+                                                                    <Setter Property="Content" Value="{Binding Value}" />
                                                                     <Style.Triggers>
                                                                         <DataTrigger Binding="{Binding UsesSelectionEditor}" Value="True">
                                                                             <Setter Property="Visibility" Value="Collapsed" />
@@ -642,7 +648,7 @@
                                                                             FontWeight="SemiBold" VerticalAlignment="Center" />
                                                              </Grid>
                                                          </Button>
-                                                        <Button Content="{Binding Value}"
+                                                        <Button
                                                                 FontWeight="SemiBold"
                                                                 HorizontalContentAlignment="Left"
                                                                 Padding="6,0"
@@ -650,6 +656,7 @@
                                                             <Button.Style>
                                                                 <Style TargetType="Button" BasedOn="{StaticResource SettingParameterValueButton}">
                                                                     <Setter Property="Visibility" Value="Visible" />
+                                                                    <Setter Property="Content" Value="{Binding Value}" />
                                                                     <Style.Triggers>
                                                                         <DataTrigger Binding="{Binding UsesSelectionEditor}" Value="True">
                                                                             <Setter Property="Visibility" Value="Collapsed" />
@@ -700,6 +707,10 @@
                                                    Style="{StaticResource PanelTitle}"
                                                    FontSize="18" />
                                         <DataGrid x:Name="InterfaceGrid"
+                                                  EnableRowVirtualization="True"
+                                                  EnableColumnVirtualization="True"
+                                                  VirtualizingPanel.VirtualizationMode="Recycling"
+                                                  ScrollViewer.CanContentScroll="True"
                                                   ItemsSource="{Binding CurrentScreen.Setting.InterfaceRows}"
                                                   SelectedItem="{Binding CurrentScreen.Setting.SelectedInterfaceRow, Mode=TwoWay}"
                                                   IsReadOnly="False"
@@ -799,7 +810,11 @@
                                 Width="100" Height="30" FontSize="12" Padding="0" />
                     </Grid>
 
-                    <DataGrid x:Name="ChangeHistoryGrid" Grid.Row="1"
+                    <DataGrid x:Name="ChangeHistoryGrid"
+                              EnableRowVirtualization="True"
+                              EnableColumnVirtualization="True"
+                              VirtualizingPanel.VirtualizationMode="Recycling"
+                              ScrollViewer.CanContentScroll="True" Grid.Row="1"
                               ItemsSource="{Binding CurrentScreen.Setting.ChangeHistory}"
                               IsReadOnly="True"
                               Style="{StaticResource PlainDataGrid}"

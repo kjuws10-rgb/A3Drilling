@@ -456,11 +456,14 @@
         public IReadOnlyList<ST_INTERLOCK_ITEM> GetManualInterlockItems(IReadOnlyDictionary<string, string> parameters, IReadOnlySet<int> selectedHeads, CancellationToken cancellationToken = default)
         {
             var heads = selectedHeads.Where(head => head is >= 1 and <= 8).ToHashSet();
-            var manualParameters = new Dictionary<string, string>(parameters, StringComparer.OrdinalIgnoreCase);
+            var indexed = parameters as CIndexedReviewParameters;
+            var manualParameters = new Dictionary<string, string>(indexed?.Settings ?? parameters, StringComparer.OrdinalIgnoreCase);
             for (var head = 1; head <= 8; head++)
                 manualParameters[$"H{head:00}_USE"] = heads.Contains(head) ? "ON" : "OFF";
             // Same rules and shared device snapshots as Main, without changing AUTO's published interlocks.
-            var items = EvaluateInterlocks(manualParameters, cancellationToken, cachedStatusOnly: true, publish: false).Items;
+            IReadOnlyDictionary<string, string> inputs = indexed is null
+                ? manualParameters : new CIndexedReviewParameters(manualParameters, indexed.Index);
+            var items = EvaluateInterlocks(inputs, cancellationToken, cachedStatusOnly: true, publish: false).Items;
             var firstBet = _interfaceManager.GetInterfaceList(EN_EQP_MODULE.Bet).FirstOrDefault();
             return items.Select(item => item.HeadNo is null && item.Signal.Equals("BET", StringComparison.OrdinalIgnoreCase) && firstBet is { Number: >= 0 and < 8 } ? item with { HeadNo = firstBet.Number + 1 } : item).Where(item => item.HeadNo is not > 0 || heads.Contains(item.HeadNo.Value)).ToArray();
         }
@@ -727,6 +730,9 @@
                     scannerStatusLogger.Start();
                     WaitAutomationHeadScriptsComplete(processModel, headScripts, cancellationToken);
                 }
+                // MAIN START도 선택된 모든 Task가 완료된 시점에 확정한다.
+                // 이후의 검사, 화면 갱신, 이력 저장 실패로 같은 Shift를 다시 가공하지 않는다.
+                if (headScripts.Length > 0) RecordCompletedManualShift(processModel);
             }
             catch
             {
@@ -1522,7 +1528,7 @@
         private IReadOnlyDictionary<string, string> BuildRuntimeParameters(string recipeId, IReadOnlyDictionary<string, string> sourceParameters, CancellationToken cancellationToken)
         {
             // @흐름 [자동공정] 조건동결 - Recipe 위에 최신 Option/Motor Setting과 Review Offset을 합쳐 이번 가공의 단일 좌표 조건을 만든다.
-            var parameters = new Dictionary<string, string>(sourceParameters, StringComparer.OrdinalIgnoreCase);
+            var parameters = new Dictionary<string, string>((sourceParameters as CIndexedReviewParameters)?.Settings ?? sourceParameters, StringComparer.OrdinalIgnoreCase);
             var processSettings = new List<ST_SYSTEM_PARAMETER>();
             processSettings.AddRange(_settingManager.LoadSection(EN_SETTING_TAB.Option, cancellationToken));
             processSettings.AddRange(_settingManager.LoadSection(EN_SETTING_TAB.Motor, cancellationToken));
@@ -1536,26 +1542,32 @@
                 parameters[setting.Key] = setting.Value;
             }
 
-            MergeLatestReviewOffsets(recipeId, parameters, cancellationToken);
-            return parameters;
+            // 확인한 수동 가공 총량과 실행 ID, AUTO의 명시적인 0은 설정으로 덮어쓰지 않는다.
+            foreach (var key in new[] { "SHIFT_OFFSET_X", "SHIFT_OFFSET_Y", CManualShiftOffsetState.RunIdParameter })
+            {
+                if (sourceParameters.TryGetValue(key, out var value)) parameters[key] = value;
+                else if (key == CManualShiftOffsetState.RunIdParameter) parameters.Remove(key);
+            }
+            return MergeLatestReviewOffsets(recipeId, parameters, cancellationToken);
         }
 
-        private void MergeLatestReviewOffsets(string recipeId, IDictionary<string, string> parameters, CancellationToken cancellationToken)
+        private IReadOnlyDictionary<string, string> MergeLatestReviewOffsets(string recipeId, Dictionary<string, string> parameters, CancellationToken cancellationToken)
         {
             if (_reviewOffsetFile is null)
             {
                 _preparedReviewOffsetFilePath = "";
                 _preparedReviewOffsetSavedAt = DateTimeOffset.MinValue;
                 CReviewOffsetData.RemoveFromParameters(parameters);
-                return;
+                return parameters;
             }
 
             // @파일 [리뷰옵셋] 최신적용 - DoReady 시점의 활성 파일 경로와 저장시각을 함께 기억해 가공 직전 변경을 검출한다.
             var reviewOffset = _reviewOffsetFile.LoadLatest(recipeId, cancellationToken).GetAwaiter().GetResult();
             _preparedReviewOffsetFilePath = reviewOffset.FilePath;
             _preparedReviewOffsetSavedAt = reviewOffset.SavedAt;
-            CReviewOffsetData.ApplyToParameters(parameters, reviewOffset);
+            var indexed = CReviewOffsetData.WithOffsets(parameters, reviewOffset);
             AddProcessLog("INFO", "REVIEW_OFFSET", $"Loaded latest Review Offset file: {reviewOffset.FileName} ({reviewOffset.Rows.Count} rows)");
+            return indexed;
         }
 
         public void InvalidatePreparedReviewOffset()
@@ -1605,12 +1617,14 @@
         private static ST_PROCESS_MODEL BuildProcessModelForHeads(string processId, string recipeId, string glassId, string lotId,
             IReadOnlyDictionary<string, string> sourceParameters, IReadOnlySet<int>? manualHeads)
         {
-            var parameters = new Dictionary<string, string>(sourceParameters, StringComparer.OrdinalIgnoreCase);
+            var indexed = sourceParameters as CIndexedReviewParameters;
+            var parameters = new Dictionary<string, string>(indexed?.Settings ?? sourceParameters, StringComparer.OrdinalIgnoreCase);
+            var inputs = indexed is null ? parameters : sourceParameters;
             // @보호 [수동MOF] 시작검증 - APPLY 이후 Head 선택이나 Recipe가 바뀔 수 있어 현재 가공 범위로 다시 배정한다. AUTO는 Shift가 0이다.
             var hasShift = ReadDoubleAny(parameters, 0, "SHIFT_OFFSET_X") != 0 || ReadDoubleAny(parameters, 0, "SHIFT_OFFSET_Y") != 0;
             var coordinatePlan = manualHeads is not null || hasShift
-                ? CShotCoordinatePlanBuilder.BuildManualMof(parameters, manualHeads)
-                : CShotCoordinatePlanBuilder.Build(parameters);
+                ? CShotCoordinatePlanBuilder.BuildManualMof(inputs, manualHeads)
+                : CShotCoordinatePlanBuilder.Build(inputs);
             if (manualHeads is not null)
             {
                 for (var head = 1; head <= 8; head++)
@@ -1682,7 +1696,9 @@
             }
 
             var headPlans = activeHeadNos.Select(BuildHead).ToArray();
-            return new ST_PROCESS_MODEL(processId, recipeId, glassId, lotId, headPlans, parameters, DateTimeOffset.Now);
+            var modelParameters = indexed is not null && manualHeads is not null
+                ? new CIndexedReviewParameters(parameters, indexed.Index) : inputs;
+            return new ST_PROCESS_MODEL(processId, recipeId, glassId, lotId, headPlans, modelParameters, DateTimeOffset.Now);
         }
 
         private static IReadOnlyList<ST_HEAD_PREVIEW_DATA> SetHeadStatus(IReadOnlyList<ST_HEAD_PREVIEW_DATA> preview, EN_PROCESS_STEP processStep)
@@ -3589,18 +3605,9 @@
                 await _manualMofActions.RunAsync("COMPLETE", () => ReleaseCompletedStageTasks(token)).ConfigureAwait(false);
                 success = true;
                 message = "MOF 가공 완료";
-                var completion = new ST_MANUAL_MOF_COMPLETION(DateTimeOffset.Now, shiftOffsetX, shiftOffsetY);
-                lock (_sequenceLock)
-                    _lastCompletedManualMof = completion;
-                try
-                {
-                    SaveManualMofCompletion(_manualMofCompletionPath, completion);
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                    message += $" / Shift 이력 저장 실패: {exception.Message}";
-                    AddProcessLog("ERROR", "MANUAL_MOF", message);
-                }
+                var completion = CreateManualShiftCompletion(request.ProcessId, request.RecipeId, request.Parameters, shiftOffsetX, shiftOffsetY);
+                var warning = StoreManualShiftCompletion(completion, "MANUAL_MOF");
+                if (warning is not null) message += $" / {warning}";
             }
             catch (Exception exception)
             {
@@ -3721,6 +3728,44 @@
             if (!parameters.TryGetValue(key, out var text) || !double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || !double.IsFinite(value))
                 throw new InvalidOperationException($"{key} 설정값을 확인해 주세요.");
             return value;
+        }
+
+        private static ST_MANUAL_MOF_COMPLETION CreateManualShiftCompletion(string processId, string recipeId,
+            IReadOnlyDictionary<string, string> parameters, double shiftOffsetX, double shiftOffsetY)
+        {
+            var id = parameters.TryGetValue(CManualShiftOffsetState.RunIdParameter, out var text) && Guid.TryParse(text, out var parsed)
+                ? parsed : Guid.Empty;
+            return new(DateTimeOffset.Now, shiftOffsetX, shiftOffsetY)
+            { ShiftRunId = id, RecipeId = recipeId, ProcessId = processId };
+        }
+
+        private void RecordCompletedManualShift(ST_PROCESS_MODEL model)
+        {
+            if (!model.Parameters.TryGetValue(CManualShiftOffsetState.RunIdParameter, out var text) ||
+                !Guid.TryParse(text, out var runId) || runId == Guid.Empty) return;
+            StoreManualShiftCompletion(CreateManualShiftCompletion(model.ProcessId, model.RecipeId, model.Parameters,
+                CManualMofShiftOffset.ReadAxis(model.Parameters, "SHIFT_OFFSET_X"),
+                CManualMofShiftOffset.ReadAxis(model.Parameters, "SHIFT_OFFSET_Y")));
+        }
+
+        private string? StoreManualShiftCompletion(ST_MANUAL_MOF_COMPLETION completion, string source = "MANUAL_SHIFT")
+        {
+            lock (_sequenceLock)
+            {
+                if (completion.ShiftRunId != Guid.Empty && _lastCompletedManualMof?.ShiftRunId == completion.ShiftRunId) return null;
+                _lastCompletedManualMof = completion;
+            }
+            try
+            {
+                SaveManualMofCompletion(_manualMofCompletionPath, completion);
+                return null;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                var warning = $"Shift 이력 저장 실패: {exception.Message}";
+                AddProcessLog("ERROR", source, warning);
+                return warning;
+            }
         }
 
         private static string? ResolveManualMofCompletionPath(string? dataDirectory)
@@ -4043,6 +4088,7 @@
                     // @보호 [자동공정] Shift차단 - Manual MOF Shift Offset은 AUTO 가공과 AUTO 검사에 전달하지 않는다.
                     parameters["SHIFT_OFFSET_X"] = "0.000000";
                     parameters["SHIFT_OFFSET_Y"] = "0.000000";
+                    parameters.Remove(CManualShiftOffsetState.RunIdParameter);
                     PrepareProcess(data.ProcessId, data.RecipeId, data.GlassId, data.LotId, parameters, token, preserveSequenceActions: true);
                     await StageProcessData().PrepareDoReady(StageProcessSpeed(), token).ConfigureAwait(false);
                     await CaptureZeroLineCycle(data, token).ConfigureAwait(false);
@@ -6032,7 +6078,12 @@
         public Func<CancellationToken, Task>? ReadResults { get; init; }
     }
     public sealed record ST_MANUAL_MOF_STATUS(bool IsRunning, bool RequiresStop, string Message, string ScriptDirectory, IReadOnlyDictionary<string, ST_SEQUENCE_ACTION_STATUS> Actions);
-    public sealed record ST_MANUAL_MOF_COMPLETION(DateTimeOffset CompletedAt, double ShiftOffsetX, double ShiftOffsetY);
+    public sealed record ST_MANUAL_MOF_COMPLETION(DateTimeOffset CompletedAt, double ShiftOffsetX, double ShiftOffsetY)
+    {
+        public Guid ShiftRunId { get; init; }
+        public string RecipeId { get; init; } = "";
+        public string ProcessId { get; init; } = "";
+    }
     public static class CManualMofActionIds
     {
         public static readonly string[] All = ["PREPARE", "BUILD", "UPLOAD", "ZERO", "RUN", "SCAN", "COMPLETE"];

@@ -2181,7 +2181,11 @@
                 recipe = recipes.FirstOrDefault(MatchesItem) ?? recipes.FirstOrDefault(MatchesItem2) ?? recipes[0];
             }
 
-            var source = snapshot.ProcessModel?.Parameters;
+            // @화면 [Main] SELECT 직후 Station에는 직전 가공 모델이 남아 있을 수 있다.
+            // 다른 Recipe의 SHOT별 보정값을 현재 미리보기의 기본값으로 사용하지 않는다.
+            var source = snapshot.ProcessModel is { } model &&
+                string.Equals(model.RecipeId, recipe?.Id, StringComparison.OrdinalIgnoreCase)
+                ? model.Parameters : null;
             var settings = settingManager.LoadSection(EN_SETTING_TAB.Option, cancellationToken);
             // Managers replace cached records/lists when saved, selected or reloaded.
             // Thousands of shot-offset parameters need merging only when a source changes.
@@ -2328,7 +2332,9 @@
             {
                 var values = CMotorStatusPollingService.ReadCachedSnapshot(interfaceManager);
                 var mode = CMotorStatusPollingService.ReadStageConnectionState(interfaceManager);
-                return (values.FirstOrDefault(row => row.Name == "Stage Y")?.Position ?? "-", values.FirstOrDefault(row => row.Name == "Review X")?.Position ?? "-", mode == EN_COMM_STATE.Simulation ? "SIMULATION" : mode == EN_COMM_STATE.Online ? "ONLINE" : "OFFLINE");
+                var stage = values.FirstOrDefault(row => row.Name == "Stage Y");
+                var review = values.FirstOrDefault(row => row.Name == "Review X");
+                return (stage?.Position ?? "-", stage?.FPosition ?? "-", review?.Position ?? "-", review?.FPosition ?? "-", mode == EN_COMM_STATE.Simulation ? "SIMULATION" : mode == EN_COMM_STATE.Online ? "ONLINE" : "OFFLINE");
             }, ReadMainReviewLevelSettings());
             var window = new CAutoReviewMonitorDialog(panel);
             if (System.Windows.Application.Current?.MainWindow is { } owner && !ReferenceEquals(owner, window))
@@ -2471,7 +2477,7 @@
         private ST_FINE_MONITOR_RESULT? _selectedNg;
         public CAutoReviewMonitorPanel(
             CFineReviewMonitorStore store,
-            Func<(string StageY, string ReviewX, string Mode)> feedback,
+            Func<(string StageY, string StageYF, string ReviewX, string ReviewXF, string Mode)> feedback,
             ST_REVIEW_RESULT_LEVEL_SETTINGS? reviewLevelSettings = null)
         {
             _store = store;
@@ -4116,7 +4122,7 @@
 
         internal static IReadOnlyList<ST_MOTOR_STATUS_ITEM> ReadCachedSnapshot(CInterfaceManager interfaceManager)
         {
-            var cachedValues = interfaceManager.Melsec.GetCachedSnapshot(Axes.SelectMany(axis => new[] { $"MOTOR_{axis.Key}_CUR_POS", $"MOTOR_{axis.Key}_CUR_SPEED", $"MOTOR_{axis.Key}_CUR_ACC" }), out var mapRows);
+            var cachedValues = interfaceManager.Melsec.GetCachedSnapshot(Axes.SelectMany(axis => new[] { $"MOTOR_{axis.Key}_CUR_POS", $"MOTOR_{axis.Key}_CUR_SPEED", $"MOTOR_{axis.Key}_CUR_ACC", $"MOTOR_{axis.Key}_CUR_FPOS" }), out var mapRows);
             var map = mapRows.Where(row => row.Id.StartsWith("MOTOR_", StringComparison.OrdinalIgnoreCase)).ToDictionary(row => row.Id, StringComparer.OrdinalIgnoreCase);
             var simulatedDevices = interfaceManager.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec).Where(row => row.IsSimulation).Select(row => row.Number).ToHashSet();
             var simulationFrames = new Dictionary<int, IReadOnlyDictionary<string, double>>();
@@ -4142,11 +4148,14 @@
                 var position = Read($"MOTOR_{axis.Key}_CUR_POS");
                 var speed = Read($"MOTOR_{axis.Key}_CUR_SPEED");
                 var acceleration = Read($"MOTOR_{axis.Key}_CUR_ACC");
+                var fPosition = Read($"MOTOR_{axis.Key}_CUR_FPOS");
                 return new ST_MOTOR_STATUS_ITEM(axis.Name, position.Value, speed.Value, acceleration.Value)
                 {
                     PositionMessage = position.Message,
                     SpeedMessage = speed.Message,
-                    AccelerationMessage = acceleration.Message
+                    AccelerationMessage = acceleration.Message,
+                    FPosition = fPosition.Value,
+                    FPositionMessage = fPosition.Message
                 };
             }).ToArray();
         }
@@ -4218,6 +4227,8 @@
         public string PositionMessage { get; init; } = "";
         public string SpeedMessage { get; init; } = "";
         public string AccelerationMessage { get; init; } = "";
+        public string FPosition { get; init; } = "-";
+        public string FPositionMessage { get; init; } = "";
     }
 
     /// <summary>Read-only projection of the coordinator's immutable snapshot. No device or result-file reads.</summary>

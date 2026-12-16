@@ -647,6 +647,15 @@
             }
         }
 
+        // Automatic status reads and motion requests must not clear a user-requested disconnect.
+        internal Task AutoReconnectXps(ST_INTERFACE_DATA data, CancellationToken cancellationToken)
+        {
+            return data.InterfaceType == EN_INTERFACE_TYPE.XpsNet && data.AutoConnection
+                && _devices.ContainsKey(CreateDeviceKey(data.Device, data.Number))
+                ? AutoReconnectDevice(data.Device, data.Number, cancellationToken)
+                : Task.CompletedTask;
+        }
+
         private async Task DisconnectDevice(CInterfaceDevice device, CancellationToken cancellationToken)
         {
             var beforeState = device.ConnectionState;
@@ -2238,9 +2247,12 @@
             return new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
             {
                 ["MOTOR_STAGE_Y_CUR_POS"] = stage.Position,
+                // Simulation has no separate command/follow-position signal; mirror the actual position.
+                ["MOTOR_STAGE_Y_CUR_FPOS"] = stage.Position,
                 ["MOTOR_STAGE_Y_CUR_SPEED"] = stage.Speed,
                 ["MOTOR_STAGE_Y_BUSY"] = stage.IsMoving ? 1 : 0,
                 ["MOTOR_CAMERA_X_CUR_POS"] = review.Position,
+                ["MOTOR_CAMERA_X_CUR_FPOS"] = review.Position,
                 ["MOTOR_CAMERA_X_CUR_SPEED"] = review.Speed,
                 ["MOTOR_CAMERA_X_BUSY"] = review.IsMoving ? 1 : 0,
                 ["MOTOR_WINDOW_Y_CUR_POS"] = 0,

@@ -26,6 +26,9 @@
             Rule("Vacuum Check", "VACUUM_CHECK", true, "OK", "Vacuum check is off", EN_INTERLOCK_LEVEL.Warn, EN_INTERLOCK_TARGET.AutoRun)
         ];
         public ST_INTERLOCK_SUMMARY Evaluate(ST_DEVICE_STATUS status)
+            => Evaluate(status, null);
+
+        public ST_INTERLOCK_SUMMARY Evaluate(ST_DEVICE_STATUS status, IReadOnlyDictionary<string, ST_AXIS_POSITION_LIMIT>? axisPositionLimits)
         {
             global::Drilling.Common.InterLock.CInterLockManager.ST_INTERLOCK_CHECK EvaluateInterlockRule(global::Drilling.Common.InterLock.ST_INTERLOCK_RULE rule)
             {
@@ -54,6 +57,17 @@
                 items.Add(new ST_INTERLOCK_ITEM(axisName, axis.AlarmOn ? EN_INTERLOCK_LEVEL.Error : EN_INTERLOCK_LEVEL.Ok,
                     axis.IsOffline ? "OFFLINE" : axis.AlarmOn ? "ALARM" : "READY",
                     axis.IsOffline ? $"{axis.AxisId}: OFFLINE" : $"{axis.AxisId}: Alarm {(axis.AlarmOn ? "ON" : "OFF")}") { Group = "MOTION", BlocksAutoRun = axis.AlarmOn });
+                if (!axis.IsOffline && axisPositionLimits is { Count: > 0 }
+                    && TryGetAxisPositionLimit(axisPositionLimits, axis, out var limit))
+                {
+                    var lower = limit.SetPosition + limit.Min;
+                    var upper = limit.SetPosition + limit.Max;
+                    var inRange = double.IsFinite(axis.CurrentPosition) && axis.CurrentPosition >= lower && axis.CurrentPosition <= upper;
+                    items.Add(new ST_INTERLOCK_ITEM(AxisPositionRangeSignal, inRange ? EN_INTERLOCK_LEVEL.Ok : EN_INTERLOCK_LEVEL.Warn,
+                        inRange ? "IN RANGE" : "POS NG",
+                        FormattableString.Invariant($"{axisName}  현재 {axis.CurrentPosition:0.######} mm / 기준 {limit.SetPosition:0.######} mm / 허용 {lower:0.######} ~ {upper:0.######} mm"))
+                    { Group = "MOTION", HeadNo = ScannerHeadNo(axisName), BlocksAutoRun = false });
+                }
             }
 
             var betOk = !status.Bet.AlarmOn;
@@ -108,6 +122,71 @@
         }
 
         private sealed record ST_INTERLOCK_CHECK(ST_INTERLOCK_RULE Rule, bool IsOk, ST_INTERLOCK_ITEM Item);
+#region AXIS - 기준 위치에 대한 허용 편차
+        public const string AxisPositionRangeSignal = "Axis Range";
+        public const string AxisPositionLimitMinKey = "AXIS_POS_MIN";
+        public const string AxisPositionLimitMaxKey = "AXIS_POS_MAX";
+        public const string AxisPositionLimitSetPosSuffix = "_SET_POS";
+
+        public static string NormalizeAxisLimitKey(string name)
+        {
+            var key = (name ?? "").Trim().ToUpperInvariant().ToCharArray();
+            for (var index = 0; index < key.Length; index++)
+                if (!char.IsLetterOrDigit(key[index])) key[index] = '_';
+            return new string(key);
+        }
+
+        public static IReadOnlyDictionary<string, ST_AXIS_POSITION_LIMIT> ReadAxisPositionLimits(IReadOnlyList<ST_SYSTEM_PARAMETER> parameters)
+        {
+            var settings = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            foreach (var parameter in parameters)
+            {
+                if (parameter.Section != EN_SETTING_TAB.Motor || !parameter.Use) continue;
+                var key = NormalizeAxisLimitKey(string.IsNullOrWhiteSpace(parameter.Key) ? parameter.Name : parameter.Key);
+                if (key != AxisPositionLimitMinKey && key != AxisPositionLimitMaxKey
+                    && !key.EndsWith(AxisPositionLimitSetPosSuffix, StringComparison.Ordinal)) continue;
+                if (double.TryParse(parameter.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value))
+                    settings[key] = value;
+            }
+
+            var limits = new Dictionary<string, ST_AXIS_POSITION_LIMIT>(StringComparer.OrdinalIgnoreCase);
+            if (!settings.TryGetValue(AxisPositionLimitMinKey, out var min) || !settings.TryGetValue(AxisPositionLimitMaxKey, out var max)
+                || min > 0 || max < 0 || (min == 0 && max == 0)) return limits;
+            foreach (var (key, position) in settings)
+            {
+                if (key.Length > AxisPositionLimitSetPosSuffix.Length && key.EndsWith(AxisPositionLimitSetPosSuffix, StringComparison.Ordinal))
+                    limits[key[..^AxisPositionLimitSetPosSuffix.Length]] = new(position, min, max);
+            }
+            return limits;
+        }
+
+        // @호환 [축 위치] 8축 구성의 SCANNER_TILT_Z1과 24축 구성의 SCANNER1_Z만 같은 축으로 본다.
+        private static int? LegacyScannerZHead(string key)
+        {
+            const string prefix = "SCANNER_TILT_Z";
+            return key.Length == prefix.Length + 1 && key.StartsWith(prefix, StringComparison.Ordinal)
+                && key[^1] is >= '1' and <= '8' ? key[^1] - '0' : null;
+        }
+
+        private static int? ScannerHeadNo(string axisName)
+        {
+            var key = NormalizeAxisLimitKey(axisName);
+            const string prefix = "SCANNER";
+            return key.Length > prefix.Length + 1 && key.StartsWith(prefix, StringComparison.Ordinal)
+                && key[prefix.Length] is >= '1' and <= '8' && key[prefix.Length + 1] == '_'
+                ? key[prefix.Length] - '0' : LegacyScannerZHead(key);
+        }
+
+        private static bool TryGetAxisPositionLimit(IReadOnlyDictionary<string, ST_AXIS_POSITION_LIMIT> limits,
+            ST_MOTOR_AXIS_STATUS axis, out ST_AXIS_POSITION_LIMIT limit)
+        {
+            var name = NormalizeAxisLimitKey(axis.Name);
+            var id = NormalizeAxisLimitKey(axis.AxisId);
+            if (limits.TryGetValue(name, out limit!) || limits.TryGetValue(id, out limit!)) return true;
+            var head = LegacyScannerZHead(name) ?? LegacyScannerZHead(id);
+            return head.HasValue && limits.TryGetValue($"SCANNER{head.Value}_Z", out limit!);
+        }
+#endregion
 #region AUTO - Head USE 판정
         public static IReadOnlyList<ST_INTERLOCK_ITEM> EvaluateHeadUse(IReadOnlyDictionary<string, string>? parameters) => Enumerable.Range(1, 8).Select(head =>
         {
@@ -268,6 +347,7 @@
         Error
     }
 
+    public sealed record ST_AXIS_POSITION_LIMIT(double SetPosition, double Min, double Max);
     public sealed record ST_INTERLOCK_ITEM(string Signal, EN_INTERLOCK_LEVEL Level, string State, string Detail)
     {
         public string Group { get; init; } = "";

@@ -209,6 +209,8 @@ public partial class CManualInspectionSampleView
         InspectionModeSelector.IsEnabled = false;
         try
         {
+            if (!await ReadyForInspectionConfirmationAsync() || !ReferenceEquals(provider, InspectionPreviewProvider)
+                || !ReferenceEquals(frame, CurrentLoadedSampleResult())) return;
             RefreshMapsCore(resultOnly: true);
             var revised = await action();
             if (revised is not null && IsLoaded && ReferenceEquals(provider, InspectionPreviewProvider)

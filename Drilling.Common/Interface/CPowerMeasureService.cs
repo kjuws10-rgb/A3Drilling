@@ -9,10 +9,11 @@
         private Task _completion = Task.CompletedTask;
         private string _stageState = "IDLE";
         private string _origin = "";
+        private string _runId = "";
         public ST_POWER_MEASURE_SNAPSHOT GetSnapshot()
         {
             lock (_sync)
-                return new(_cancellation is not null, _heads.Values.OrderBy(h => h.Target.HeadNo).ToArray(), _stageState) { Origin = _origin };
+                return new(_cancellation is not null, _heads.Values.OrderBy(h => h.Target.HeadNo).ToArray(), _stageState) { Origin = _origin, RunId = _runId };
         }
 
         public static void ValidateTargets(IReadOnlyList<ST_POWER_MEASURE_TARGET> targets)
@@ -27,7 +28,11 @@
             if (batch.Any(h => !double.IsFinite(h.Options.Tolerance) || h.Options.Tolerance < 0 || h.Options.MaxAttempts is < 1 or > 100 || h.Options.CoolingTimeMs is < 0 or > 60000))
                 throw new ArgumentException("허용오차, 최대 시도 횟수 및 냉각 시간을 확인해 주세요.");
         }
-        public Task Start(IReadOnlyList<ST_POWER_MEASURE_TARGET> targets, IPowerMeasureSession session, IPowerMeasureTable? table = null, CancellationToken token = default, string origin = "MANUAL")
+        // Keep the previous five-argument CLR signature for existing callers.
+        public Task Start(IReadOnlyList<ST_POWER_MEASURE_TARGET> targets, IPowerMeasureSession session, IPowerMeasureTable? table, CancellationToken token, string origin)
+            => Start(targets, session, table, token, origin, trace: null, runId: null);
+
+        public Task Start(IReadOnlyList<ST_POWER_MEASURE_TARGET> targets, IPowerMeasureSession session, IPowerMeasureTable? table = null, CancellationToken token = default, string origin = "MANUAL", Action<ST_POWER_MEASURE_TRACE>? trace = null, string? runId = null)
         {
             ValidateTargets(targets);
             var batch = targets.OrderBy(h => h.HeadNo).ToArray();
@@ -39,9 +44,11 @@
                 var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
                 _cancellation = cancellation;
                 _origin = origin;
+                _runId = string.IsNullOrWhiteSpace(runId) ? Guid.NewGuid().ToString("N") : runId;
                 _stageState = "CHECKING";
                 _heads = batch.ToDictionary(h => h.HeadNo, h => new ST_POWER_MEASURE_HEAD(h, "WAITING", null, null, "측정 준비", []));
-                _completion = Task.Run(() => RunBatch(batch, session, table, cancellation));
+                var evidence = new TraceContext(_runId, origin, trace);
+                _completion = Task.Run(() => RunBatch(batch, session, table, cancellation, evidence));
                 return _completion;
             }
         }
@@ -56,7 +63,7 @@
         }
 
         public async ValueTask DisposeAsync() => await Stop().ConfigureAwait(false);
-        private async Task RunBatch(ST_POWER_MEASURE_TARGET[] targets, IPowerMeasureSession session, IPowerMeasureTable? table, CancellationTokenSource cancellation)
+        private async Task RunBatch(ST_POWER_MEASURE_TARGET[] targets, IPowerMeasureSession session, IPowerMeasureTable? table, CancellationTokenSource cancellation, TraceContext evidence)
         {
             try
             {
@@ -64,7 +71,7 @@
                 cancellation.Token.ThrowIfCancellationRequested();
                 lock (_sync)
                     _stageState = "COMPLETE";
-                await Task.WhenAll(targets.Select(target => RunHead(target, session, table, cancellation.Token))).ConfigureAwait(false);
+                await Task.WhenAll(targets.Select(target => RunHead(target, session, table, cancellation.Token, evidence))).ConfigureAwait(false);
             }
             catch (OperationCanceledException)when (cancellation.IsCancellationRequested)
             {
@@ -101,12 +108,13 @@
             }
         }
 
-        private async Task<bool> RunHead(ST_POWER_MEASURE_TARGET target, IPowerMeasureSession session, IPowerMeasureTable? table, CancellationToken token)
+        private async Task<bool> RunHead(ST_POWER_MEASURE_TARGET target, IPowerMeasureSession session, IPowerMeasureTable? table, CancellationToken token, TraceContext evidence)
         {
             var options = target.Options;
             var samples = new List<ST_POWER_MEASURE_SAMPLE>();
             var clean = true;
             var reachedTarget = false;
+            var currentAttempt = 0;
             try
             {
                 token.ThrowIfCancellationRequested();
@@ -117,19 +125,27 @@
                 if (!double.IsFinite(angle) || angle is < 0 or > 360)
                     throw new InvalidOperationException("유효한 현재 ATT 위치를 확인할 수 없습니다.");
                 Update(target.HeadNo, h => h with { InitialAngle = angle, StartDetail = start.Angle.HasValue ? $"PowerTable 보간/조회 → {angle:0.####}°" : $"현재 ATT {angle:0.####}°에서 측정 ({start.Detail})" });
+                Emit("START", start.Detail, requested: start.Angle, actual: start.Angle.HasValue ? null : angle,
+                    start: start with { Kind = start.Angle.HasValue ? start.Kind : "CURRENT_FALLBACK" });
                 for (var attempt = 1; attempt <= options.MaxAttempts; attempt++)
                 {
+                    currentAttempt = attempt;
                     token.ThrowIfCancellationRequested();
+                    double? requestedAngle = null;
                     // With no table estimate, measure at the current position before issuing any ATT move.
                     if (attempt > 1 || start.Angle.HasValue)
                     {
                         State("MOVING", $"ATT {angle:0.####}° 이동");
+                        requestedAngle = angle;
+                        Emit("MOVE_REQUEST", "목표 각도 명령 전; 실제 이동 완료 아님", requested: requestedAngle);
                         await session.MoveAttenuator(target, angle, token).ConfigureAwait(false);
                         angle = await session.GetAttenuatorPosition(target, token).ConfigureAwait(false);
+                        Emit("MOVE_CONFIRMED", "이동 후 측정 전 ATT 위치 확인", requested: requestedAngle, actual: angle);
                     }
 
                     Update(target.HeadNo, h => h with { Angle = angle });
                     var values = new List<double>();
+                    DateTimeOffset? lastReadCompletedAtUtc = null;
                     await session.BeginMeasurement(target, token).ConfigureAwait(false);
                     try
                     {
@@ -143,6 +159,7 @@
                         if (!double.IsFinite(value) || value < 0)
                             throw new InvalidOperationException("유효하지 않은 파워 측정값입니다.");
                         values.Add(value);
+                        lastReadCompletedAtUtc = DateTimeOffset.UtcNow;
                         if (i + 1 < options.MeasureCount)
                             await Task.Delay(options.MeasureIntervalMs, token).ConfigureAwait(false);
                     }
@@ -157,8 +174,14 @@
                     var power = values.Average();
                     var error = power - target.TargetPower;
                     var result = Math.Abs(error) <= options.Tolerance ? "OK" : error < 0 ? "LOW" : "HIGH";
-                    samples.Add(new(attempt, angle, power, error, result));
+                    var sample = new ST_POWER_MEASURE_SAMPLE(attempt, angle, power, error, result)
+                    {
+                        Readings = Array.AsReadOnly(values.ToArray()), MeasuredAtUtc = lastReadCompletedAtUtc,
+                        RequestedAngle = requestedAngle, MoveRequested = requestedAngle.HasValue
+                    };
+                    samples.Add(sample);
                     Update(target.HeadNo, h => h with { Power = power, Samples = Array.AsReadOnly(samples.ToArray()) });
+                    Emit("MEASURED", "평균 W와 목표 차이 판정; 각도는 측정 전 확인값", requested: requestedAngle, actual: angle, measurement: sample);
                     token.ThrowIfCancellationRequested();
                     if (result == "OK")
                     {
@@ -173,7 +196,9 @@
                         break;
                     }
 
-                    angle = NextAngle(samples, target.TargetPower);
+                    var decision = NextDecision(samples, target.TargetPower);
+                    Emit("CORRECTION_DECISION", decision.Detail, actual: angle, decision: decision);
+                    angle = decision.NextAngle;
                 }
             }
             catch (OperationCanceledException)when (token.IsCancellationRequested)
@@ -188,7 +213,9 @@
             {
                 try
                 {
+                    Emit("FINISH_REQUEST", "레이저 OFF 및 미완료 ATT 정리 요청");
                     await session.Finish(target).ConfigureAwait(false);
+                    Emit("FINISH_CONFIRMED", "Head 종료 처리 완료; Table/Recipe 저장 완료와 별도");
                 }
                 catch (Exception error)
                 {
@@ -206,8 +233,10 @@
                     {
                         State("SAVING", "PowerTable 업데이트 중");
                         var sample = samples[^1];
+                        Emit("TABLE_SAVE_REQUEST", "최종 실측 W와 확인 각도를 저장 요청", actual: sample.Angle, measurement: sample);
                         table.SaveMeasurement(target.HeadNo, sample.Angle, sample.Power, token);
                         Update(target.HeadNo, h => h with { TableState = "UPDATED" });
+                        Emit("TABLE_SAVED", "Head PowerTable 저장 완료; Recipe 저장 완료 아님", actual: sample.Angle, measurement: sample);
                     }
 
                     State("OK", table is null ? "목표 출력 도달" : "목표 출력 도달 · PowerTable 업데이트 완료");
@@ -224,37 +253,79 @@
             }
 
             return clean;
-            void State(string state, string message) => Update(target.HeadNo, h => h with { State = state, Message = message });
+            void State(string state, string message)
+            {
+                Update(target.HeadNo, h => h with { State = state, Message = message });
+                if (state is "ERROR" or "STOPPED" or "NG" or "OK") Emit("HEAD_" + state, message);
+            }
+            void Emit(string name, string detail, double? requested = null, double? actual = null,
+                ST_POWER_MEASURE_SAMPLE? measurement = null, ST_POWER_CORRECTION_DECISION? decision = null, ST_POWER_MEASURE_START? start = null)
+            {
+                var entry = evidence.Create(target, currentAttempt, name, detail) with
+                { RequestedAngle = requested, ActualAngle = actual, Measurement = measurement, Decision = decision, Start = start };
+                Update(target.HeadNo, h => h with { Trace = Array.AsReadOnly(h.Trace.Append(entry).ToArray()) });
+                // Evidence remains in the immutable snapshot even if the optional live sink fails.
+                try { evidence.Sink?.Invoke(entry); } catch { }
+            }
         }
 
-        private static double NextAngle(List<ST_POWER_MEASURE_SAMPLE> samples, double target)
+        private static ST_POWER_CORRECTION_DECISION NextDecision(List<ST_POWER_MEASURE_SAMPLE> samples, double target)
         {
+            var current = samples[^1].Angle;
+            static ST_POWER_MEASURE_REFERENCE Reference(ST_POWER_MEASURE_SAMPLE sample) => new(sample.Attempt, sample.Angle, sample.Power);
+            ST_POWER_CORRECTION_DECISION Decision(string method, ST_POWER_MEASURE_SAMPLE first, ST_POWER_MEASURE_SAMPLE? second, double raw, double next, double? step, string detail)
+            {
+                var a = Reference(first); var b = second is null ? null : Reference(second);
+                return new(method, a, b, CPowerMeasureEvidence.Slope(a, b), raw, next, current, step, detail);
+            }
             var below = samples.Where(s => s.Power < target).OrderByDescending(s => s.Power).FirstOrDefault();
             var above = samples.Where(s => s.Power > target).OrderBy(s => s.Power).FirstOrDefault();
             if (below is not null && above is not null)
-                return Math.Clamp(below.Angle + (target - below.Power) * (above.Angle - below.Angle) / (above.Power - below.Power), 0, 360);
+            {
+                var raw = below.Angle + (target - below.Power) * (above.Angle - below.Angle) / (above.Power - below.Power);
+                return Decision("BRACKET", below, above, raw, Math.Clamp(raw, 0, 360), null, "목표 W 양쪽 실측점 사이 선형 보간");
+            }
             var best = samples.MinBy(s => Math.Abs(s.Error))!;
             var other = samples.Where(s => s.Angle != best.Angle && Math.Abs(s.Power - best.Power) > 1e-9).MinBy(s => Math.Abs(s.Angle - best.Angle));
             if (other is not null)
             {
                 // Measured slope also supports decreasing ATT curves; do not assume larger angle means more W.
-                var estimate = Math.Clamp(best.Angle + (target - best.Power) * (other.Angle - best.Angle) / (other.Power - best.Power), 0, 360);
+                var raw = best.Angle + (target - best.Power) * (other.Angle - best.Angle) / (other.Power - best.Power);
+                var estimate = Math.Clamp(raw, 0, 360);
                 if (double.IsFinite(estimate) && samples.All(s => Math.Abs(s.Angle - estimate) > 0.000001))
-                    return estimate;
+                    return Decision("SECANT", best, other, raw, estimate, null, "목표에 가장 가까운 점과 인접 실측점의 signed W/deg로 예측");
             }
 
             // No slope yet: probe a nearby angle, widening only if the measured response is flat.
+            // Keep an observed flat response (0 W/deg) as evidence, without dividing
+            // by it or changing the existing probe/no-new-angle control decisions.
+            var observedOther = samples.Where(s => s.Angle != best.Angle).MinBy(s => Math.Abs(s.Angle - best.Angle));
             for (var step = 10.0; step <= 640; step *= 2)
-                foreach (var candidate in new[]
+                foreach (var raw in new[]
                 {
-                    Math.Clamp(best.Angle + step, 0, 360),
-                    Math.Clamp(best.Angle - step, 0, 360)
+                    best.Angle + step,
+                    best.Angle - step
                 }
 
                 )
+                {
+                    var candidate = Math.Clamp(raw, 0, 360);
                     if (samples.All(s => Math.Abs(s.Angle - candidate) > 0.000001))
-                        return candidate;
-            return best.Angle;
+                        return Decision("PROBE", best, other ?? observedOther, raw, candidate, raw - best.Angle,
+                            other is null ? "유효한 실측 기울기 부족; 미측정 인접 각도 탐색" : "기울기 예측 후보가 이미 측정됨; 미측정 인접 각도 탐색");
+                }
+            return Decision("NO_NEW_ANGLE", best, other ?? observedOther, best.Angle, best.Angle, null, "새 탐색 각도가 없어 최선 실측 각도 유지");
+        }
+
+        private sealed class TraceContext(string runId, string origin, Action<ST_POWER_MEASURE_TRACE>? sink)
+        {
+            private readonly long _started = System.Diagnostics.Stopwatch.GetTimestamp();
+            private long _sequence;
+            public Action<ST_POWER_MEASURE_TRACE>? Sink => sink;
+            public ST_POWER_MEASURE_TRACE Create(ST_POWER_MEASURE_TARGET target, int attempt, string name, string detail)
+                => new(runId, Interlocked.Increment(ref _sequence), DateTimeOffset.UtcNow,
+                    System.Diagnostics.Stopwatch.GetElapsedTime(_started).TotalMilliseconds, origin,
+                    target.HeadNo, target.PowerMeterNo, attempt, name, target.TargetPower, target.Options.Tolerance, detail);
         }
 
         private void Update(int headNo, Func<ST_POWER_MEASURE_HEAD, ST_POWER_MEASURE_HEAD> update)
@@ -284,17 +355,25 @@
         });
     }
 
-    public sealed record ST_POWER_MEASURE_SAMPLE(int Attempt, double Angle, double Power, double Error, string Result);
+    public sealed record ST_POWER_MEASURE_SAMPLE(int Attempt, double Angle, double Power, double Error, string Result)
+    {
+        public IReadOnlyList<double> Readings { get; init; } = Array.Empty<double>();
+        public DateTimeOffset? MeasuredAtUtc { get; init; }
+        public double? RequestedAngle { get; init; }
+        public bool MoveRequested { get; init; }
+    }
     public sealed record ST_POWER_MEASURE_HEAD(ST_POWER_MEASURE_TARGET Target, string State, double? Angle, double? Power, string Message, IReadOnlyList<ST_POWER_MEASURE_SAMPLE> Samples)
     {
         public double? InitialAngle { get; init; }
         public string StartDetail { get; init; } = "";
         public string TableState { get; init; } = "";
+        public IReadOnlyList<ST_POWER_MEASURE_TRACE> Trace { get; init; } = Array.Empty<ST_POWER_MEASURE_TRACE>();
     }
 
     public sealed record ST_POWER_MEASURE_SNAPSHOT(bool IsRunning, IReadOnlyList<ST_POWER_MEASURE_HEAD> Heads, string StageState)
     {
         public string Origin { get; init; } = "";
+        public string RunId { get; init; } = "";
     }
     /// <summary>A session owns sensor positioning, exclusive illumination and cleanup for each head.</summary>
     public interface IPowerMeasureSession
@@ -339,7 +418,14 @@
         public Task Finish(ST_POWER_MEASURE_TARGET target) => Task.CompletedTask;
     }
 
-    public sealed record ST_POWER_MEASURE_START(double? Angle, string Detail);
+    public sealed record ST_POWER_MEASURE_START(double? Angle, string Detail)
+    {
+        public string Kind { get; init; } = "TABLE_LOOKUP";
+        public string SourcePath { get; init; } = "";
+        public ST_POWER_MEASURE_REFERENCE? Reference1 { get; init; }
+        public ST_POWER_MEASURE_REFERENCE? Reference2 { get; init; }
+        public double? SlopeWPerDegree => Reference1 is null ? null : CPowerMeasureEvidence.Slope(Reference1, Reference2);
+    }
     /// <summary>Calibration data for a single Head. Simulations must use a separate writable store.</summary>
     public interface IPowerMeasureTable
     {

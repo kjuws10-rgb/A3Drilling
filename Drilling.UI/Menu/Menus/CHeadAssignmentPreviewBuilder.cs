@@ -89,7 +89,6 @@ internal static class CHeadAssignmentPreviewBuilder
     {
         const double canvasWidth = 860.0;
         const double canvasHeight = 520.0;
-        const double glassTolerance = 0.000001;
         var frame = CreateGlassFrame(parameters);
         var glassWidth = ReadDoubleAny(parameters, 0.0, "GLASS_SIZE_X");
         var glassHeight = ReadDoubleAny(parameters, 0.0, "GLASS_SIZE_Y");
@@ -125,8 +124,10 @@ internal static class CHeadAssignmentPreviewBuilder
         var shift = manualShift.GetValueOrDefault();
         var headCount = manualMof ? ReadManualHeadCount(parameters) : 8;
         var activeHeadNos = BuildEnabledHeadNumbers(parameters, headCount);
-        var activeHeadSet = activeHeadNos.ToHashSet();
-        var assignmentHeadNos = Enumerable.Range(1, headCount).ToArray();
+        var fields = Enumerable.Range(1, headCount)
+            .Select(head => GetPreviewHeadRange(head, headLayout, akMarginX)).ToArray();
+        var scope = new CHeadAssignmentCache.Scope(glassWidth, glassHeight, scannerReferenceOffsetX,
+            manualShift, activeHeadNos.Aggregate(0, (mask, head) => mask | 1 << head));
         var scale = Math.Min(frame.Width / glassWidth, frame.Height / glassHeight);
         if (!double.IsFinite(scale) || scale <= 0.0)
         {
@@ -162,50 +163,20 @@ internal static class CHeadAssignmentPreviewBuilder
                 var rotation = ReadDoubleAny(parameters, 0.0, $"CELL{cellNo}_ROTATION");
                 var modelType = CRecipeModelPixelCountReader.ReadCellModelType(parameters, cellNo, modelTypeCount);
                 var modelPattern = CRecipeModelPixelCountReader.ReadPatternForModel(parameters, modelType);
-                var result = CCellPatternCalculator.Calculate(new ST_CELL_PATTERN_DEFINITION(cellNo, firstX, firstY, rotation, pixelSize, modelPattern.PixelCountX, modelPattern.PixelCountY, modelPattern.ProcessPitch, splitBeamCount, akMarginX, akMarginY));
-                if (!result.IsValid)
-                {
-                    return CreateRecipePreviewError(frame, result.ValidationMessage);
-                }
+                var definition = new ST_CELL_PATTERN_DEFINITION(cellNo, firstX, firstY, rotation, pixelSize,
+                    modelPattern.PixelCountX, modelPattern.PixelCountY, modelPattern.ProcessPitch, splitBeamCount, akMarginX, akMarginY);
+                var counts = CHeadAssignmentCache.GetCounts(scope, fields, definition, headPointCounts);
+                if (counts.Error is not null)
+                    return CreateRecipePreviewError(frame, counts.Error);
 
-                var nextTotalShotGroups = totalShotGroups + result.ShotCenters.Count;
-                if (nextTotalShotGroups > CCellPatternCalculator.MaxTotalShotGroupCount)
-                {
-                    return CreateRecipePreviewError(frame, $"Shot Center count {nextTotalShotGroups:N0} exceeds the total limit " + $"{CCellPatternCalculator.MaxTotalShotGroupCount:N0}.");
-                }
+                totalShotGroups += counts.Total;
+                if (totalShotGroups > CCellPatternCalculator.MaxTotalShotGroupCount)
+                    return CreateRecipePreviewError(frame, $"Shot Center count {totalShotGroups:N0} exceeds the total limit {CCellPatternCalculator.MaxTotalShotGroupCount:N0}.");
 
-                totalShotGroups = nextTotalShotGroups;
-                var radius = result.BeamHalfSpanMillimeters + (pixelSize / 2.0);
-                if (!double.IsFinite(radius) || radius < 0.0)
-                {
-                    return CreateRecipePreviewError(frame, $"Cell{cellNo} preview radius must be a finite value greater than or equal to 0. " + $"Current value: {radius}");
-                }
-
-                var cellHeadCounts = activeHeadNos.ToDictionary(SelectHeadNo, SelectLong);
-                foreach (var shotCenter in result.ShotCenters)
-                {
-                    // @좌표 [수동MOF] Head 재배정 - 원래 담당 Head에 관계없이 이동 후 Shot 중심을 고정 Scan Field에 대입한다.
-                    var glassX = shotCenter.DesignX + shift.X;
-                    var glassY = shotCenter.DesignY - shift.Y;
-                    var inside = manualMof
-                        ? glassX >= -glassTolerance && glassX <= glassWidth + glassTolerance && glassY >= -glassTolerance && glassY <= glassHeight + glassTolerance
-                        : glassX - radius >= 0 && glassX + radius <= glassWidth && glassY - radius >= 0 && glassY + radius <= glassHeight;
-                    if (!inside)
-                    {
-                        continue;
-                    }
-
-                    var scannerReferenceX = glassX + scannerReferenceOffsetX;
-                    var headNo = AssignPreviewHead(scannerReferenceX, assignmentHeadNos, headLayout, akMarginX, headPointCounts);
-                    if (headNo <= 0 || !activeHeadSet.Contains(headNo))
-                    {
-                        unassignedPointCount++;
-                        continue;
-                    }
-
-                    headPointCounts[headNo]++;
-                    cellHeadCounts[headNo]++;
-                }
+                unassignedPointCount += counts.Unassigned;
+                var cellHeadCounts = counts.ByHead;
+                foreach (var head in activeHeadNos)
+                    headPointCounts[head] += cellHeadCounts[head];
 
                 var boundaryPadding = pixelSize / 2.0;
                 var cellX = akMarginX + firstX + shift.X;
@@ -308,53 +279,6 @@ internal static class CHeadAssignmentPreviewBuilder
     {
         var safeMaximum = Math.Max(minimum, maximum);
         return Math.Clamp(value, minimum, safeMaximum);
-    }
-
-    private static int AssignPreviewHead(double x, IReadOnlyList<int> assignmentHeadNos, ST_PREVIEW_HEAD_LAYOUT headLayout, double akMarginX, IReadOnlyDictionary<int, long> assignedHeadCounts)
-    {
-        if (assignmentHeadNos.Count == 0)
-        {
-            return 0;
-        }
-
-        global::Drilling.UI.Menu.Menus.ST_PREVIEW_HEAD_ASSIGNMENT_CANDIDATE? BuildPreview(int headNo)
-        {
-            var range = GetPreviewHeadRange(headNo, headLayout, akMarginX);
-            if (x < range.StartX || x > range.EndX)
-            {
-                return (ST_PREVIEW_HEAD_ASSIGNMENT_CANDIDATE? )null;
-            }
-
-            return new ST_PREVIEW_HEAD_ASSIGNMENT_CANDIDATE(headNo, Math.Abs(x - range.CenterX));
-        }
-
-        bool IsHasValue(global::Drilling.UI.Menu.Menus.ST_PREVIEW_HEAD_ASSIGNMENT_CANDIDATE? candidate)
-        {
-            return candidate.HasValue;
-        }
-
-        global::Drilling.UI.Menu.Menus.ST_PREVIEW_HEAD_ASSIGNMENT_CANDIDATE SelectItem(global::Drilling.UI.Menu.Menus.ST_PREVIEW_HEAD_ASSIGNMENT_CANDIDATE? candidate)
-        {
-            return candidate!.Value;
-        }
-
-        var candidates = assignmentHeadNos.Select(BuildPreview).Where(IsHasValue).Select(SelectItem).ToArray();
-        double SelectDistance(global::Drilling.UI.Menu.Menus.ST_PREVIEW_HEAD_ASSIGNMENT_CANDIDATE candidate)
-        {
-            return candidate.Distance;
-        }
-
-        long SelectValue(global::Drilling.UI.Menu.Menus.ST_PREVIEW_HEAD_ASSIGNMENT_CANDIDATE candidate)
-        {
-            return assignedHeadCounts.TryGetValue(candidate.HeadNo, out var count) ? count : 0;
-        }
-
-        int SelectHeadNo(global::Drilling.UI.Menu.Menus.ST_PREVIEW_HEAD_ASSIGNMENT_CANDIDATE candidate)
-        {
-            return candidate.HeadNo;
-        }
-
-        return candidates.Length == 0 ? 0 : candidates.OrderBy(SelectDistance).ThenBy(SelectValue).ThenBy(SelectHeadNo).First().HeadNo;
     }
 
     private static (double StartX, double EndX, double CenterX) GetPreviewHeadRange(int headNo, ST_PREVIEW_HEAD_LAYOUT headLayout, double akMarginX)

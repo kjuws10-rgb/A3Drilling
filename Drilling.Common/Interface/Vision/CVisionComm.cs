@@ -194,27 +194,27 @@ namespace Drilling.Common.Interface.Vision
                 while (!cancellationToken.IsCancellationRequested && client.Connected)
                 {
                     var packet = await ReadPacket(stream, cancellationToken);
+                    var command = (EN_VISION_COMMAND)packet.Header.Command;
+                    var source = $"{Data.NickName}[{Data.Number}]";
+                    // @통신 [비전검사] 수동결과 - Vision이 보낸 독립 요청은 같은 UID의 검사나 Heartbeat 응답으로 소비하지 않는다.
+                    if (command == EN_VISION_COMMAND.MarkFindManual && packet.Body.Length != CVisionProtocol.SingleResultBodySize)
+                    {
+                        RaiseProtocolTrace("PACKET", $"[RECV] {source} Mark Find Manual {DescribePacket(packet)} / Invalid body length, expected {CVisionProtocol.SingleResultBodySize} bytes. ACK skipped.");
+                        continue;
+                    }
+
+                    RaiseProtocolTrace("PACKET", CVisionProtocol.FormatPacketLog("RECV", packet, source, ResponseLineCapacity));
+                    if (command == EN_VISION_COMMAND.MarkFindManual)
+                    {
+                        await SendPacket(stream, CVisionProtocol.CreateEmpty(command, packet.Header.UniqueId), cancellationToken);
+                        continue;
+                    }
+
+                    if (!Enum.IsDefined(command))
+                        continue;
+
                     LastReceived = DescribePacket(packet);
                     LastChangedAt = DateTimeOffset.Now;
-                    if (packet.Header.Command == (int)EN_VISION_COMMAND.KeepAlive)
-                    {
-                        LastError = "";
-                        SetState(EN_COMM_STATE.Online);
-                    }
-
-                    RaiseProtocolTrace("PACKET", CVisionProtocol.FormatPacketLog("RECV", packet, $"{Data.NickName}[{Data.Number}]", ResponseLineCapacity));
-                    if (packet.Header.Command == (int)EN_VISION_COMMAND.KeepAlive)
-                    {
-                        await SendPacket(stream, CVisionProtocol.CreateEmpty(EN_VISION_COMMAND.KeepAlive, packet.Header.UniqueId, packet.Header.ErrorCode), cancellationToken);
-                        continue;
-                    }
-
-                    if (packet.Header.Command == (int)EN_VISION_COMMAND.MarkFindManual)
-                    {
-                        await SendPacket(stream, CVisionProtocol.CreateEmpty(EN_VISION_COMMAND.MarkFindManual, packet.Header.UniqueId), cancellationToken);
-                        continue;
-                    }
-
                     if (_pending.TryRemove(packet.Header.UniqueId, out var completion))
                     {
                         completion.TrySetResult(packet);
@@ -303,6 +303,8 @@ namespace Drilling.Common.Interface.Vision
                 }
                 catch (OperationCanceledException)when (!cancellationToken.IsCancellationRequested)
                 {
+                    if (request.Header.Command == (int)EN_VISION_COMMAND.KeepAliveRequest)
+                        RaiseProtocolTrace("INFO", "HEARTBEAT_TIMEOUT");
                     throw new TimeoutException($"Vision command {request.Header.Command} response timeout.");
                 }
             }
@@ -320,9 +322,12 @@ namespace Drilling.Common.Interface.Vision
             {
                 await stream.WriteAsync(bytes, cancellationToken);
                 await stream.FlushAsync(cancellationToken);
-                LastSent = DescribePacket(packet);
-                LastChangedAt = DateTimeOffset.Now;
-            RaiseProtocolTrace("PACKET", CVisionProtocol.FormatPacketLog("SEND", packet, $"{Data.NickName}[{Data.Number}]", ResponseLineCapacity));
+                if (packet.Header.Command != (int)EN_VISION_COMMAND.MarkFindManual)
+                {
+                    LastSent = DescribePacket(packet);
+                    LastChangedAt = DateTimeOffset.Now;
+                }
+                RaiseProtocolTrace("PACKET", CVisionProtocol.FormatPacketLog("SEND", packet, $"{Data.NickName}[{Data.Number}]", ResponseLineCapacity));
             }
             finally
             {
@@ -417,7 +422,7 @@ namespace Drilling.Common.Interface.Vision
                 var countMatch = CVisionProtocol.DecodeFlyingMoveDoneResponse(packet);
                 return $"{(countMatch == 0 ? "OK" : "NCK")}:1002:UID={packet.Header.UniqueId}:HOLE_COUNT_MATCH={countMatch}";
             }
-            if (packet.Header.Command is (int)EN_VISION_COMMAND.MarkFindSingle or (int)EN_VISION_COMMAND.MarkFindSettingSingle or (int)EN_VISION_COMMAND.MarkFindManual)
+            if (packet.Header.Command is (int)EN_VISION_COMMAND.MarkFindSingle or (int)EN_VISION_COMMAND.MarkFindSettingSingle)
             {
                 var result = CVisionProtocol.DecodeSingleResult(packet);
                 return string.Create(CultureInfo.InvariantCulture, $"OK:{packet.Header.Command}:UID={packet.Header.UniqueId}:RESOLUTION={result.Resolution}:RESULT={result.Mark.Result}:TARGET_X={result.Mark.TargetMarkX:R}:TARGET_Y={result.Mark.TargetMarkY:R}:HOLE_X={result.Mark.HoleX:R}:HOLE_Y={result.Mark.HoleY:R}");
@@ -539,9 +544,8 @@ namespace Drilling.Common.Interface.Vision
         FlyingMoveDone = 1002,
         MarkFindLine = 1003,
         MarkFindSettingSingle = 1010,
-        MarkFindManual = 1020,
-        KeepAliveRequest = 1900,
-        KeepAlive = 1999
+        MarkFindManual = 1100,
+        KeepAliveRequest = 1900
     }
 
     public readonly record struct ST_VISION_PACKET_HEADER(int Command, int DataLength, int UniqueId, int ErrorCode);
@@ -603,7 +607,7 @@ namespace Drilling.Common.Interface.Vision
         {
             if (command is not EN_VISION_COMMAND.MarkFindSingle and not EN_VISION_COMMAND.MarkFindSettingSingle and not EN_VISION_COMMAND.MarkFindManual)
             {
-                throw new ArgumentOutOfRangeException(nameof(command), command, "Vision single result supports commands 1000, 1010 and 1020.");
+                throw new ArgumentOutOfRangeException(nameof(command), command, "Vision single result supports commands 1000, 1010 and 1100.");
             }
 
             var body = new byte[SingleResultBodySize];
@@ -841,8 +845,7 @@ namespace Drilling.Common.Interface.Vision
                 (int)EN_VISION_COMMAND.MarkFindLine => "Mark Find Line",
                 (int)EN_VISION_COMMAND.MarkFindSettingSingle => "Mark Find Setting Single",
                 (int)EN_VISION_COMMAND.MarkFindManual => "Mark Find Manual",
-                (int)EN_VISION_COMMAND.KeepAliveRequest => "Keep-Alive Request",
-                (int)EN_VISION_COMMAND.KeepAlive => "Keep-Alive",
+                (int)EN_VISION_COMMAND.KeepAliveRequest => "Heartbeat Ping",
                 _ => $"Unknown Command ({command})"};
         }
 

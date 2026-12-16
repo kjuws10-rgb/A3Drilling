@@ -233,7 +233,7 @@ namespace Drilling.UI.Menu.Menus
                     var saved = await Task.Run(() => _reviewOffsetFile.LoadLatest(recipe.Id));
                     EnsureLoadedResultUnchanged(sourcePath, recipe.Id);
                     var parameters = new Dictionary<string, string>(_loadedParameters, StringComparer.OrdinalIgnoreCase);
-                    CReviewOffsetData.ApplyToParameters(parameters, saved);
+                    CReviewOffsetData.RemoveFromParameters(parameters);
                     var cellCount = ReadOutputViewerInt(parameters, 0, "MAX_CELL_NUMBER");
                     if (cellCount <= 0)
                     {
@@ -244,7 +244,7 @@ namespace Drilling.UI.Menu.Menus
                         recipe,
                         parameters,
                         cellNo => BuildOutputViewerGlassPreview(parameters, cellCount, cellNo),
-                        reviewOffsets: true);
+                        reviewOffsets: true, saved: saved);
                     new CAlignOffsetViewerDialog(viewer)
                     {
                         Owner = Application.Current?.MainWindow

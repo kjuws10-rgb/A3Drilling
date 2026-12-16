@@ -5,6 +5,14 @@
              PreviewMouseLeftButtonDown="PicoMonitorPreviewMouseLeftButtonDown"
              FontFamily="Segoe UI">
     <UserControl.Resources>
+        <Style x:Key="TiltOperationArea" TargetType="FrameworkElement">
+            <Setter Property="IsEnabled" Value="{Binding CurrentScreen.Monitor.IsDoeOperationUnlocked, FallbackValue=False}" />
+            <Style.Triggers>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.5" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
 
         <Style x:Key="MonitorSmallText" TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
@@ -47,7 +55,7 @@
             <Setter Property="Margin" Value="5" />
             <Setter Property="Padding" Value="8,0" />
             <Setter Property="Foreground" Value="#F3F6FA" />
-            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FontSize" Value="16" />
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="BorderThickness" Value="1" />
             <Setter Property="Cursor" Value="Hand" />
@@ -59,7 +67,7 @@
                                 BorderThickness="{TemplateBinding BorderThickness}"
                                 CornerRadius="5">
                             <ContentPresenter Margin="{TemplateBinding Padding}"
-                                              HorizontalAlignment="Stretch"
+                                              HorizontalAlignment="Center"
                                               VerticalAlignment="Center" />
                         </Border>
                     </ControlTemplate>
@@ -153,7 +161,7 @@
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
             <Setter Property="BorderBrush" Value="{DynamicResource GridLineBrush}" />
             <Setter Property="BorderThickness" Value="1" />
-            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontSize" Value="15" />
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="HorizontalContentAlignment" Value="Center" />
             <Setter Property="FocusVisualStyle" Value="{x:Null}" />
@@ -172,59 +180,6 @@
             </Setter>
         </Style>
 
-        <DataTemplate x:Key="PicoButtonContentTemplate">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="20" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <Viewbox Grid.Column="0"
-                         Width="14"
-                         Height="14">
-                    <Path Data="{Binding IconGeometry}"
-                          Stroke="#F3F6FA"
-                          StrokeThickness="2"
-                          StrokeStartLineCap="Round"
-                          StrokeEndLineCap="Round"
-                          StrokeLineJoin="Round"
-                          Fill="Transparent" />
-                </Viewbox>
-                <TextBlock Grid.Column="1"
-                           Text="{Binding Label}"
-                           FontWeight="SemiBold"
-                           HorizontalAlignment="Center"
-                           VerticalAlignment="Center"
-                           TextAlignment="Center"
-                           TextTrimming="CharacterEllipsis" />
-            </Grid>
-        </DataTemplate>
-
-        <DataTemplate x:Key="PicoWideButtonContentTemplate">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="34" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="34" />
-                </Grid.ColumnDefinitions>
-                <Viewbox Grid.Column="0"
-                         Width="16"
-                         Height="16">
-                    <Path Data="{Binding IconGeometry}"
-                          Stroke="#F3F6FA"
-                          StrokeThickness="2"
-                          StrokeStartLineCap="Round"
-                          StrokeEndLineCap="Round"
-                          StrokeLineJoin="Round"
-                          Fill="Transparent" />
-                </Viewbox>
-                <TextBlock Grid.Column="1"
-                           Text="{Binding Label}"
-                           FontWeight="SemiBold"
-                           HorizontalAlignment="Center"
-                           VerticalAlignment="Center"
-                           TextAlignment="Center" />
-            </Grid>
-        </DataTemplate>
     </UserControl.Resources>
 
             <!-- Pico Motor -->
@@ -269,10 +224,14 @@
                         Margin="0,0,12,0"
                         ClipToBounds="True">
                     <DockPanel>
-                        <TextBlock DockPanel.Dock="Top"
-                                   Text="Pico Motor Operation"
-                                   Style="{StaticResource PanelTitle}"
-                                   FontSize="18" />
+                        <DockPanel DockPanel.Dock="Top">
+                            <Button x:Name="DoeOperationLockButton" DockPanel.Dock="Right"
+                                    Content="{Binding CurrentScreen.Monitor.TiltLockText}" Click="DoeOperationLockClick"
+                                    Width="180" Height="38" Background="#266598" BorderBrush="#24547B"
+                                    Foreground="White" Style="{StaticResource MonitorActionButton}" />
+                            <TextBlock Text="Pico Motor Operation" Style="{StaticResource PanelTitle}"
+                                       FontSize="18" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                        </DockPanel>
 
                         <ScrollViewer HorizontalScrollBarVisibility="Disabled"
                                       VerticalScrollBarVisibility="Auto"
@@ -303,30 +262,8 @@
                                                 BorderBrush="{Binding BorderBrush}"
                                                 menu:CButtonCommandBehavior.Command="{Binding DataContext.CurrentScreen.Monitor.ExecuteOperationCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                 CommandParameter="{Binding}"
-                                                Style="{StaticResource MonitorActionButton}">
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="34" />
-                                                    <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="34" />
-                                                </Grid.ColumnDefinitions>
-                                                <Viewbox Width="18" Height="18">
-                                                    <Path Data="{Binding IconGeometry}"
-                                                          Stroke="#F3F6FA"
-                                                          StrokeThickness="2"
-                                                          StrokeStartLineCap="Round"
-                                                          StrokeEndLineCap="Round"
-                                                          StrokeLineJoin="Round"
-                                                          Fill="Transparent" />
-                                                </Viewbox>
-                                                <TextBlock Grid.Column="1"
-                                                           Text="{Binding Label}"
-                                                           FontWeight="SemiBold"
-                                                           HorizontalAlignment="Center"
-                                                           VerticalAlignment="Center"
-                                                           TextAlignment="Center" />
-                                            </Grid>
-                                        </Button>
+                                                Content="{Binding Label}"
+                                                Style="{StaticResource MonitorActionButton}" />
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
@@ -359,37 +296,15 @@
                                                     BorderBrush="{Binding BorderBrush}"
                                                     menu:CButtonCommandBehavior.Command="{Binding DataContext.CurrentScreen.Monitor.ExecuteOperationCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                     CommandParameter="{Binding}"
-                                                    Style="{StaticResource MonitorActionButton}">
-                                                <Grid>
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="26" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="18" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <Viewbox Width="14" Height="14">
-                                                        <Path Data="{Binding IconGeometry}"
-                                                              Stroke="#F3F6FA"
-                                                              StrokeThickness="2"
-                                                              StrokeStartLineCap="Round"
-                                                              StrokeEndLineCap="Round"
-                                                              StrokeLineJoin="Round"
-                                                              Fill="Transparent" />
-                                                    </Viewbox>
-                                                    <TextBlock Grid.Column="1"
-                                                               Text="{Binding Label}"
-                                                               FontWeight="SemiBold"
-                                                               HorizontalAlignment="Center"
-                                                               VerticalAlignment="Center"
-                                                               TextAlignment="Center" />
-                                                </Grid>
-                                            </Button>
+                                                    Content="{Binding Label}"
+                                                    Style="{StaticResource MonitorActionButton}" />
                                         </DataTemplate>
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
                             </Grid>
 
                             <!-- Operation / Velocity Setting -->
-                            <Border Grid.Row="2"
+                            <Border Style="{StaticResource TiltOperationArea}" Grid.Row="2"
                         Margin="0,12,0,0"
                         BorderBrush="#273241"
                         BorderThickness="0,1,0,0">
@@ -459,30 +374,8 @@
                                 Grid.Column="3"
                                 menu:CButtonCommandBehavior.Command="{Binding CurrentScreen.Monitor.ExecuteOperationCommand}"
                                 CommandParameter="PICO_SET_VEL"
-                                Style="{StaticResource PicoSetCommandButton}">
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="26" />
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="12" />
-                                            </Grid.ColumnDefinitions>
-                                            <Path Grid.Column="0"
-                                      Data="M5,4 H17 L20,7 V20 H4 V4 Z M8,4 V10 H16 V4 M8,17 H16"
-                                      Stroke="{DynamicResource ButtonTextOnColorBrush}"
-                                      StrokeThickness="2"
-                                      Fill="Transparent"
-                                      Width="12"
-                                      Height="12"
-                                      Stretch="Uniform"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center" />
-                                            <TextBlock Grid.Column="1"
-                                           Text="SET VEL"
-                                           FontWeight="SemiBold"
-                                           HorizontalAlignment="Center"
-                                           VerticalAlignment="Center" />
-                                        </Grid>
-                                    </Button>
+                                Content="SET VEL"
+                                Style="{StaticResource PicoSetCommandButton}" />
 
                                     <TextBlock Grid.Row="3"
                                    Grid.Column="0"
@@ -524,35 +417,13 @@
                                 Grid.Column="3"
                                 menu:CButtonCommandBehavior.Command="{Binding CurrentScreen.Monitor.ExecuteOperationCommand}"
                                 CommandParameter="PICO_SET_ACC"
-                                Style="{StaticResource PicoSetCommandButton}">
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="26" />
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="12" />
-                                            </Grid.ColumnDefinitions>
-                                            <Path Grid.Column="0"
-                                      Data="M5,4 H17 L20,7 V20 H4 V4 Z M8,4 V10 H16 V4 M8,17 H16"
-                                      Stroke="{DynamicResource ButtonTextOnColorBrush}"
-                                      StrokeThickness="2"
-                                      Fill="Transparent"
-                                      Width="12"
-                                      Height="12"
-                                      Stretch="Uniform"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center" />
-                                            <TextBlock Grid.Column="1"
-                                           Text="SET ACC"
-                                           FontWeight="SemiBold"
-                                           HorizontalAlignment="Center"
-                                           VerticalAlignment="Center" />
-                                        </Grid>
-                                    </Button>
+                                Content="SET ACC"
+                                Style="{StaticResource PicoSetCommandButton}" />
                                 </Grid>
                             </Border>
 
                             <!-- Operation / Motion -->
-                            <Border Grid.Row="3"
+                            <Border Style="{StaticResource TiltOperationArea}" Grid.Row="3"
                         Margin="0,12,0,0"
                         BorderBrush="#273241"
                         BorderThickness="0,1,0,0">
@@ -595,8 +466,7 @@
                                                                 BorderBrush="{Binding BorderBrush}"
                                                                 menu:CButtonCommandBehavior.Command="{Binding DataContext.CurrentScreen.Monitor.ExecuteOperationCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                                 CommandParameter="{Binding}"
-                                                                Content="{Binding}"
-                                                                ContentTemplate="{StaticResource PicoWideButtonContentTemplate}"
+                                                                Content="{Binding Label}"
                                                                 Style="{StaticResource MonitorActionButton}" />
                                                     </DataTemplate>
                                                 </ItemsControl.ItemTemplate>
@@ -617,8 +487,7 @@
                                                                 BorderBrush="{Binding BorderBrush}"
                                                                 menu:CButtonCommandBehavior.Command="{Binding DataContext.CurrentScreen.Monitor.ExecuteOperationCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                                 CommandParameter="{Binding}"
-                                                                Content="{Binding}"
-                                                                ContentTemplate="{StaticResource PicoButtonContentTemplate}"
+                                                                Content="{Binding Label}"
                                                                 Style="{StaticResource MonitorActionButton}" />
                                                     </DataTemplate>
                                                 </ItemsControl.ItemTemplate>
@@ -640,8 +509,7 @@
                                                                 PreviewMouseDown="PicoJogButtonPreviewMouseDown"
                                                                 PreviewMouseUp="PicoJogButtonPreviewMouseUp"
                                                                 MouseLeave="PicoJogButtonMouseLeave"
-                                                                Content="{Binding}"
-                                                                ContentTemplate="{StaticResource PicoButtonContentTemplate}"
+                                                                Content="{Binding Label}"
                                                                 Style="{StaticResource MonitorActionButton}" />
                                                     </DataTemplate>
                                                 </ItemsControl.ItemTemplate>
@@ -663,8 +531,7 @@
                                                                 BorderBrush="{Binding BorderBrush}"
                                                                 menu:CButtonCommandBehavior.Command="{Binding DataContext.CurrentScreen.Monitor.ExecuteOperationCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                                 CommandParameter="{Binding}"
-                                                                Content="{Binding}"
-                                                                ContentTemplate="{StaticResource PicoButtonContentTemplate}"
+                                                                Content="{Binding Label}"
                                                                 Style="{StaticResource MonitorActionButton}" />
                                                     </DataTemplate>
                                                 </ItemsControl.ItemTemplate>
@@ -789,9 +656,8 @@
                         </DockPanel>
                     </Border>
 
-                    <Border Grid.Row="1"
-                Style="{StaticResource PanelBorder}">
-                        <DockPanel>
+                    <Border Grid.Row="1" Style="{StaticResource PanelBorder}">
+                        <DockPanel Style="{StaticResource TiltOperationArea}">
                             <TextBlock DockPanel.Dock="Top"
                            Text="All Motor Move"
                            Style="{StaticResource PanelTitle}"
@@ -838,8 +704,7 @@
                                                     BorderBrush="{Binding BorderBrush}"
                                                     menu:CButtonCommandBehavior.Command="{Binding DataContext.CurrentScreen.Monitor.ExecuteOperationCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                     CommandParameter="{Binding}"
-                                                    Content="{Binding}"
-                                                    ContentTemplate="{StaticResource PicoButtonContentTemplate}"
+                                                    Content="{Binding Label}"
                                                     Style="{StaticResource MonitorActionButton}" />
                                         </DataTemplate>
                                     </ItemsControl.ItemTemplate>
@@ -885,8 +750,7 @@
                                                     BorderBrush="{Binding BorderBrush}"
                                                     menu:CButtonCommandBehavior.Command="{Binding DataContext.CurrentScreen.Monitor.ExecuteOperationCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                     CommandParameter="{Binding}"
-                                                    Content="{Binding}"
-                                                    ContentTemplate="{StaticResource PicoWideButtonContentTemplate}"
+                                                    Content="{Binding Label}"
                                                     Style="{StaticResource MonitorActionButton}" />
                                         </DataTemplate>
                                     </ItemsControl.ItemTemplate>

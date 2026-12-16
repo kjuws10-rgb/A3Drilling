@@ -39,8 +39,10 @@
                 <Grid Margin="0,7,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                     <TextBlock Text="{Binding Tolerance}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" />
                     <StackPanel Grid.Column="1" Orientation="Horizontal" DataContext="{Binding Preview}">
-                        <TextBlock Text="Stage Y  " /><TextBlock Text="{Binding StageY}" FontWeight="Bold" /><TextBlock Text="  mm     Review X  " />
-                        <TextBlock Text="{Binding ReviewX}" FontWeight="Bold" /><TextBlock Text="  mm    " /><TextBlock Text="{Binding Mode}" />
+                        <TextBlock Text="Stage Y APos  " /><TextBlock Text="{Binding StageY}" FontWeight="Bold" /><TextBlock Text="  mm   FPos  " />
+                        <TextBlock Text="{Binding StageYF}" FontWeight="Bold" /><TextBlock Text="  mm     Review X APos  " />
+                        <TextBlock Text="{Binding ReviewX}" FontWeight="Bold" /><TextBlock Text="  mm   FPos  " />
+                        <TextBlock Text="{Binding ReviewXF}" FontWeight="Bold" /><TextBlock Text="  mm    " /><TextBlock Text="{Binding Mode}" />
                     </StackPanel>
                 </Grid>
                 <DockPanel Margin="0,7,0,0">

@@ -28,6 +28,12 @@
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.42" />
+                    <Setter Property="Cursor" Value="Arrow" />
+                </Trigger>
+            </Style.Triggers>
         </Style>
     </Window.Resources>
 
@@ -43,7 +49,7 @@
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <TextBlock Text="최근 Manual MOF의 Shift Offset을 적용하여 검사하시겠습니까?"
+            <TextBlock Text="최근 수동가공의 Shift Offset을 적용하여 검사하시겠습니까?"
                        FontSize="22"
                        FontWeight="Bold"
                        TextWrapping="Wrap" />
@@ -71,7 +77,7 @@
                         <ColumnDefinition Width="190" />
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock Text="MOF 진행 시간" FontSize="15" FontWeight="SemiBold" />
+                    <TextBlock Text="수동가공 완료 시간" FontSize="15" FontWeight="SemiBold" />
                     <TextBlock x:Name="CompletedAtText" Grid.Column="1" FontSize="17" FontWeight="Bold" />
                     <TextBlock Grid.Row="1" Text="SHIFT OFFSET X" Margin="0,12,0,0" FontSize="15" FontWeight="SemiBold" />
                     <TextBlock x:Name="ShiftXText" Grid.Row="1" Grid.Column="1" Margin="0,12,0,0" FontSize="19" FontWeight="Bold" />
@@ -88,18 +94,18 @@
                     <ColumnDefinition Width="12" />
                     <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
-                <Button Content="적용 검사"
+                <Button x:Name="ApplyShiftButton" Content="적용 검사"
                         Style="{StaticResource ChoiceButton}"
                         Background="{DynamicResource ButtonWarningBrush}"
                         BorderBrush="{DynamicResource ButtonWarningBorderBrush}"
                         Click="OnApplyClicked" />
-                <Button Grid.Column="2"
+                <Button x:Name="WithoutShiftButton" Grid.Column="2"
                         Content="미적용 검사"
                         Style="{StaticResource ChoiceButton}"
                         Background="{DynamicResource ButtonSuccessBrush}"
                         BorderBrush="{DynamicResource ButtonSuccessBorderBrush}"
                         Click="OnWithoutShiftClicked" />
-                <Button Grid.Column="4"
+                <Button x:Name="CancelButton" Grid.Column="4"
                         Content="취소"
                         Style="{StaticResource ChoiceButton}"
                         Background="{DynamicResource ButtonDangerBrush}"

@@ -7,6 +7,7 @@ using System.Globalization;
 public sealed partial class CMenuReview
 {
     private readonly SemaphoreSlim _sampleInspectionPreviewPreparationGate = new(1, 1);
+    private long _sampleRecipeGeneration;
     private readonly Dictionary<string, CSampleInspectionPreview> _sampleInspectionPreviewCache =
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, ST_REVIEW_GLASS_PREVIEW> _sampleReviewViewerGlassCache =
@@ -15,8 +16,31 @@ public sealed partial class CMenuReview
 
     public object ReviewViewerCamera => Camera;
 
+    internal void ResetSampleInspectionForRecipeChange()
+    {
+        ++_sampleRecipeGeneration;
+        _sampleInspectionPreviewCache.Clear();
+        _sampleReviewViewerGlassCache.Clear();
+        SampleReviewResults = null;
+        _lastRecipe = null;
+        _lastAllPlan = null;
+        _lastAllPlanBeamNo = 0;
+        _sampleSelectionRecipeId = "";
+        _pendingSimpleShot = "";
+        _selectedRunShotKey = "";
+        _selectedLineShotKeys.Clear();
+        _lastCorrectionRulePlan = null;
+        _lastCorrectionRuleSource = null;
+        _sampleScopeCountPlan = null;
+        InvalidateMaterializedRunShotMap();
+        InvalidateRunReviewResultLoad(clearLoaded: true);
+        InvalidateBeamInspectionResultLoad(clearLoaded: true);
+        _beamInspectionSnapshot = null;
+    }
+
     public async Task PrepareSampleInspectionPreviewAsync(CancellationToken cancellationToken = default)
     {
+        var generation = _sampleRecipeGeneration;
         var selectedRecipeId = _selectedRecipeIdProvider();
         if (_lastRecipe is not null && _lastAllPlan is not null
             && (string.IsNullOrWhiteSpace(selectedRecipeId)
@@ -28,6 +52,7 @@ public sealed partial class CMenuReview
         await _sampleInspectionPreviewPreparationGate.WaitAsync(cancellationToken);
         try
         {
+            if (generation != _sampleRecipeGeneration) return;
             selectedRecipeId = _selectedRecipeIdProvider();
             if (_lastRecipe is not null && _lastAllPlan is not null
                 && (string.IsNullOrWhiteSpace(selectedRecipeId)
@@ -38,8 +63,14 @@ public sealed partial class CMenuReview
 
             var recipe = await LoadSelectedRecipe(cancellationToken) ?? CreateFallbackRecipe();
             cancellationToken.ThrowIfCancellationRequested();
+            if (generation != _sampleRecipeGeneration) return;
             ApplySplitBeamContext(recipe);
-            var allPlan = _reviewManager.CreateAllPlan(recipe, _selectedRunBeamNo);
+            var beam = _selectedRunBeamNo;
+            var allPlan = await Task.Run(() => _reviewManager.CreateAllPlan(recipe, beam), cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (generation != _sampleRecipeGeneration || beam != _selectedRunBeamNo
+                || !string.Equals(selectedRecipeId, _selectedRecipeIdProvider(), StringComparison.OrdinalIgnoreCase))
+                return;
             _lastRecipe = recipe;
             _lastAllPlan = allPlan;
             _lastAllPlanBeamNo = _selectedRunBeamNo;
@@ -141,10 +172,46 @@ public sealed partial class CMenuReview
     public void RefreshSampleReviewViewerCamera(double viewportWidth, double viewportHeight) =>
         RefreshCameraFeedback(viewportWidth, viewportHeight);
 
+    // A plan can contain hundreds of thousands of targets. Share immutable labels between
+    // the display, target list and head selections without retaining the previous plan.
+    private sealed class SampleTargets(IReadOnlyList<ST_REVIEW_PLAN_POINT> points)
+    {
+        public readonly Lazy<CSampleInspectionTarget[]> Display = new(() => points.Select(ToSampleTarget).ToArray());
+        public readonly Lazy<int[]> Ordered = new(() =>
+        {
+            var result = new List<int>(points.Count);
+            bool sorted = true;
+            int last = int.MinValue;
+            for (int i = 0; i < points.Count; ++i)
+            {
+                var point = points[i];
+                if (!IsSampleReviewTarget(point)) continue;
+                if (point.PointNo <= last) sorted = false;
+                result.Add(i);
+                last = point.PointNo;
+            }
+            return sorted ? result.ToArray() : result.OrderBy(i => points[i].PointNo)
+                .ThenBy(i => points[i].CellNo).ThenBy(i => points[i].ShotNo).ToArray();
+        });
+    }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ST_REVIEW_PLAN, SampleTargets> TargetCache = new();
+
     private static CSampleInspectionPreview BuildSampleSelectionInspectionPreview(
         CSampleInspectionPreviewRequest request, ST_REVIEW_PLAN plan)
     {
         var mode = request.Mode;
+        if (mode == "ALL SHOT")
+        {
+            var all = TargetCache.GetValue(plan, static p => new(p.Points)).Display.Value;
+            var active = new List<CSampleInspectionTarget>(all.Length);
+            for (int i = 0; i < all.Length; ++i)
+                if (IsSampleReviewTarget(plan.Points[i])) active.Add(all[i]);
+            return new(null, null, [], $"ALL SHOT · 검사 대상 {active.Count:N0}개")
+            {
+                Targets = active.AsReadOnly(), DisplayShots = all
+            };
+        }
 
         var selectedKeys = request.SelectedShots
             .Where(shot => shot.CellNo > 0 && shot.ShotNo > 0)
@@ -172,12 +239,8 @@ public sealed partial class CMenuReview
         };
         return new(null, null, [], summary)
         {
-            Targets = mode == "ALL SHOT"
-                ? plan.Points.Where(IsSampleReviewTarget).Select(ToSampleTarget).ToArray()
-                : targets,
-            DisplayShots = mode == "ALL SHOT"
-                ? plan.Points.Select(ToSampleTarget).ToArray()
-                : targets
+            Targets = targets,
+            DisplayShots = targets
         };
     }
 
@@ -295,31 +358,32 @@ public sealed partial class CMenuReview
     {
         var selectedHeads = request.HeadNos.Where(head => head is >= 1 and <= 8).Distinct().Order().ToArray();
         var headSet = selectedHeads.ToHashSet();
-        var candidates = plan.Points
-            .Where(point => IsSampleReviewTarget(point) && headSet.Contains(point.HeadNo))
-            .OrderBy(point => point.PointNo)
-            .ThenBy(point => point.CellNo)
-            .ThenBy(point => point.ShotNo)
-            .ToArray();
-        var overrides = request.RoughRepresentativeShotKeys
-            .Select(key => candidates.FirstOrDefault(point => point.ShotKey.Equals(key, StringComparison.OrdinalIgnoreCase)))
-            .OfType<ST_REVIEW_PLAN_POINT>()
-            .GroupBy(point => (point.HeadNo, CellNo: request.UseHeadCellScope ? point.CellNo : 0))
-            .ToDictionary(group => group.Key, group => group.Last());
-        var references = candidates
-            .GroupBy(point => (point.HeadNo, CellNo: request.UseHeadCellScope ? point.CellNo : 0))
-            .OrderBy(group => group.Key.HeadNo)
-            .ThenBy(group => group.Key.CellNo)
-            .Select(group => overrides.GetValueOrDefault(group.Key) ?? group.First())
-            .ToArray();
+        var index = TargetCache.GetValue(plan, static p => new(p.Points));
+        var labels = index.Display.Value;
+        var candidates = new List<CSampleInspectionTarget>();
+        var representatives = new Dictionary<(int HeadNo, int CellNo), CSampleInspectionTarget>();
+        var requested = request.RoughRepresentativeShotKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var overrides = new Dictionary<string, CSampleInspectionTarget>(StringComparer.OrdinalIgnoreCase);
+        (int, int) Group(CSampleInspectionTarget target) => (target.HeadNo, request.UseHeadCellScope ? target.CellNo : 0);
+        foreach (var i in index.Ordered.Value)
+        {
+            var target = labels[i];
+            if (!headSet.Contains(target.HeadNo)) continue;
+            candidates.Add(target);
+            representatives.TryAdd(Group(target), target);
+            if (requested.Contains(target.ShotKey)) overrides.TryAdd(target.ShotKey, target);
+        }
+        foreach (var key in request.RoughRepresentativeShotKeys)
+            if (overrides.TryGetValue(key, out var target)) representatives[Group(target)] = target;
+        var targets = representatives.OrderBy(pair => pair.Key.HeadNo).ThenBy(pair => pair.Key.CellNo)
+            .Select(pair => pair.Value).ToArray();
         var heads = string.Join(", ", selectedHeads.Select(head => $"H{head:00}"));
-        var targets = references.Select(ToSampleTarget).ToArray();
         return new(null, null, [],
             $"ROUGH · {(heads.Length == 0 ? "HEAD 선택 없음" : heads)} · {(request.UseHeadCellScope ? "HEAD + CELL" : "HEAD")} · 검사 대상 {targets.Length:N0}개")
         {
             Targets = targets,
             DisplayShots = targets,
-            SelectableShots = candidates.Select(ToSampleTarget).ToArray()
+            SelectableShots = candidates.ToArray()
         };
     }
 
@@ -338,8 +402,8 @@ public sealed partial class CMenuReview
             return CSampleInspectionPreview.Empty(selection.ValidationMessage) with { ValidationMessage = selection.ValidationMessage };
         var selectedKeys = selection.ShotKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var displayPoints = plan.Points.Where(point => selectedKeys.Contains(point.ShotKey)).ToArray();
-        var targets = displayPoints.Where(IsSampleReviewTarget).Select(ToSampleTarget).ToArray();
         var displayShots = displayPoints.Select(ToSampleTarget).ToArray();
+        var targets = displayShots.Where((_, i) => IsSampleReviewTarget(displayPoints[i])).ToArray();
         var method = request.InspectionMethod.Equals("FLYING", StringComparison.OrdinalIgnoreCase) ? "FLYING" : "P2P";
         var inspectionLines = displayPoints.Select(point => (point.CellNo, Y: Math.Round(point.DesignY, 6))).Distinct().Count();
         return new(null, null, [],

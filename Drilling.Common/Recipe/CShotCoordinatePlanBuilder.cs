@@ -14,7 +14,16 @@
         public static ST_SHOT_COORDINATE_PLAN BuildManualMof(IReadOnlyDictionary<string, string> parameters, IReadOnlySet<int>? selectedHeads = null)
             => BuildCore(parameters, manualMof: true, selectedHeads);
 
-        private static ST_SHOT_COORDINATE_PLAN BuildCore(IReadOnlyDictionary<string, string> parameters, bool manualMof, IReadOnlySet<int>? selectedHeads = null)
+        public static (ST_SHOT_COORDINATE_PLAN Plan, IReadOnlyList<ST_DESIGN_SHOT_POINT> DesignShots) BuildForDisplay(
+            IReadOnlyDictionary<string, string> parameters)
+        {
+            IReadOnlyList<ST_DESIGN_SHOT_POINT> design = [];
+            var plan = BuildCore(parameters, false, captureDesign: shots => design = shots);
+            return (plan, design);
+        }
+
+        private static ST_SHOT_COORDINATE_PLAN BuildCore(IReadOnlyDictionary<string, string> parameters, bool manualMof,
+            IReadOnlySet<int>? selectedHeads = null, Action<IReadOnlyList<ST_DESIGN_SHOT_POINT>>? captureDesign = null)
         {
             ArgumentNullException.ThrowIfNull(parameters);
             // @좌표 [자동공정] 좌표계획 - AK Margin은 합성된 Setting 맵에서 필수로 읽고 Recipe 기본값으로 대체하지 않는다.
@@ -56,19 +65,19 @@
             }
             var reviewOffsetScale = ReadOffsetScale(parameters, "REVIEW_OFFSET_SCALE");
             var alignOffsetScale = ReadOffsetScale(parameters, "ALIGN_OFFSET_SCALE");
-            int SelectHeadNo(int headNo)
-            {
-                return headNo;
-            }
-
-            int SelectValue(int arg0)
-            {
-                return 0;
-            }
-
-            var assignedHeadCounts = assignmentHeadNos.ToDictionary(SelectHeadNo, SelectValue);
             var designShots = BuildDesignShots(parameters, cellCount);
-            var originalCounts = manualMof && shiftOffsetX != 0 ? new Dictionary<int, int>(assignedHeadCounts) : null;
+            captureDesign?.Invoke(designShots);
+            // Resolve head configuration once per plan. Disabled heads still participate in assignment.
+            var fields = assignmentHeadNos.Select(head =>
+            {
+                var center = ReadHeadCenterX(parameters, head, alignKeyMargins.X);
+                var width = ReadNullableDouble(parameters, $"H{head:00}_SCAN_FIELD_WIDTH_X", $"H{head:00}_HEAD_FIELD_WIDTH_X") ?? 110.0;
+                var half = (width > 0 ? width : 110.0) / 2;
+                return new HeadField(head, center, center - half, center + half);
+            }).ToArray();
+            var calibration = new HeadCalibration?[headCount + 1];
+            var assignedHeadCounts = new int[headCount + 1];
+            var originalCounts = manualMof && shiftOffsetX != 0 ? new int[headCount + 1] : null;
             var glassIssues = new List<string>();
             var outsideCount = 0;
             CRecipeShotMaskingPlan? masking = null;
@@ -80,13 +89,13 @@
                 // @좌표 [수동MOF] 재배정 - 전체 Head 중 이동 후 담당을 먼저 찾는다. Scanner 좌표에는 아래 축 변환에서 Shift를 한 번만 더한다.
                 var glassX = designShot.DesignX + (manualMof ? shiftOffsetX : 0);
                 var assignmentX = glassX + scannerReferenceOffsetX;
-                var headNo = AssignHeadNo(assignmentX, assignmentHeadNos, parameters, assignedHeadCounts, alignKeyMargins.X);
+                var headNo = AssignHeadNo(assignmentX, fields, assignedHeadCounts);
                 if (manualMof)
                 {
                     var originalHead = headNo;
                     if (originalCounts is not null)
                     {
-                        originalHead = AssignHeadNo(scannerReferenceX, assignmentHeadNos, parameters, originalCounts, alignKeyMargins.X);
+                        originalHead = AssignHeadNo(scannerReferenceX, fields, originalCounts);
                         if (activeHeadSet.Contains(originalHead)) originalCounts[originalHead]++;
                     }
                     // @보호 [수동MOF] Glass 경계 - Head 이동은 허용한다. 필터 전에 기존 대상과 신규 유입 대상의 Glass 이탈만 검사한다.
@@ -110,14 +119,13 @@
                 assignedHeadCounts[headNo]++;
                 if (selectedHeads is not null && !selectedHeads.Contains(headNo))
                     continue;
-                var headCenterX = ReadHeadCenterX(parameters, headNo, alignKeyMargins.X);
-                var headCenterY = ReadHeadCenterY(parameters, headNo);
-                var scannerTransform = CScannerAxisTransform.Read(parameters, headNo);
-                var headDefaultOffsetX = ReadHeadDefaultOffset(parameters, headNo, "X");
-                var headDefaultOffsetY = ReadHeadDefaultOffset(parameters, headNo, "Y");
-                var firstBeamOffsetX = ReadFirstBeamOffset(parameters, headNo, "X");
-                var firstBeamOffsetY = ReadFirstBeamOffset(parameters, headNo, "Y");
-                var headEncoderScale = ReadHeadEncoderScale(parameters, headNo, encoderScale);
+                var headCenterX = fields[headNo - 1].Center;
+                var (headCenterY, scannerTransform, headDefaultOffsetX, headDefaultOffsetY,
+                    firstBeamOffsetX, firstBeamOffsetY, headEncoderScale) = calibration[headNo] ??= new HeadCalibration(
+                        ReadHeadCenterY(parameters, headNo), CScannerAxisTransform.Read(parameters, headNo),
+                        ReadHeadDefaultOffset(parameters, headNo, "X"), ReadHeadDefaultOffset(parameters, headNo, "Y"),
+                        ReadFirstBeamOffset(parameters, headNo, "X"), ReadFirstBeamOffset(parameters, headNo, "Y"),
+                        ReadHeadEncoderScale(parameters, headNo, encoderScale));
                 var stageShotX = scannerReferenceX;
                 var designDistanceYFromAlignKey = designShot.DesignY - akMarginY;
                 var stageShotY = ConvertRecipeYToStageY(designDistanceYFromAlignKey);
@@ -198,8 +206,11 @@
                 var headDefaultScannerOffset = preparedShot.ScannerTransform.Apply(preparedShot.HeadDefaultOffsetX, ConvertRecipeYToStageY(preparedShot.HeadDefaultOffsetY));
                 var firstBeamScannerOffset = preparedShot.ScannerTransform.Apply(preparedShot.FirstBeamOffsetX, ConvertRecipeYToStageY(preparedShot.FirstBeamOffsetY));
                 // @좌표 [자동공정] Align변환 - 설계좌표로 저장된 Align Offset은 Script 좌표를 만들 때 현재 Head GX/GY 방향으로 변환한다.
-                var alignScannerOffset = CScannerAxisTransform.DesignOffsetToScanner(parameters, preparedShot.HeadNo, preparedShot.DesignShot.AlignOffsetX, preparedShot.DesignShot.AlignOffsetY);
-                var reviewScannerOffset = CReviewOffsetData.ToScanner(parameters, preparedShot.HeadNo, preparedShot.DesignShot.ReviewOffsetX, preparedShot.DesignShot.ReviewOffsetY, preparedShot.DesignShot.ReviewOffsetIsDesign);
+                var design = preparedShot.DesignShot;
+                var alignScannerOffset = preparedShot.ScannerTransform.Apply(design.AlignOffsetX, design.AlignOffsetY * stageScanDirectionY);
+                (double X, double Y) reviewScannerOffset = design.ReviewOffsetIsDesign
+                    ? preparedShot.ScannerTransform.Apply(design.ReviewOffsetX, design.ReviewOffsetY * stageScanDirectionY)
+                    : (design.ReviewOffsetX, design.ReviewOffsetY);
                 // @보호 [옵셋적용] Scale중복방지 - 저장값은 바꾸지 않고 현재 가공 기여분에만 Scale을 적용해 반복 Build 누적을 막는다.
                 alignScannerOffset = (alignScannerOffset.X * alignOffsetScale, alignScannerOffset.Y * alignOffsetScale);
                 reviewScannerOffset = (reviewScannerOffset.X * reviewOffsetScale, reviewScannerOffset.Y * reviewOffsetScale);
@@ -284,6 +295,12 @@
             var splitBeamCount = ReadInt(parameters, 1, "SPLITED_BEAM_COUNT");
             var modelTypeCount = CRecipeModelPixelCountReader.ReadModelTypeCount(parameters);
             var designShots = new List<ST_DESIGN_SHOT_POINT>();
+            var indexed = parameters as CIndexedReviewParameters;
+            var settings = indexed?.Settings ?? parameters;
+            bool HasOffsets(string marker) => settings.Keys.Any(key => key.Contains(marker, StringComparison.OrdinalIgnoreCase));
+            var hasRecipe = HasOffsets("_RECIPE_OFFSET_");
+            var hasAlign = HasOffsets("_ALIGN_OFFSET_");
+            var hasLegacyReview = indexed is null && HasOffsets("_REVIEW_OFFSET_");
             for (var cellNo = 1; cellNo <= cellCount; cellNo++)
             {
                 var modelType = CRecipeModelPixelCountReader.ReadCellModelType(parameters, cellNo, modelTypeCount);
@@ -315,9 +332,10 @@
                 foreach (var shotCenter in result.ShotCenters)
                 {
                     var shotGroupName = CReviewShotNameFormatter.ToMatrixName(shotCenter.CellShotNo, result.GroupCountX);
-                    var recipeOffsetPrefix = $"CELL{cellNo}_{shotGroupName}_RECIPE_OFFSET_";
-                    var reviewOffsetPrefix = $"CELL{cellNo}_{shotGroupName}_REVIEW_OFFSET_";
-                    var alignOffsetPrefix = $"CELL{cellNo}_{shotGroupName}_ALIGN_OFFSET_";
+                    var row = indexed?.Index.Find(cellNo, shotGroupName);
+                    var recipeOffsetPrefix = hasRecipe ? $"CELL{cellNo}_{shotGroupName}_RECIPE_OFFSET_" : null;
+                    var reviewOffsetPrefix = hasLegacyReview ? $"CELL{cellNo}_{shotGroupName}_REVIEW_OFFSET_" : null;
+                    var alignOffsetPrefix = hasAlign ? $"CELL{cellNo}_{shotGroupName}_ALIGN_OFFSET_" : null;
                     // Review correction is per Shot only; missing axes are zero, even in legacy recipes with global defaults.
                     designShots.Add(new ST_DESIGN_SHOT_POINT(
                         ToShotKey(cellNo, shotCenter.CellShotNo), 
@@ -329,13 +347,14 @@
                         result.GroupCountY, 
                         shotCenter.DesignX, 
                         shotCenter.DesignY, 
-                        ReadDouble(parameters, 0.0, $"{recipeOffsetPrefix}X"), 
-                        ReadDouble(parameters, 0.0, $"{recipeOffsetPrefix}Y"), 
-                        ReadDouble(parameters, 0.0, $"{reviewOffsetPrefix}X"), 
-                        ReadDouble(parameters, 0.0, $"{reviewOffsetPrefix}Y"), 
-                        CAlignShotOffsetData.ReadValue(parameters, $"{alignOffsetPrefix}X"), 
-                        CAlignShotOffsetData.ReadValue(parameters, $"{alignOffsetPrefix}Y")
-                    ) { ReviewOffsetIsDesign = CReviewOffsetData.IsDesignCoordinate(parameters, reviewOffsetPrefix) });
+                        hasRecipe ? ReadDouble(settings, 0.0, $"{recipeOffsetPrefix}X") : 0,
+                        hasRecipe ? ReadDouble(settings, 0.0, $"{recipeOffsetPrefix}Y") : 0,
+                        hasLegacyReview ? ReadDouble(settings, 0.0, $"{reviewOffsetPrefix}X") : row?.ReviewOffsetX ?? 0,
+                        hasLegacyReview ? ReadDouble(settings, 0.0, $"{reviewOffsetPrefix}Y") : row?.ReviewOffsetY ?? 0,
+                        hasAlign ? CAlignShotOffsetData.ReadValue(settings, $"{alignOffsetPrefix}X") : 0,
+                        hasAlign ? CAlignShotOffsetData.ReadValue(settings, $"{alignOffsetPrefix}Y") : 0
+                    ) { ReviewOffsetIsDesign = reviewOffsetPrefix is not null
+                        ? CReviewOffsetData.IsDesignCoordinate(settings, reviewOffsetPrefix) : row?.IsDesignCoordinate ?? false });
                 }
             }
 
@@ -430,59 +449,26 @@
             return maxGy - minGy > maxGx - minGx;
         }
 
-        private static int AssignHeadNo(
-            double designX,
-            IReadOnlyList<int> assignmentHeadNos,
-            IReadOnlyDictionary<string, string> parameters,
-            IReadOnlyDictionary<int, int> assignedHeadCounts,
-            double akMarginX)
+        private readonly record struct HeadField(int Number, double Center, double Left, double Right);
+        private sealed record HeadCalibration(double Y, ST_SCANNER_AXIS_TRANSFORM Transform, double DefaultX,
+            double DefaultY, double BeamX, double BeamY, double EncoderScale);
+
+        private static int AssignHeadNo(double designX, HeadField[] fields, int[] counts)
         {
-            if (assignmentHeadNos.Count <= 0)
+            // Fields are in ascending head order. Break distance ties by current count then head number.
+            int best = 0;
+            double nearest = 0;
+            foreach (var field in fields)
             {
-                return 0;
+                if (!(designX >= field.Left && designX <= field.Right)) continue;
+                var distance = Math.Abs(designX - field.Center);
+                if (best == 0 || distance < nearest || (distance == nearest && counts[field.Number] < counts[best]))
+                {
+                    best = field.Number;
+                    nearest = distance;
+                }
             }
-
-            global::Drilling.Common.Recipe.ST_HEAD_ASSIGNMENT_CANDIDATE? SelectItem(int headNo)
-            {
-                var centerX = ReadHeadCenterX(parameters, headNo, akMarginX);
-                var widthX = ReadNullableDouble(parameters, $"H{headNo:00}_SCAN_FIELD_WIDTH_X", $"H{headNo:00}_HEAD_FIELD_WIDTH_X") ?? 110.0;
-                widthX = widthX > 0.0 ? widthX : 110.0;
-                var halfWidth = widthX / 2.0;
-                return designX >= centerX - halfWidth && designX <= centerX + halfWidth ? new ST_HEAD_ASSIGNMENT_CANDIDATE(headNo, Math.Abs(designX - centerX)) : (ST_HEAD_ASSIGNMENT_CANDIDATE? )null;
-            }
-
-            bool IsHasValue(global::Drilling.Common.Recipe.ST_HEAD_ASSIGNMENT_CANDIDATE? candidate)
-            {
-                return candidate.HasValue;
-            }
-
-            global::Drilling.Common.Recipe.ST_HEAD_ASSIGNMENT_CANDIDATE SelectHead(global::Drilling.Common.Recipe.ST_HEAD_ASSIGNMENT_CANDIDATE? candidate)
-            {
-                return candidate!.Value;
-            }
-
-            var candidates = assignmentHeadNos.Select(SelectItem).Where(IsHasValue).Select(SelectHead).ToArray();
-            return candidates.Length == 0 ? 0 : SelectHeadCandidate(candidates, assignedHeadCounts);
-        }
-
-        private static int SelectHeadCandidate(IReadOnlyList<ST_HEAD_ASSIGNMENT_CANDIDATE> candidates, IReadOnlyDictionary<int, int> assignedHeadCounts)
-        {
-            double SelectDistance(global::Drilling.Common.Recipe.ST_HEAD_ASSIGNMENT_CANDIDATE candidate)
-            {
-                return candidate.Distance;
-            }
-
-            int SelectValue(global::Drilling.Common.Recipe.ST_HEAD_ASSIGNMENT_CANDIDATE candidate)
-            {
-                return assignedHeadCounts.TryGetValue(candidate.HeadNo, out var count) ? count : 0;
-            }
-
-            int SelectHeadNo(global::Drilling.Common.Recipe.ST_HEAD_ASSIGNMENT_CANDIDATE candidate)
-            {
-                return candidate.HeadNo;
-            }
-
-            return candidates.OrderBy(SelectDistance).ThenBy(SelectValue).ThenBy(SelectHeadNo).First().HeadNo;
+            return best;
         }
 
         private static IReadOnlyList<int> BuildActiveHeadNumbers(IReadOnlyDictionary<string, string> parameters, int headCount)
@@ -1226,8 +1212,34 @@
 
         public static ST_REVIEW_OFFSET_ROW[] ValidateRows(IReadOnlyList<ST_REVIEW_OFFSET_ROW> rows, string source, IReadOnlyList<int>? lineNumbers = null, CancellationToken token = default)
         {
+            return ValidateCore(rows, source, lineNumbers, token, out _);
+        }
+
+        public static IReadOnlyList<ST_REVIEW_OFFSET_ROW> FreezeRows(IReadOnlyList<ST_REVIEW_OFFSET_ROW> rows, string source,
+            IReadOnlyList<int>? lineNumbers = null, CancellationToken token = default)
+        {
+            token.ThrowIfCancellationRequested();
+            if (rows is CReviewOffsetIndex && lineNumbers is null) return rows;
+            var normalized = ValidateCore(rows, source, lineNumbers, token, out var positions);
+            return new CReviewOffsetIndex(normalized, positions);
+        }
+
+        // A process snapshot may be shared by every head. Keep the indexed, immutable view intact.
+        public static IReadOnlyDictionary<string, string> Snapshot(IReadOnlyDictionary<string, string> parameters) =>
+            parameters is CIndexedReviewParameters ? parameters :
+                new Dictionary<string, string>(parameters, StringComparer.OrdinalIgnoreCase);
+
+        public static IReadOnlyDictionary<string, string> WithOffsets(IReadOnlyDictionary<string, string> parameters, ST_REVIEW_OFFSET_FILE_DATA file)
+        {
+            var rows = FreezeRows(file.Rows, string.IsNullOrWhiteSpace(file.FilePath) ? file.FileName : file.FilePath);
+            return new CIndexedReviewParameters(parameters, (CReviewOffsetIndex)rows);
+        }
+
+        private static ST_REVIEW_OFFSET_ROW[] ValidateCore(IReadOnlyList<ST_REVIEW_OFFSET_ROW> rows, string source,
+            IReadOnlyList<int>? lineNumbers, CancellationToken token, out Dictionary<(int Cell, string Shot), int> seen)
+        {
             var normalized = new ST_REVIEW_OFFSET_ROW[rows.Count];
-            var seen = new Dictionary<(int Cell, string Shot), int>(rows.Count);
+            seen = new Dictionary<(int Cell, string Shot), int>(rows.Count);
             for (var index = 0; index < rows.Count; index++)
             {
                 token.ThrowIfCancellationRequested();
@@ -1242,8 +1254,8 @@
                     throw new CReviewOffsetValidationException(source, line, $"Cell{row.CellId} / {shot}: Offset X/Y에 NaN 또는 무한대를 사용할 수 없습니다.");
                 if (row.IsMeasurementOffsetInitialized && (row.ReviewOffsetX != 0 || row.ReviewOffsetY != 0))
                     throw new CReviewOffsetValidationException(source, line, $"Cell{row.CellId} / {shot}: 초기화 상태에 0이 아닌 보정값을 사용할 수 없습니다.");
-                if (!seen.TryAdd((row.CellId, shot), line))
-                    throw new CReviewOffsetValidationException(source, line, $"Cell{row.CellId} / {shot}이 중복되어 있습니다. 최초 행: {seen[(row.CellId, shot)]}.");
+                if (!seen.TryAdd((row.CellId, shot), index))
+                    throw new CReviewOffsetValidationException(source, line, $"Cell{row.CellId} / {shot}이 중복되어 있습니다. 최초 행: {lineNumbers?[seen[(row.CellId, shot)]] ?? seen[(row.CellId, shot)] + 2}.");
                 normalized[index] = row.ShotId == shot ? row : row with
                 {
                     ShotId = shot
@@ -1496,7 +1508,6 @@
         public bool ReviewOffsetIsDesign { get; init; }
     }
 
-    internal readonly record struct ST_HEAD_ASSIGNMENT_CANDIDATE(int HeadNo, double Distance);
     internal sealed record ST_PREPARED_SHOT_POINT(
         int Index, 
         ST_DESIGN_SHOT_POINT DesignShot, 

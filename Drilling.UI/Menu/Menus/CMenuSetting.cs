@@ -27,6 +27,8 @@ public sealed class CMenuSetting : CMenuBase
     private readonly Func<Task> _refreshCurrentScreen;
     private ST_SETTING_INTERFACE_ROW? _selectedInterfaceRow;
     private string _selectedHeadFilter = "ALL";
+    private IReadOnlyList<ST_SETTING_HISTORY> _sectionHistory = [];
+    private readonly Dictionary<EN_SETTING_TAB, (IReadOnlyList<ST_SYSTEM_PARAMETER> Source, ST_SCREEN_SECTION Section)> _displaySections = new();
     private static readonly EN_SETTING_TAB[] Sections = [EN_SETTING_TAB.Option, EN_SETTING_TAB.Interface, EN_SETTING_TAB.Io, EN_SETTING_TAB.Motor, EN_SETTING_TAB.Alarm];
     public CMenuSetting(
         CSettingManager settingManager, 
@@ -125,6 +127,9 @@ public sealed class CMenuSetting : CMenuBase
     public string SelectedTab { get; private set; } = "";
     public string SelectedGroup { get; private set; } = "";
     public string SelectedHeadFilter { get; private set; } = "ALL";
+    public event EventHandler? SelectedHeadFilterChanged;
+    public event EventHandler? HeadFilterItemsChanged;
+    public event EventHandler? IsHeadFilterVisibleChanged;
     public IReadOnlyList<ST_SETTING_TAB> TabItems { get; private set; } = [];
     public IReadOnlyList<ST_SETTING_GROUP> GroupItems { get; private set; } = [];
     public IReadOnlyList<ST_SETTING_HEAD_FILTER> HeadFilterItems { get; private set; } = [];
@@ -217,66 +222,40 @@ public sealed class CMenuSetting : CMenuBase
 
     public override Task<CScreenViewModel> Build(CancellationToken cancellationToken = default)
     {
-        var displaySections = new List<ST_SCREEN_SECTION>();
-        global::Drilling.UI.Menu.Menus.ST_DISPLAY_ITEM BuildDisplay(global::Drilling.Common.Managers.ST_SYSTEM_PARAMETER item)
-        {
-            return new ST_DISPLAY_ITEM(item.Name, $"{item.Value} {item.Unit}".Trim(), item.Description);
-        }
-
-        foreach (var section in Sections)
-        {
-            var sectionParameters = _settingManager.LoadSection(section, cancellationToken);
-            displaySections.Add(new ST_SCREEN_SECTION(ToTabText(section), sectionParameters.Select(BuildDisplay).ToArray()));
-        }
-
+        cancellationToken.ThrowIfCancellationRequested();
         var selectedTab = NormalizeTab(_selectedTabProvider());
         var selectedSection = ToSection(selectedTab);
-        IReadOnlyList<ST_SYSTEM_PARAMETER> loadedParameters = selectedTab == "INTERFACE" ? [] : _settingManager.LoadSection(selectedSection, cancellationToken);
-        var loadedRows = BuildParameterRows(loadedParameters);
-        IReadOnlyList<ST_SETTING_INTERFACE_ROW> loadedInterfaceRows = selectedTab == "INTERFACE" ? BuildInterfaceRows(_settingManager.LoadInterfaceList(cancellationToken)) : [];
-        var editScreen = _editScreenProvider();
-        var allRows = GetEditRows(loadedRows, editScreen, selectedTab);
-        var allInterfaceRows = GetEditInterfaceRows(loadedInterfaceRows, editScreen, selectedTab);
-        var groups = selectedTab == "INTERFACE" ? BuildInterfaceGroups(allInterfaceRows) : BuildGroups(allRows);
-        var selectedGroup = NormalizeGroup(_selectedGroupProvider(), groups);
-        bool ShouldIncludeItem(global::Drilling.UI.Menu.Menus.ST_SYSTEM_PARAMETER_ROW row)
+        var displaySections = new List<ST_SCREEN_SECTION>(Sections.Length);
+        IReadOnlyList<ST_SYSTEM_PARAMETER> loadedParameters = [];
+        foreach (var section in Sections)
         {
-            return row.Group.Equals(selectedGroup, StringComparison.OrdinalIgnoreCase);
+            var source = _settingManager.LoadSection(section, cancellationToken);
+            if (section == selectedSection) loadedParameters = source;
+            // CSettingManager replaces section snapshots after save/reload.
+            if (!_displaySections.TryGetValue(section, out var cached) || !ReferenceEquals(cached.Source, source))
+            {
+                var items = source.Select(p => new ST_DISPLAY_ITEM(p.Name, $"{p.Value} {p.Unit}".Trim(), p.Description)).ToArray();
+                _displaySections[section] = cached = (source, new ST_SCREEN_SECTION(ToTabText(section), items));
+            }
+            displaySections.Add(cached.Section);
         }
 
-        var groupFilteredRows = selectedGroup == "ALL" ? allRows : allRows.Where(ShouldIncludeItem).ToArray();
-        var availableHeadFilters = BuildHeadFilters(groupFilteredRows);
-        var selectedHeadFilter = NormalizeHeadFilter(_selectedHeadFilter, availableHeadFilters);
-        var headFilterItems = MarkSelectedHeadFilter(availableHeadFilters, selectedHeadFilter);
-        _selectedHeadFilter = selectedHeadFilter;
-        var filteredRows = ApplyHeadFilter(groupFilteredRows, selectedHeadFilter);
-        bool MatchesType(global::Drilling.UI.Menu.Menus.ST_SETTING_INTERFACE_ROW row)
-        {
-            return row.Type.Equals(selectedGroup, StringComparison.OrdinalIgnoreCase);
-        }
-
-        var filteredInterfaceRows = selectedGroup == "ALL" ? allInterfaceRows : allInterfaceRows.Where(MatchesType).ToArray();
+        var edit = _editScreenProvider();
+        var sameTab = edit is not null && edit.SelectedTab.Equals(selectedTab, StringComparison.OrdinalIgnoreCase);
+        IReadOnlyList<ST_SYSTEM_PARAMETER_ROW> rows = selectedTab == "INTERFACE" ? []
+            : sameTab && edit!.AllParameterRows.Count > 0 ? edit.AllParameterRows : BuildParameterRows(loadedParameters);
+        IReadOnlyList<ST_SETTING_INTERFACE_ROW> interfaces = selectedTab != "INTERFACE" ? []
+            : sameTab && edit!.AllInterfaceRows.Count > 0 ? edit.AllInterfaceRows
+            : BuildInterfaceRows(_settingManager.LoadInterfaceList(cancellationToken));
+        var filtered = FilterRows(selectedTab, rows, interfaces);
         var history = _settingManager.LoadHistory(selectedSection, cancellationToken);
-        global::Drilling.UI.Menu.Menus.ST_SETTING_GROUP BuildSetting(string group)
-        {
-            return new ST_SETTING_GROUP(group, group.Equals(selectedGroup, StringComparison.OrdinalIgnoreCase));
-        }
-
+        _sectionHistory = history;
+        _selectedHeadFilter = filtered.Head;
         Apply(
-            displaySections, 
-            BuildHistoryItems(history), 
-            selectedTab, 
-            selectedGroup, 
-            selectedHeadFilter, 
-            BuildTabs(selectedTab), 
-            groups.Select(BuildSetting).ToArray(), 
-            headFilterItems, 
-            allRows, 
-            filteredRows, 
-            allInterfaceRows, 
-            filteredInterfaceRows, 
-            BuildHistoryRows(history), 
-            BuildSummaryRows(selectedTab, allRows, allInterfaceRows, history)
+            displaySections, BuildHistoryItems(history), selectedTab, filtered.Group, filtered.Head,
+            BuildTabs(selectedTab), filtered.Groups, filtered.Heads, rows, filtered.Rows,
+            interfaces, filtered.Interfaces, BuildHistoryRows(history),
+            BuildSummaryRows(selectedTab, rows, interfaces, history)
         );
         return Task.FromResult(new CScreenViewModel(
             EN_MENU.Setting, 
@@ -301,7 +280,7 @@ public sealed class CMenuSetting : CMenuBase
         _selectedHeadFilter = "ALL";
         _setStatusMessage($"Setting tab {selectedTab} selected.");
         _refreshShellStatus();
-        await _refreshCurrentScreen();
+        await RefreshFilters();
     }
 
     private async Task SelectGroup(object? parameter)
@@ -316,7 +295,7 @@ public sealed class CMenuSetting : CMenuBase
         _selectedHeadFilter = "ALL";
         _setStatusMessage($"Setting group {SelectedTab} / {selectedGroup} selected.");
         _refreshShellStatus();
-        await _refreshCurrentScreen();
+        await RefreshFilters();
     }
 
     private async Task ConnectInterface()
@@ -571,7 +550,7 @@ public sealed class CMenuSetting : CMenuBase
         _selectedHeadFilter = headFilter.Trim().ToUpperInvariant();
         _setStatusMessage($"Setting head filter {SelectedTab} / {SelectedGroup} / {_selectedHeadFilter} selected.");
         _refreshShellStatus();
-        await _refreshCurrentScreen();
+        await RefreshFilters();
     }
 
     private void Apply(
@@ -608,14 +587,72 @@ public sealed class CMenuSetting : CMenuBase
         SummaryRows = summaryRows;
     }
 
-    private static IReadOnlyList<ST_SYSTEM_PARAMETER_ROW> GetEditRows(IReadOnlyList<ST_SYSTEM_PARAMETER_ROW> loadedRows, CMenuSetting? editScreen, string selectedTab)
+    private (string Group, string Head, ST_SETTING_GROUP[] Groups, IReadOnlyList<ST_SETTING_HEAD_FILTER> Heads,
+        IReadOnlyList<ST_SYSTEM_PARAMETER_ROW> Rows, IReadOnlyList<ST_SETTING_INTERFACE_ROW> Interfaces)
+        FilterRows(string tab, IReadOnlyList<ST_SYSTEM_PARAMETER_ROW> rows, IReadOnlyList<ST_SETTING_INTERFACE_ROW> interfaces)
     {
-        return editScreen is not null && editScreen.SelectedTab.Equals(selectedTab, StringComparison.OrdinalIgnoreCase) && editScreen.AllParameterRows.Count > 0 ? editScreen.AllParameterRows : loadedRows;
+        var groups = tab == "INTERFACE" ? BuildInterfaceGroups(interfaces) : BuildGroups(rows);
+        var group = NormalizeGroup(_selectedGroupProvider(), groups);
+        var groupRows = group == "ALL" ? rows : rows.Where(row => row.Group.Equals(group, StringComparison.OrdinalIgnoreCase)).ToArray();
+        var filters = BuildHeadFilters(groupRows);
+        var head = NormalizeHeadFilter(_selectedHeadFilter, filters);
+        return (group, head,
+            groups.Select(name => new ST_SETTING_GROUP(name, name.Equals(group, StringComparison.OrdinalIgnoreCase))).ToArray(),
+            MarkSelectedHeadFilter(filters, head), ApplyHeadFilter(groupRows, head),
+            group == "ALL" ? interfaces : interfaces.Where(row => row.Type.Equals(group, StringComparison.OrdinalIgnoreCase)).ToArray());
     }
 
-    private static IReadOnlyList<ST_SETTING_INTERFACE_ROW> GetEditInterfaceRows(IReadOnlyList<ST_SETTING_INTERFACE_ROW> loadedRows, CMenuSetting? editScreen, string selectedTab)
+    // Filtering only changes the visible part of the existing draft. A new tab or a
+    // loading screen (save, cancel, reload) still uses the normal screen lifecycle.
+    private Task RefreshFilters()
     {
-        return editScreen is not null && editScreen.SelectedTab.Equals(selectedTab, StringComparison.OrdinalIgnoreCase) && editScreen.AllInterfaceRows.Count > 0 ? editScreen.AllInterfaceRows : loadedRows;
+        if (!ReferenceEquals(_editScreenProvider(), this) || NormalizeTab(_selectedTabProvider()) != SelectedTab)
+            return _refreshCurrentScreen();
+
+        var filtered = FilterRows(SelectedTab, AllParameterRows, AllInterfaceRows);
+        var selected = GetSelectedInterfaceRow(filtered.Interfaces, SelectedInterfaceRow);
+        _selectedHeadFilter = filtered.Head;
+        if (_selectedGroupProvider() != filtered.Group) _selectedGroupSetter(filtered.Group);
+        if (SelectedGroup != filtered.Group)
+        {
+            SelectedGroup = filtered.Group;
+            OnPropertyChanged(nameof(SelectedGroup));
+        }
+        if (SelectedHeadFilter != filtered.Head)
+        {
+            SelectedHeadFilter = filtered.Head;
+            SelectedHeadFilterChanged?.Invoke(this, EventArgs.Empty);
+        }
+        if (!GroupItems.SequenceEqual(filtered.Groups))
+        {
+            GroupItems = filtered.Groups;
+            OnPropertyChanged(nameof(GroupItems));
+        }
+        if (!HeadFilterItems.SequenceEqual(filtered.Heads))
+        {
+            HeadFilterItems = filtered.Heads;
+            HeadFilterItemsChanged?.Invoke(this, EventArgs.Empty);
+            IsHeadFilterVisibleChanged?.Invoke(this, EventArgs.Empty);
+        }
+        if (!ParameterRows.SequenceEqual(filtered.Rows))
+        {
+            ParameterRows = filtered.Rows;
+            OnPropertyChanged(nameof(ParameterRows));
+        }
+        if (!InterfaceRows.SequenceEqual(filtered.Interfaces))
+        {
+            InterfaceRows = filtered.Interfaces;
+            OnPropertyChanged(nameof(InterfaceRows));
+        }
+        // Replacing ItemsSource on a two-way DataGrid can temporarily clear selection.
+        if (!ReferenceEquals(SelectedInterfaceRow, selected)) SelectedInterfaceRow = selected;
+        var summary = BuildSummaryRows(SelectedTab, AllParameterRows, AllInterfaceRows, _sectionHistory);
+        if (!SummaryRows.SequenceEqual(summary))
+        {
+            SummaryRows = summary;
+            OnPropertyChanged(nameof(SummaryRows));
+        }
+        return Task.CompletedTask;
     }
 
     private static ST_SETTING_INTERFACE_ROW? GetSelectedInterfaceRow(IReadOnlyList<ST_SETTING_INTERFACE_ROW> rows, ST_SETTING_INTERFACE_ROW? current)

@@ -150,10 +150,12 @@
                                 <TextBlock Text="{Binding Mode}" Foreground="White" FontSize="11" FontWeight="Bold" />
                             </Border>
                         </Grid>
-                        <UniformGrid Grid.Row="1" Columns="3" VerticalAlignment="Center" Margin="0,6,0,0">
+                        <UniformGrid Grid.Row="1" Columns="5" VerticalAlignment="Center" Margin="0,6,0,0">
                             <StackPanel><TextBlock Text="AK1·AK3 중앙 X (mm)" Style="{StaticResource SetupCaption}" /><TextBlock Text="{Binding BoardReference}" Style="{StaticResource SetupValue}" Margin="0,3,0,0" /></StackPanel>
-                            <StackPanel><TextBlock Text="Stage Y 현재 (mm)" Style="{StaticResource SetupCaption}" /><TextBlock Text="{Binding StageY}" Style="{StaticResource SetupValue}" Margin="0,3,0,0" /></StackPanel>
-                            <StackPanel><TextBlock Text="Review X 현재 (mm)" Style="{StaticResource SetupCaption}" /><TextBlock Text="{Binding ReviewX}" Style="{StaticResource SetupValue}" Margin="0,3,0,0" /></StackPanel>
+                            <StackPanel><TextBlock Text="Stage Y 현재 APos (mm)" Style="{StaticResource SetupCaption}" /><TextBlock Text="{Binding StageY}" Style="{StaticResource SetupValue}" Margin="0,3,0,0" /></StackPanel>
+                            <StackPanel><TextBlock Text="Stage Y 현재 FPos (mm)" Style="{StaticResource SetupCaption}" /><TextBlock Text="{Binding StageYF}" Style="{StaticResource SetupValue}" Margin="0,3,0,0" /></StackPanel>
+                            <StackPanel><TextBlock Text="Review X 현재 APos (mm)" Style="{StaticResource SetupCaption}" /><TextBlock Text="{Binding ReviewX}" Style="{StaticResource SetupValue}" Margin="0,3,0,0" /></StackPanel>
+                            <StackPanel><TextBlock Text="Review X 현재 FPos (mm)" Style="{StaticResource SetupCaption}" /><TextBlock Text="{Binding ReviewXF}" Style="{StaticResource SetupValue}" Margin="0,3,0,0" /></StackPanel>
                         </UniformGrid>
                     </Grid>
                 </Border>

@@ -10,6 +10,8 @@ public interface IManualInspectionController
 {
     CManualInspectionUiSnapshot Snapshot { get; }
     event EventHandler? Changed;
+    // Only background reads are awaitable. Motion and writes must never queue another operation.
+    Task<bool>? PendingDataRefresh => null;
     Task ExecuteAsync(EN_MANUAL_INSPECTION_UI_ACTION action, CManualInspectionUiRequest request,
         CancellationToken cancellationToken = default);
 }

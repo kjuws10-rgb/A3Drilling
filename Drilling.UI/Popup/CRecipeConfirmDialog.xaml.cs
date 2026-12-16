@@ -125,6 +125,23 @@ public partial class CRecipeConfirmDialog : Window
         return dialog.ShowDialog() == true;
     }
 
+    // A file warning must not block the device sequence or change a successful measurement.
+    internal static void PostPowerLogWarning(string message)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
+        dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (dispatcher.HasShutdownStarted || Application.Current?.MainWindow is not { IsLoaded: true } owner) return;
+            try { ShowWarning("파워 측정 로그 저장 실패", message, owner); }
+            catch (InvalidOperationException error)
+            {
+                // The owner may close after the background append has finished.
+                System.Diagnostics.Debug.WriteLine(error);
+            }
+        }));
+    }
+
     public static void ShowCompletion(string title, string message, Window? owner = null)
     {
         ShowMessage(title, message, useDangerStyle: false, owner);
@@ -133,6 +150,19 @@ public partial class CRecipeConfirmDialog : Window
     public static void ShowWarning(string title, string message, Window? owner = null)
     {
         ShowMessage(title, message, useDangerStyle: true, owner);
+    }
+
+    internal static void ShowStartupFailure(string message, Action onRendered)
+    {
+        // Main이 아직 표시되지 않았으므로 Owner를 지정하지 않는다.
+        var dialog = new CRecipeConfirmDialog("프로그램 초기화 실패", message, "확인 후 종료")
+        {
+            WindowStartupLocation = WindowStartupLocation.CenterScreen
+        };
+        dialog.ContentRendered += (_, _) => onRendered();
+        dialog.CancelButton.Visibility = Visibility.Collapsed;
+        Grid.SetColumnSpan(dialog.ConfirmButton, 3);
+        dialog.ShowDialog();
     }
 
     public static EN_REVIEW_RESUME_CHOICE ShowReviewResumeChoice(string message)

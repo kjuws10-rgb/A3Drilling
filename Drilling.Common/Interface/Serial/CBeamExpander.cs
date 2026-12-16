@@ -13,6 +13,10 @@ namespace Drilling.Common.Interface;
 [CCommType("ModbusSerial", "Bet")]
 internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTION option) : CSerialComm(data, option)
 {
+    private const int CommandAckTimeoutMs = 500;
+    private const int AxisSettleTimeoutMs = 30000;
+    private const double AxisSettleTolerance = 1;
+    private const string MoveTimeoutPrefix = "ERR:BET_MOVE_TIMEOUT:";
     private const int ResponseQuietTimeoutMs = 50;
     private const int ResponsePollIntervalMs = 5;
     private const int MaxResponseLength = 128;
@@ -83,7 +87,7 @@ internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT
                 TargetDivergence = divergence,
                 MagnificationAxisPosition = simulation ? magnification : ok.MagnificationAxisPosition,
                 DivergenceAxisPosition = simulation ? divergence : ok.DivergenceAxisPosition,
-                IsMoving = !simulation,
+                IsMoving = false,
                 LastCommand = "MOVE"
             },
             EN_BET_COMMAND.MoveMagnification => ok with
@@ -91,7 +95,7 @@ internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT
                 CurrentMagnification = simulation ? magnification : ok.CurrentMagnification,
                 TargetMagnification = magnification,
                 MagnificationAxisPosition = simulation ? magnification : ok.MagnificationAxisPosition,
-                IsMoving = !simulation,
+                IsMoving = false,
                 LastCommand = "MOVE MAG"
             },
             EN_BET_COMMAND.MoveDivergence => ok with
@@ -99,7 +103,7 @@ internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT
                 CurrentDivergence = simulation ? divergence : ok.CurrentDivergence,
                 TargetDivergence = divergence,
                 DivergenceAxisPosition = simulation ? divergence : ok.DivergenceAxisPosition,
-                IsMoving = !simulation,
+                IsMoving = false,
                 LastCommand = "MOVE DIV"
             },
             EN_BET_COMMAND.Stop => ok with
@@ -156,7 +160,7 @@ internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT
         LastSent = function;
         string SelectValue()
         {
-            return ExecuteBeamExpander(function);
+            return ExecuteCommand(function, cancellationToken);
         }
 
         try
@@ -174,96 +178,116 @@ internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT
         }
     }
 
-    private string ExecuteBeamExpander(string function)
+    private string ExecuteCommand(string function, CancellationToken token)
     {
         var parts = function.Split(':', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var text = function.Trim().ToUpperInvariant();
         if (text is "#I:" or "#I:!" or "#0:" or "#0:!")
         {
-            return SendSelecting(text);
+            SendAndWaitAck(text, token);
+            return "OK";
         }
 
         if (text.StartsWith("#1:", StringComparison.Ordinal) || text.StartsWith("#2:", StringComparison.Ordinal))
         {
-            return SendSelecting(text);
+            var value = NormalizeAckWriteCommand(text)[3..];
+            if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var target)
+                || target is < 0 or > 4500)
+                return "ERR:-2";
+            return MoveAxis(text[1] == '1', target, token);
         }
 
         if (IsPollingCommand(text))
         {
-            return SendPolling(text);
+            return SendPolling(text, token);
         }
 
         return parts.Length > 0 ? parts[0].ToUpperInvariant() switch
         {
-            "MOVE" when parts.Length >= 3 && double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var mag) && double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var div) => SendMove(mag, div),
+            "MOVE" when parts.Length >= 3 && double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var mag) && double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var div) => SendMove(mag, div, token),
             _ => "ERR:-2"
         } : "ERR:-2";
     }
 
-    private string SendMove(double magnification, double divergence)
+    private string SendMove(double magnification, double divergence, CancellationToken token)
     {
-        SerialPort!.DiscardInBuffer();
-        SerialPort.DiscardOutBuffer();
-        var divCommand = $"#1:{ToMotorStep(divergence).ToString(CultureInfo.InvariantCulture)}";
-        var magCommand = $"#2:{ToMotorStep(magnification).ToString(CultureInfo.InvariantCulture)}";
-        LastSent = $"{divCommand} / {magCommand}";
-        if (!SendAndWaitAck(divCommand))
-        {
-            return "ERR:-2";
-        }
-
-        if (!SendAndWaitAck(magCommand))
-        {
-            return "ERR:-2";
-        }
-
-        return "OK";
+        var divTarget = ToMotorStep(divergence);
+        var magTarget = ToMotorStep(magnification);
+        LastSent = FormattableString.Invariant($"#1:{divTarget} / #2:{magTarget}");
+        var result = MoveAxis(true, divTarget, token);
+        return result == "OK" ? MoveAxis(false, magTarget, token) : result;
     }
 
-    private string SendSelecting(string command)
+    private string MoveAxis(bool divergence, int target, CancellationToken token)
     {
-        SerialPort!.DiscardInBuffer();
-        SerialPort.DiscardOutBuffer();
-        return SendAndWaitAck(command) ? "OK" : "ERR:-2";
-    }
+        var command = (divergence ? "#1:" : "#2:") + target.ToString(CultureInfo.InvariantCulture);
+        var poll = divergence ? "#7:" : "#8:";
+        var expiresAt = Environment.TickCount64 + AxisSettleTimeoutMs;
+        SendAndWaitAck(command, token);
 
-    private string SendPolling(string command)
-    {
-        var normalized = NormalizePollingCommand(command) switch
+        // ACK only confirms command reception. Position readback decides success, even if ACK was lost.
+        double? last = null;
+        while (Environment.TickCount64 < expiresAt)
         {
-            "7" => "M1",
-            "8" => "M2",
-            _ => ""
-        };
-        if (string.IsNullOrWhiteSpace(normalized))
-        {
-            return "ERR:-2";
+            token.ThrowIfCancellationRequested();
+            var response = PollPosition(poll, expiresAt, token);
+            if (Environment.TickCount64 < expiresAt && TryReadBeamPosition(response, out var position, poll))
+            {
+                last = position;
+                if (Math.Abs(position - target) <= AxisSettleTolerance)
+                    return "OK";
+            }
+
+            WaitUntilNextPoll(expiresAt, ResponseQuietTimeoutMs, token);
         }
 
+        token.ThrowIfCancellationRequested();
+        var axis = divergence ? "DIV" : "MAG";
+        var actual = last?.ToString("G", CultureInfo.InvariantCulture) ?? "N/A";
+        // ERR:-1 changes the serial connection to Offline. A missed target is a command failure only.
+        return FormattableString.Invariant($"{MoveTimeoutPrefix}{axis} target={target}, last={actual}, tolerance=±{AxisSettleTolerance} step, timeout={AxisSettleTimeoutMs} ms");
+    }
+
+    private void SendAndWaitAck(string command, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
         SerialPort!.DiscardInBuffer();
         SerialPort.DiscardOutBuffer();
-        SerialPort.Write(NormalizePollingWriteCommand(command));
+        SerialPort.Write(NormalizeAckWriteCommand(command));
+        var expiresAt = Environment.TickCount64 + CommandAckTimeoutMs;
+        while (Environment.TickCount64 < expiresAt)
+        {
+            token.ThrowIfCancellationRequested();
+            if (SerialPort.BytesToRead > 0 && SerialPort.ReadExisting().Contains('!'))
+                return;
+            WaitUntilNextPoll(expiresAt, ResponsePollIntervalMs, token);
+        }
+    }
+
+    private string SendPolling(string command, CancellationToken token)
+    {
+        var poll = NormalizePollingWriteCommand(command);
+        var tag = poll == "#7:" ? "M1" : "M2";
+        var response = PollPosition(poll, long.MaxValue, token);
+        if (string.IsNullOrWhiteSpace(response))
+            return "ERR:-1";
+        return TryReadBeamPosition(response, out var position) ? $"{tag}:{position.ToString("F3", CultureInfo.InvariantCulture)}" : "ERR:-2";
+    }
+
+    private string PollPosition(string command, long expiresAt, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        SerialPort!.DiscardInBuffer();
+        SerialPort.DiscardOutBuffer();
+        SerialPort.Write(command);
         try
         {
-            var response = ReadDeviceResponse();
-            return TryReadBeamPosition(response, out var position) ? $"{normalized}:{position.ToString("F3", CultureInfo.InvariantCulture)}" : "ERR:-2";
+            return ReadDeviceResponse(expiresAt, token);
         }
         catch (TimeoutException)
         {
-            var response = SerialPort.ReadExisting();
-            if (string.IsNullOrWhiteSpace(response))
-            {
-                return "ERR:-1";
-            }
-
-            return TryReadBeamPosition(response, out var position) ? $"{normalized}:{position.ToString("F3", CultureInfo.InvariantCulture)}" : "ERR:-2";
+            return SerialPort.ReadExisting();
         }
-    }
-
-    private bool SendAndWaitAck(string command)
-    {
-        SerialPort!.Write(NormalizeAckWriteCommand(command));
-        return true;
     }
 
     private static string NormalizeAckWriteCommand(string command)
@@ -304,61 +328,43 @@ internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT
         return "";
     }
 
-    private string ReadDeviceResponse()
+    private string ReadDeviceResponse(long expiresAt, CancellationToken token)
     {
         var builder = new StringBuilder();
+        var waitUntil = Math.Min(expiresAt, Environment.TickCount64 + SerialPort!.ReadTimeout);
         while (builder.Length < MaxResponseLength)
         {
-            if (builder.Length > 0 && !WaitForNextResponseByte())
-            {
+            token.ThrowIfCancellationRequested();
+            while (SerialPort.BytesToRead == 0 && Environment.TickCount64 < waitUntil)
+                WaitUntilNextPoll(waitUntil, ResponsePollIntervalMs, token);
+            if (Environment.TickCount64 >= expiresAt || SerialPort.BytesToRead == 0)
                 break;
-            }
-
-            var value = SerialPort!.ReadChar();
+            var value = SerialPort.ReadChar();
             if (value < 0)
-            {
                 break;
-            }
-
             var character = (char)value;
             if (character is '\r' or '\n')
             {
                 if (builder.Length > 0)
-                {
                     break;
-                }
-
                 continue;
             }
 
             builder.Append(character);
             if (character == '!')
-            {
                 break;
-            }
+            waitUntil = Math.Min(expiresAt, Environment.TickCount64 + ResponseQuietTimeoutMs);
         }
 
         return builder.ToString();
     }
 
-    private bool WaitForNextResponseByte()
+    private static void WaitUntilNextPoll(long expiresAt, int intervalMs, CancellationToken token)
     {
-        if (SerialPort!.BytesToRead > 0)
-        {
-            return true;
-        }
-
-        var expiresAt = Environment.TickCount64 + ResponseQuietTimeoutMs;
-        while (Environment.TickCount64 < expiresAt)
-        {
-            Thread.Sleep(ResponsePollIntervalMs);
-            if (SerialPort.BytesToRead > 0)
-            {
-                return true;
-            }
-        }
-
-        return false;
+        token.ThrowIfCancellationRequested();
+        var delay = (int)Math.Min(intervalMs, expiresAt - Environment.TickCount64);
+        if (delay > 0)
+            Thread.Sleep(delay);
     }
 
     private static int ToMotorStep(double value)
@@ -379,6 +385,8 @@ internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT
 
     private static EN_BET_ERROR ReadError(string response)
     {
+        if (response.StartsWith(MoveTimeoutPrefix, StringComparison.Ordinal))
+            return EN_BET_ERROR.Timeout;
         var value = response.StartsWith("ERR:", StringComparison.OrdinalIgnoreCase) ? response[4..] : "";
         if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var code))
         {
@@ -401,11 +409,28 @@ internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT
         return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var result) ? result : defaultValue;
     }
 
-    private static bool TryReadBeamPosition(string response, out double position)
+    private static bool TryReadBeamPosition(string response, out double position, string? poll = null)
     {
         var text = response.Trim();
         var colonIndex = text.IndexOf(':', StringComparison.Ordinal);
         var value = colonIndex >= 0 ? text[(colonIndex + 1)..] : text;
+        if (poll is not null)
+        {
+            // Ignore an echoed move command, errors and replies tagged for the other axis.
+            var tag = poll == "#7:" ? "M1:" : "M2:";
+            if (colonIndex >= 0 && !text.StartsWith(poll, StringComparison.Ordinal)
+                && !text.StartsWith(tag, StringComparison.OrdinalIgnoreCase))
+            {
+                position = 0;
+                return false;
+            }
+
+            if (value.EndsWith('!'))
+                value = value[..^1];
+            return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out position)
+                && double.IsFinite(position);
+        }
+
         bool MatchesChar(char character)
         {
             return char.IsDigit(character) || character == '-' || character == '+' || character == '.';

@@ -667,12 +667,12 @@
                             <Border x:Name="ManualMofRunSection" Grid.Row="2" BorderBrush="{DynamicResource PanelBorderBrush}"
                                     BorderThickness="0,1,0,0" Padding="8,4">
                                 <Grid>
-                                    <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="3*" MinHeight="68" /><RowDefinition Height="4*" MinHeight="88" /></Grid.RowDefinitions>
+                                    <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="3*" MinHeight="76" /><RowDefinition Height="4*" MinHeight="88" /></Grid.RowDefinitions>
                                     <TextBlock Text="3. MOF" FontSize="15" FontWeight="SemiBold"
                                                Foreground="{DynamicResource TextPrimaryBrush}" />
                                     <Grid Grid.Row="1" DataContext="{Binding CurrentScreen.Manual.MofRun}" Margin="0,4,0,0">
                                         <Grid.RowDefinitions>
-                                            <RowDefinition Height="7*" MinHeight="28" /><RowDefinition Height="4" /><RowDefinition Height="9*" MinHeight="36" />
+                                            <RowDefinition Height="7*" MinHeight="28" /><RowDefinition Height="4" /><RowDefinition Height="9*" MinHeight="44" />
                                         </Grid.RowDefinitions>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="1.7*" /><ColumnDefinition Width="6" />
@@ -699,14 +699,19 @@
                                         <Button x:Name="ManualMofShiftOffsetButton" Grid.Row="2" Click="OpenShiftOffsetDialog"
                                                 DataContext="{Binding DataContext, RelativeSource={RelativeSource AncestorType=views:CManualView}}"
                                                 Style="{StaticResource ManualMofShiftOffsetButton}"
+                                                IsEnabled="{Binding CanEditManualShiftOffset}"
+                                                ToolTip="{Binding ShiftOffsetNextText}"
                                                 Visibility="{Binding IsManualShiftOffsetVisible, Converter={StaticResource BooleanToVisibilityConverter}}">
                                             <StackPanel>
-                                                <TextBlock Text="SHIFT OFFSET" FontSize="13" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                                <TextBlock FontSize="13" FontWeight="SemiBold" HorizontalAlignment="Center">
+                                                    <Run Text="SHIFT OFFSET · " /><Run Text="{Binding ShiftOffsetModeText, Mode=OneWay}" />
+                                                </TextBlock>
                                                 <TextBlock FontSize="10" HorizontalAlignment="Center">
                                                     <Run Text="X: " /><Run Text="{Binding ShiftOffsetX, Mode=OneWay}" /><Run Text=" mm" />
                                                     <Run Text="   /   " />
                                                     <Run Text="Y: " /><Run Text="{Binding ShiftOffsetY, Mode=OneWay}" /><Run Text=" mm" />
                                                 </TextBlock>
+                                                <TextBlock Text="{Binding ShiftOffsetNextText}" FontSize="10" HorizontalAlignment="Center" />
                                             </StackPanel>
                                         </Button>
                                     </Grid>
@@ -1499,7 +1504,7 @@
                                        TextTrimming="CharacterEllipsis"
                                        VerticalAlignment="Center" />
                             <TextBlock Grid.Row="2"
-                                       Text="Keep-Alive"
+                                       Text="Heartbeat"
                                        Style="{StaticResource ManualSmallText}"
                                        VerticalAlignment="Center" />
                             <TextBlock Grid.Row="2" Grid.Column="1"
