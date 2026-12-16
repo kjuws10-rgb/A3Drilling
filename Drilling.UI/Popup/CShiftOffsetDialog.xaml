@@ -69,7 +69,7 @@
                            FontSize="24"
                            FontWeight="SemiBold"
                            Foreground="{DynamicResource TextPrimaryBrush}" />
-                <TextBlock Text="Manual Start에서만 적용되는 설계좌표 기준 이동량입니다."
+                <TextBlock x:Name="RangeText"
                            Margin="0,6,0,0"
                            FontSize="14"
                            Foreground="{DynamicResource TextSecondaryBrush}" />
@@ -215,6 +215,7 @@
 
                 <TextBlock x:Name="StatusText"
                            VerticalAlignment="Center"
+                           TextWrapping="Wrap"
                            FontSize="14"
                            FontWeight="SemiBold"
                            Foreground="{DynamicResource TextSecondaryBrush}"

@@ -1,26 +1,32 @@
 ﻿using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using Drilling.Common.Managers;
 
 namespace Drilling.UI.Popup;
 public partial class CShiftOffsetDialog : Window
 {
     private readonly Func<double, double, IReadOnlyList<ST_SHIFT_OFFSET_HEAD_ROW>> _headRowsProvider;
     private readonly Func<double, double, string?> _validateApply;
+    private readonly double? _range;
     private bool _isLoading;
     public CShiftOffsetDialog(
         string shiftOffsetX, 
         string shiftOffsetY, 
         Func<double, double, IReadOnlyList<ST_SHIFT_OFFSET_HEAD_ROW>> headRowsProvider, 
-        Func<double, double, string?> validateApply
+        Func<double, double, string?> validateApply,
+        double? range
     )
     {
         InitializeComponent();
         _headRowsProvider = headRowsProvider;
         _validateApply = validateApply;
+        _range = range;
+        ShowRange(range);
         _isLoading = true;
         ShiftXTextBox.Text = shiftOffsetX;
         ShiftYTextBox.Text = shiftOffsetY;
@@ -37,6 +43,40 @@ public partial class CShiftOffsetDialog : Window
 
     public string ResultShiftOffsetX { get; private set; } = "0";
     public string ResultShiftOffsetY { get; private set; } = "0";
+
+    private void ShowRange(double? range)
+    {
+        static Run Limit(string text)
+        {
+            var number = new Run(text) { FontWeight = FontWeights.Bold, FontSize = 16 };
+            number.SetResourceReference(TextElement.ForegroundProperty, "RangeLimitTextBrush");
+            return number;
+        }
+
+        var line = RangeText.Inlines;
+        if (range is null)
+        {
+            line.Add("Manual MOF 설계좌표 기준 · X, Y ");
+            line.Add(Limit("범위 제한 없음"));
+            line.Add(" · SHOT은 Glass 영역 안에 있어야 합니다.");
+            return;
+        }
+
+        if (range == 0)
+        {
+            line.Add("Manual MOF 설계좌표 기준 · X와 Y 모두 ");
+            line.Add(Limit("0"));
+            line.Add(" mm만 입력할 수 있습니다.");
+            return;
+        }
+
+        var value = range.Value.ToString(CultureInfo.InvariantCulture);
+        line.Add("Manual MOF 설계좌표 기준 · X, Y 각각 ");
+        line.Add(Limit("−" + value));
+        line.Add(" ~ ");
+        line.Add(Limit("+" + value));
+        line.Add(" mm까지 입력할 수 있습니다.");
+    }
 
     private void OnShiftInputChanged(object sender, TextChangedEventArgs e)
     {
@@ -80,8 +120,22 @@ public partial class CShiftOffsetDialog : Window
             return false;
         }
 
+        if (GetRangeError(shiftX, shiftY) is { } message)
+        {
+            error = message;
+            return false;
+        }
+        shiftX = RoundForApply(shiftX);
+        shiftY = RoundForApply(shiftY);
         return true;
     }
+
+    private static double RoundForApply(double value) => double.Parse(Format(value), CultureInfo.InvariantCulture);
+
+    // @보호 [수동MOF] 입력 원값과 실제 저장될 소수 셋째 자리 값 모두 범위 안에 있어야 한다.
+    private string? GetRangeError(double x, double y) =>
+        CManualMofShiftOffset.RangeError(x, y, _range)
+        ?? CManualMofShiftOffset.RangeError(RoundForApply(x), RoundForApply(y), _range);
 
     private static bool TryParseFinite(string? text, out double value)
     {
@@ -200,15 +254,35 @@ public partial class CShiftOffsetDialog : Window
             return;
         }
 
-        e.Handled = !IsValidNumericInput(CreateProspectiveValue(textBox, e.Text));
+        e.Handled = !CanEnterValue(textBox, e.Text);
     }
 
     private void NumericTextBoxPasting(object sender, DataObjectPastingEventArgs e)
     {
-        if (sender is not TextBox textBox || !e.DataObject.GetDataPresent(DataFormats.UnicodeText) || e.DataObject.GetData(DataFormats.UnicodeText)is not string pastedText || !IsValidNumericInput(CreateProspectiveValue(textBox, pastedText)))
+        if (sender is not TextBox textBox || !e.DataObject.GetDataPresent(DataFormats.UnicodeText) || e.DataObject.GetData(DataFormats.UnicodeText) is not string pastedText || !CanEnterValue(textBox, pastedText))
         {
             e.CancelCommand();
         }
+    }
+
+    private bool CanEnterValue(TextBox field, string input)
+    {
+        var text = CreateProspectiveValue(field, input);
+        if (!IsValidNumericInput(text))
+            return false;
+        if (text is "" or "-" or "." or "-.")
+            return true;
+        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value))
+            return false;
+
+        var error = field == ShiftXTextBox ? GetRangeError(value, 0) : GetRangeError(0, value);
+        if (error is null)
+            return true;
+
+        CRecipeConfirmDialog.ShowWarning("Shift Offset 범위 초과", error, this);
+        field.Focus();
+        field.SelectAll();
+        return false;
     }
 
     private static string CreateProspectiveValue(TextBox textBox, string input)

@@ -23,7 +23,13 @@ public partial class CValueInputDialog : Window
         _max = max;
         PromptText.Text = parameter;
         ValueTextBox.Text = value;
-        RangeText.Text = dataType is EN_RECIPE_DATA_TYPE.Int or EN_RECIPE_DATA_TYPE.Double && max > min ? $"Range: {min.ToString(CultureInfo.InvariantCulture)} ~ {max.ToString(CultureInfo.InvariantCulture)}" : dataType == EN_RECIPE_DATA_TYPE.String ? "String input" : "Numeric input";
+        RangeText.Text = dataType switch
+        {
+            EN_RECIPE_DATA_TYPE.String => "String input",
+            EN_RECIPE_DATA_TYPE.Double when max == double.MaxValue => $"{min.ToString(CultureInfo.InvariantCulture)} 이상",
+            EN_RECIPE_DATA_TYPE.Int or EN_RECIPE_DATA_TYPE.Double when max > min => $"Range: {min.ToString(CultureInfo.InvariantCulture)} ~ {max.ToString(CultureInfo.InvariantCulture)}",
+            _ => "Numeric input"
+        };
         DataObject.AddPastingHandler(ValueTextBox, ValueTextBoxPasting);
         BuildKeys();
         Loaded += (_, _) =>
@@ -254,7 +260,9 @@ public partial class CValueInputDialog : Window
         // ATT motion limits are separate Setting values, where 0/0 permits only a 0-degree target.
         if (_max <= _min || value >= _min && value <= _max)
             return true;
-        error = $"Value must be between {_min.ToString(CultureInfo.InvariantCulture)} and {_max.ToString(CultureInfo.InvariantCulture)}.";
+        error = _max == double.MaxValue
+            ? $"{_min.ToString(CultureInfo.InvariantCulture)} 이상의 값을 입력해 주세요."
+            : $"Value must be between {_min.ToString(CultureInfo.InvariantCulture)} and {_max.ToString(CultureInfo.InvariantCulture)}.";
         return false;
     }
 }

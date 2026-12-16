@@ -1768,10 +1768,12 @@ namespace Drilling.UI
 
                 string? ValidateApply(double shiftOffsetX, double shiftOffsetY)
                 {
-                    return ValidateShiftOffsetApply(baseParameters, shiftOffsetX, shiftOffsetY);
+                    var heads = CurrentScreen.Manual?.SelectedManualHeadNos.ToHashSet() ?? [];
+                    return ValidateShiftOffsetApply(baseParameters, heads, shiftOffsetX, shiftOffsetY);
                 }
 
-                var dialog = new CShiftOffsetDialog(ShiftOffsetX, ShiftOffsetY, BuildRows, ValidateApply)
+                var range = CManualMofShiftOffset.ReadRange(baseParameters);
+                var dialog = new CShiftOffsetDialog(ShiftOffsetX, ShiftOffsetY, BuildRows, ValidateApply, range)
                 {
                     Owner = owner
                 };
@@ -1782,6 +1784,7 @@ namespace Drilling.UI
 
                 ShiftOffsetX = dialog.ResultShiftOffsetX;
                 ShiftOffsetY = dialog.ResultShiftOffsetY;
+                CurrentScreen.Manual?.MofPreview.SetShiftOffset(ReadShiftOffset());
             }
             catch (Exception ex)
             {
@@ -1858,103 +1861,22 @@ namespace Drilling.UI
             };
         }
 
-        private static string? ValidateShiftOffsetApply(IReadOnlyDictionary<string, string> baseParameters, double shiftOffsetX, double shiftOffsetY)
+        private static string? ValidateShiftOffsetApply(IReadOnlyDictionary<string, string> baseParameters,
+            IReadOnlySet<int> selectedHeads, double shiftOffsetX, double shiftOffsetY)
         {
-            // @보호 [수동MOF] Shift검증 - 적용 전 모든 Laser ON Shot이 Glass와 담당 Head Scan Field 안에 남는지 확인한다.
-            const double tolerance = 0.000001;
-            var parameters = CreateShiftOffsetParameters(baseParameters, shiftOffsetX, shiftOffsetY);
-            var coordinatePlan = CShotCoordinatePlanBuilder.Build(parameters);
-            var maskingPlan = CRecipeShotMaskingPlan.Build(parameters);
-            var glassSizeX = coordinatePlan.GlassSizeX;
-            var glassSizeY = coordinatePlan.GlassSizeY;
-            var scannerReferenceOffsetX = ReadShiftOffsetScannerReferenceOffsetX(parameters);
-            var issues = new List<string>();
-            var totalIssueCount = 0;
-            foreach (var shot in coordinatePlan.Shots)
+            try
             {
-                if (maskingPlan.EvaluateShot(shot).ShouldSkipLaser)
-                {
-                    continue;
-                }
-
-                var shiftedGlassX = shot.DesignX + shiftOffsetX;
-                var shiftedGlassY = shot.DesignY - shiftOffsetY;
-                if (IsOutsideRange(shiftedGlassX, 0.0, glassSizeX, tolerance) || IsOutsideRange(shiftedGlassY, 0.0, glassSizeY, tolerance))
-                {
-                    totalIssueCount++;
-                    AddShiftOffsetIssue(issues, $"{FormatShiftOffsetShot(shot)}: Glass 영역 밖 X {FormatShiftOffsetPreviewValue(shiftedGlassX)} / Y {FormatShiftOffsetPreviewValue(shiftedGlassY)}");
-                    continue;
-                }
-
-                var headCenterX = ReadShiftOffsetHeadCenterX(parameters, shot.HeadNo);
-                var halfScanFieldX = ReadShiftOffsetHeadScanFieldHalfWidth(parameters, shot.HeadNo);
-                var shiftedReferenceX = shiftedGlassX + scannerReferenceOffsetX;
-                if (IsOutsideRange(shiftedReferenceX, headCenterX - halfScanFieldX, headCenterX + halfScanFieldX, tolerance))
-                {
-                    totalIssueCount++;
-                    AddShiftOffsetIssue(issues, $"{FormatShiftOffsetShot(shot)}: H{shot.HeadNo:00} Scan Field X 초과 ({FormatShiftOffsetPreviewValue(shiftedReferenceX)})");
-                }
-            }
-
-            if (totalIssueCount == 0)
-            {
+                var range = CManualMofShiftOffset.ReadRange(baseParameters);
+                if (CManualMofShiftOffset.RangeError(shiftOffsetX, shiftOffsetY, range) is { } error)
+                    return error;
+                var parameters = CreateShiftOffsetParameters(baseParameters, shiftOffsetX, shiftOffsetY);
+                _ = CShotCoordinatePlanBuilder.BuildManualMof(parameters, selectedHeads);
                 return null;
             }
-
-            var hiddenCount = totalIssueCount - issues.Count;
-            var message = "Shift Offset 적용 시 일부 Laser ON 샷이 가공 가능 영역을 벗어납니다.\n" + "값을 적용하지 않았습니다.\n\n" + string.Join("\n", issues);
-            if (hiddenCount > 0)
+            catch (InvalidOperationException error)
             {
-                message += $"\n... 외 {hiddenCount:N0}건";
+                return error.Message;
             }
-
-            return message;
-        }
-
-        private static void AddShiftOffsetIssue(ICollection<string> issues, string issue)
-        {
-            if (issues.Count < 8)
-            {
-                issues.Add(issue);
-            }
-        }
-
-        private static bool IsOutsideRange(double value, double minimum, double maximum, double tolerance)
-        {
-            return value < minimum - tolerance || value > maximum + tolerance;
-        }
-
-        private static string FormatShiftOffsetShot(ST_HEAD_SHOT_POINT shot)
-        {
-            return $"H{shot.HeadNo:00} CELL{shot.CellNo} {shot.ShotKey}";
-        }
-
-        private static double ReadShiftOffsetHeadCenterX(IReadOnlyDictionary<string, string> parameters, int headNo)
-        {
-            const double fallbackHead1PositionX = -5.0;
-            const double fallbackHeadGapX = 200.0;
-            var head1PositionX = ReadShiftOffsetPreviewDouble(parameters, fallbackHead1PositionX, "H01_AK_POSITION_X");
-            var headGapX = ReadShiftOffsetPreviewDouble(parameters, fallbackHeadGapX, "HeadGapX");
-            var akMarginX = ReadShiftOffsetPreviewDouble(parameters, 0.0, "AK_MARGIN_X");
-            return akMarginX + head1PositionX + ((headNo - 1) * headGapX);
-        }
-
-        private static double ReadShiftOffsetHeadScanFieldHalfWidth(IReadOnlyDictionary<string, string> parameters, int headNo)
-        {
-            var width = Math.Abs(ReadShiftOffsetPreviewDouble(parameters, 110.0, $"H{headNo:00}_SCAN_FIELD_WIDTH_X", $"H{headNo:00}_HEAD_FIELD_WIDTH_X"));
-            if (width <= 0.000001)
-            {
-                width = 110.0;
-            }
-
-            return width / 2.0;
-        }
-
-        private static double ReadShiftOffsetScannerReferenceOffsetX(IReadOnlyDictionary<string, string> parameters)
-        {
-            var escEdgeToGlassEdge = ReadShiftOffsetPreviewDouble(parameters, 0.0, "ESC_EDGE_TO_GLASS_EDGE", "ESC_EDGE_TO_GLASS_EDGE_X");
-            var glassCenterToScannerCenter = ReadShiftOffsetPreviewDouble(parameters, 0.0, "GLASS_CENTER_TO_SCANNER_CENTER", "GLASS_CENTER_TO_SCANNER_CENTER_X");
-            return escEdgeToGlassEdge + glassCenterToScannerCenter;
         }
 
         private static int ReadShiftOffsetPreviewInt(IReadOnlyDictionary<string, string> parameters, int defaultValue, params string[] keys)
@@ -1962,19 +1884,6 @@ namespace Drilling.UI
             foreach (var key in keys)
             {
                 if (parameters.TryGetValue(key, out var value) && int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
-                {
-                    return parsed;
-                }
-            }
-
-            return defaultValue;
-        }
-
-        private static double ReadShiftOffsetPreviewDouble(IReadOnlyDictionary<string, string> parameters, double defaultValue, params string[] keys)
-        {
-            foreach (var key in keys)
-            {
-                if (parameters.TryGetValue(key, out var value) && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
                 {
                     return parsed;
                 }

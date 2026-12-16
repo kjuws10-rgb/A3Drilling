@@ -9,6 +9,12 @@
     public static class CShotCoordinatePlanBuilder
     {
         public static ST_SHOT_COORDINATE_PLAN Build(IReadOnlyDictionary<string, string> parameters)
+            => BuildCore(parameters, manualMof: false);
+
+        public static ST_SHOT_COORDINATE_PLAN BuildManualMof(IReadOnlyDictionary<string, string> parameters, IReadOnlySet<int>? selectedHeads = null)
+            => BuildCore(parameters, manualMof: true, selectedHeads);
+
+        private static ST_SHOT_COORDINATE_PLAN BuildCore(IReadOnlyDictionary<string, string> parameters, bool manualMof, IReadOnlySet<int>? selectedHeads = null)
         {
             ArgumentNullException.ThrowIfNull(parameters);
             // @좌표 [자동공정] 좌표계획 - AK Margin은 합성된 Setting 맵에서 필수로 읽고 Recipe 기본값으로 대체하지 않는다.
@@ -20,8 +26,15 @@
                 throw new InvalidOperationException($"MAX_CELL_NUMBER must be greater than or equal to {CCellPatternCalculator.MinCellCount}. Current value: {cellCount}");
             }
 
-            var activeHeadNos = BuildActiveHeadNumbers(parameters, headCount);
-            var activeHeadSet = activeHeadNos.ToHashSet();
+            var activeHeadSet = BuildActiveHeadNumbers(parameters, headCount).ToHashSet();
+            if (selectedHeads is not null)
+            {
+                if (selectedHeads.Count == 0)
+                    throw new InvalidOperationException("MANUAL에서 가공할 Head를 선택해 주세요.");
+                if (!activeHeadSet.IsSupersetOf(selectedHeads))
+                    throw new InvalidOperationException("선택한 Head 중 사용할 수 없는 Head가 있습니다. MANUAL의 Head 선택을 확인해 주세요.");
+            }
+            bool IsProcessingHead(int head) => activeHeadSet.Contains(head) && (selectedHeads is null || selectedHeads.Contains(head));
             var assignmentHeadNos = Enumerable.Range(1, headCount).ToArray();
             var glassSizeX = ReadDouble(parameters, 0.0, "GLASS_SIZE_X");
             var glassSizeY = ReadDouble(parameters, 0.0, "GLASS_SIZE_Y");
@@ -30,8 +43,17 @@
             var scanStartDelayLengthY = Math.Abs(ReadDouble(parameters, 0.0, "SCAN_START_DELAY_LENGTH_Y"));
             var akMarginY = alignKeyMargins.Y;
             var scannerReferenceOffsetX = ReadScannerReferenceOffsetX(parameters);
-            var shiftOffsetX = ReadDouble(parameters, 0.0, "SHIFT_OFFSET_X");
-            var shiftOffsetY = ReadDouble(parameters, 0.0, "SHIFT_OFFSET_Y");
+            var shiftOffsetX = manualMof ? CManualMofShiftOffset.ReadAxis(parameters, "SHIFT_OFFSET_X") : ReadDouble(parameters, 0.0, "SHIFT_OFFSET_X");
+            var shiftOffsetY = manualMof ? CManualMofShiftOffset.ReadAxis(parameters, "SHIFT_OFFSET_Y") : ReadDouble(parameters, 0.0, "SHIFT_OFFSET_Y");
+            if (manualMof)
+            {
+                // @보호 [수동MOF] APPLY 후 설정이 변경될 수 있어 실행 시에도 최신 범위로 확인한다.
+                var range = CManualMofShiftOffset.ReadRange(parameters);
+                if (CManualMofShiftOffset.RangeError(shiftOffsetX, shiftOffsetY, range) is { } error)
+                    throw new InvalidOperationException(error);
+                if (!double.IsFinite(glassSizeX) || !double.IsFinite(glassSizeY) || glassSizeX <= 0 || glassSizeY <= 0)
+                    throw new InvalidOperationException("Shift Offset과 Glass 크기를 확인해 주세요.");
+            }
             var reviewOffsetScale = ReadOffsetScale(parameters, "REVIEW_OFFSET_SCALE");
             var alignOffsetScale = ReadOffsetScale(parameters, "ALIGN_OFFSET_SCALE");
             int SelectHeadNo(int headNo)
@@ -46,18 +68,48 @@
 
             var assignedHeadCounts = assignmentHeadNos.ToDictionary(SelectHeadNo, SelectValue);
             var designShots = BuildDesignShots(parameters, cellCount);
+            var originalCounts = manualMof && shiftOffsetX != 0 ? new Dictionary<int, int>(assignedHeadCounts) : null;
+            var glassIssues = new List<string>();
+            var outsideCount = 0;
+            CRecipeShotMaskingPlan? masking = null;
             var preparedShots = new List<ST_PREPARED_SHOT_POINT>(designShots.Count);
             for (var index = 0; index < designShots.Count; index++)
             {
                 var designShot = designShots[index];
                 var scannerReferenceX = designShot.DesignX + scannerReferenceOffsetX;
-                var headNo = AssignHeadNo(scannerReferenceX, assignmentHeadNos, parameters, assignedHeadCounts, alignKeyMargins.X);
+                // @좌표 [수동MOF] 재배정 - 전체 Head 중 이동 후 담당을 먼저 찾는다. Scanner 좌표에는 아래 축 변환에서 Shift를 한 번만 더한다.
+                var glassX = designShot.DesignX + (manualMof ? shiftOffsetX : 0);
+                var assignmentX = glassX + scannerReferenceOffsetX;
+                var headNo = AssignHeadNo(assignmentX, assignmentHeadNos, parameters, assignedHeadCounts, alignKeyMargins.X);
+                if (manualMof)
+                {
+                    var originalHead = headNo;
+                    if (originalCounts is not null)
+                    {
+                        originalHead = AssignHeadNo(scannerReferenceX, assignmentHeadNos, parameters, originalCounts, alignKeyMargins.X);
+                        if (activeHeadSet.Contains(originalHead)) originalCounts[originalHead]++;
+                    }
+                    // @보호 [수동MOF] Glass 경계 - Head 이동은 허용한다. 필터 전에 기존 대상과 신규 유입 대상의 Glass 이탈만 검사한다.
+                    var glassY = designShot.DesignY - shiftOffsetY;
+                    const double tolerance = 0.000001;
+                    if ((IsProcessingHead(originalHead) || IsProcessingHead(headNo))
+                        && (glassX < -tolerance || glassX > glassSizeX + tolerance || glassY < -tolerance || glassY > glassSizeY + tolerance)
+                        && !(masking ??= CRecipeShotMaskingPlan.Build(parameters)).EvaluateDesignShot(designShot).ShouldSkipLaser)
+                    {
+                        outsideCount++;
+                        if (glassIssues.Count < 8)
+                            glassIssues.Add($"{designShot.ShotKey} · X {glassX:0.######} / Y {glassY:0.######} mm");
+                    }
+                }
                 if (headNo <= 0 || !activeHeadSet.Contains(headNo))
                 {
                     continue;
                 }
 
+                // @좌표 [수동MOF] 경계 동점은 전체 사용 가능 Head에서 배정한 후 선택 범위를 적용한다.
                 assignedHeadCounts[headNo]++;
+                if (selectedHeads is not null && !selectedHeads.Contains(headNo))
+                    continue;
                 var headCenterX = ReadHeadCenterX(parameters, headNo, alignKeyMargins.X);
                 var headCenterY = ReadHeadCenterY(parameters, headNo);
                 var scannerTransform = CScannerAxisTransform.Read(parameters, headNo);
@@ -89,6 +141,11 @@
                 ));
             }
 
+            if (outsideCount > 0)
+            {
+                var more = outsideCount > glassIssues.Count ? $"\n... 외 {outsideCount - glassIssues.Count:N0}건" : "";
+                throw new InvalidOperationException($"Shift Offset 적용 불가\n조사 대상 SHOT {outsideCount:N0}개가 Glass 영역을 벗어납니다.\n\n{string.Join("\n", glassIssues)}{more}");
+            }
             var firstShotStageY = 0.0;
             var firstShotDesignDistanceY = 0.0;
             if (preparedShots.Count > 0)
@@ -874,10 +931,16 @@
         }
 
         public ST_RECIPE_SHOT_MASKING_RESULT EvaluateShot(ST_HEAD_SHOT_POINT point)
+            => Evaluate(point.CellNo, point.GroupColumn, point.GroupRow);
+
+        internal ST_RECIPE_SHOT_MASKING_RESULT EvaluateDesignShot(ST_DESIGN_SHOT_POINT point)
+            => Evaluate(point.CellNo, point.GroupColumn, point.GroupRow);
+
+        private ST_RECIPE_SHOT_MASKING_RESULT Evaluate(int cellNo, int columnNo, int rowNo)
         {
-            var modelType = GetModelType(point.CellNo);
+            var modelType = GetModelType(cellNo);
             var modelPattern = _modelPatterns.TryGetValue(modelType, out var pattern) ? pattern : new ST_MODEL_PATTERN_AREA(0, 0, 0.0, 1, 1, 0.0, 0.0, 0.0);
-            var isChessSkipped = IsChessSkipped(point, modelPattern);
+            var isChessSkipped = IsChessSkipped(columnNo, rowNo, modelPattern);
             if (_splitBeamCount <= 0 || !double.IsFinite(modelPattern.BeamPitchMillimeters) || modelPattern.BeamPitchMillimeters <= 0.0 || !double.IsFinite(modelPattern.GroupPitchMillimeters))
             {
                 return isChessSkipped ? new ST_RECIPE_SHOT_MASKING_RESULT([], [], false, true) : ST_RECIPE_SHOT_MASKING_RESULT.Empty;
@@ -898,8 +961,8 @@
             // Offsets move the machining coordinates only: Recipe/Default/FirstBeam/
             // Align/Review/Shift corrections and Head flips must never reclassify a Shot.
             // The masking rectangles use this same Cell-local, uncorrected design frame.
-            var centerX = point.GroupColumn * modelPattern.GroupPitchMillimeters;
-            var centerY = point.GroupRow * modelPattern.GroupPitchMillimeters;
+            var centerX = columnNo * modelPattern.GroupPitchMillimeters;
+            var centerY = rowNo * modelPattern.GroupPitchMillimeters;
             for (var row = 0; row < _splitBeamCount; row++)
             {
                 for (var column = 0; column < _splitBeamCount; column++)
@@ -937,7 +1000,7 @@
             return _cellModelTypes.TryGetValue(cellNo, out var cellModelType) ? Math.Clamp(cellModelType, 1, _modelTypeCount) : 1;
         }
 
-        private static bool IsChessSkipped(ST_HEAD_SHOT_POINT point, ST_MODEL_PATTERN_AREA modelPattern)
+        private static bool IsChessSkipped(int columnNo, int rowNo, ST_MODEL_PATTERN_AREA modelPattern)
         {
             // Design row/column identity is invariant under machining corrections.
             if (modelPattern.Chess <= 1)
@@ -945,7 +1008,7 @@
                 return false;
             }
 
-            return modelPattern.ChessType == 0 ? PositiveModulo(point.GroupColumn, modelPattern.Chess) != 0 || PositiveModulo(point.GroupRow, modelPattern.Chess) != 0 : PositiveModulo(point.GroupColumn - point.GroupRow, modelPattern.Chess) != 0;
+            return modelPattern.ChessType == 0 ? PositiveModulo(columnNo, modelPattern.Chess) != 0 || PositiveModulo(rowNo, modelPattern.Chess) != 0 : PositiveModulo(columnNo - rowNo, modelPattern.Chess) != 0;
         }
 
         private static ST_MODEL_MASKING_AREA BuildModel(IReadOnlyDictionary<string, string> parameters, int modelType)

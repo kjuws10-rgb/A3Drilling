@@ -13,6 +13,8 @@ namespace Drilling.Common.Managers
 
     public sealed class CSettingManager(CSettingFileBase settingFile, CInterfaceFileBase interfaceFile, CInterfaceManager interfaceManager)
     {
+        public const string AutoRunMofLaserKey = "AUTORUN_MOF_LASER_ON_OFF";
+        public const string ManualMofShiftOffsetRangeKey = "MANUAL_MOF_SHIFT_OFFSET_RANGE";
         public const string ReviewCameraResolutionKey = "Review_Camera_Resolution";
         public const string VisionCameraResolutionKey = ReviewCameraResolutionKey;
         public const double DefaultVisionCameraResolution = 0.0025;
@@ -75,30 +77,15 @@ namespace Drilling.Common.Managers
             lock (_saveLock)
             {
                 ArgumentException.ThrowIfNullOrWhiteSpace(name);
-                var parameters = LoadSection(section, cancellationToken);
-                var found = false;
-                global::Drilling.Common.Managers.ST_SYSTEM_PARAMETER SelectParameter(global::Drilling.Common.Managers.ST_SYSTEM_PARAMETER parameter)
-                {
-                    var isTarget = parameter.Key.Equals(name, StringComparison.OrdinalIgnoreCase) || parameter.Name.Equals(name, StringComparison.OrdinalIgnoreCase);
-                    if (!isTarget)
-                    {
-                        return parameter;
-                    }
-
-                    found = true;
-                    return parameter with
-                    {
-                        Value = value
-                    };
-                }
-
-                var editedParameters = parameters.Select(SelectParameter).ToArray();
-                if (!found)
+                var target = LoadSection(section, cancellationToken).FirstOrDefault(p => p.Use &&
+                    (p.Key.Equals(name, StringComparison.OrdinalIgnoreCase) || p.Name.Equals(name, StringComparison.OrdinalIgnoreCase)));
+                if (target is null)
                 {
                     throw new InvalidDataException($"Setting parameter is not defined: {section}/{name}");
                 }
 
-                SaveSection(section, editedParameters, cancellationToken);
+                // 단일 항목 변경 시 캐시의 다른 설정값을 파일에 덮어쓰지 않는다.
+                SaveSection(section, [target with { Value = value }], cancellationToken);
             }
         }
 
@@ -130,28 +117,36 @@ namespace Drilling.Common.Managers
                 // @보호 [Setting] 저장검증 - Option의 해상도, Tolerance, AK Margin, Review Level, Run Option을 파일 Write 전에 검증한다.
                 if (section == EN_SETTING_TAB.Option)
                 {
-                    var resolution = parameters.FirstOrDefault(p => p.Key.Equals(VisionCameraResolutionKey, StringComparison.OrdinalIgnoreCase));
+                    // 화면에서 전달하지 않는 SHOW=0 항목까지 포함해 저장 후의 설정 조합을 검증한다.
+                    var stored = settingFile.Load(section, cancellationToken);
+                    var edits = parameters.Where(p => p.Use).ToDictionary(
+                        p => string.IsNullOrWhiteSpace(p.Key) ? p.Name : p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
+                    var merged = stored.Select(p => p.Use && edits.TryGetValue(p.Key, out var value)
+                        ? p with { Value = value } : p).ToArray();
+                    var shiftRange = merged.FirstOrDefault(p => p.Key.Equals(ManualMofShiftOffsetRangeKey, StringComparison.OrdinalIgnoreCase));
+                    if (shiftRange is not null && !CManualMofShiftOffset.TryParseRange(shiftRange.Value, out _))
+                        throw new InvalidDataException(CManualMofShiftOffset.InvalidRangeMessage);
+                    var resolution = merged.FirstOrDefault(p => p.Key.Equals(VisionCameraResolutionKey, StringComparison.OrdinalIgnoreCase));
                     if (resolution is not null)
                         _ = ParseVisionCameraResolution(resolution.Value);
-                    var alignResolution = parameters.FirstOrDefault(p => p.Key.Equals(AlignCameraResolutionKey, StringComparison.OrdinalIgnoreCase));
+                    var alignResolution = merged.FirstOrDefault(p => p.Key.Equals(AlignCameraResolutionKey, StringComparison.OrdinalIgnoreCase));
                     if (alignResolution is not null && (!double.TryParse(alignResolution.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var alignValue) || !double.IsFinite(alignValue) || alignValue <= 0))
                         throw new InvalidDataException("Setting-Align Align_Camera_Resolution은 0보다 큰 유한한 mm/pixel 값이어야 합니다.");
-                    var tolerance = parameters.FirstOrDefault(p => p.Key.Equals(WapageAlignBaseToleranceKey, StringComparison.OrdinalIgnoreCase));
+                    var tolerance = merged.FirstOrDefault(p => p.Key.Equals(WapageAlignBaseToleranceKey, StringComparison.OrdinalIgnoreCase));
                     if (tolerance is not null && (!double.TryParse(tolerance.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var toleranceValue) || !double.IsFinite(toleranceValue) || toleranceValue < 0))
                         throw new InvalidDataException("Setting-Align Wapage_AlignBase_Tolerance는 0 이상의 유한한 mm 값이어야 합니다.");
-                    _ = CAlignKeyMarginSettings.Read(parameters);
-                    _ = CReviewResultLevelSettings.Read(parameters);
-                    var edited = CRunOptionSettings.Read(parameters);
-                    var current = CRunOptionSettings.Read(LoadSection(section, cancellationToken));
+                    _ = CAlignKeyMarginSettings.Read(merged);
+                    _ = CReviewResultLevelSettings.Read(merged);
+                    var edited = CRunOptionSettings.Read(merged);
+                    var current = CRunOptionSettings.Read(stored);
                     var able = interfaceManager?.Melsec.GetCachedValue("HANDSHAKE_PRC_REVIEW_ABLE");
                     if (edited.ReviewOptions != current.ReviewOptions && able?.IsValid == true && Convert.ToDouble(able.Value, System.Globalization.CultureInfo.InvariantCulture) == 1)
                         throw new InvalidDataException("Review ABLE ON 상태에서는 리뷰 Run Option을 변경할 수 없습니다.");
                 }
 
                 settingFile.Save(section, parameters, cancellationToken);
-                // @파일 [Setting] Cache게시 - 파일 저장이 성공한 뒤에만 Section Cache를 새 값으로 교체한다.
-                lock (_cacheLock)
-                    _sectionCache[section] = parameters.ToArray();
+                // 저장 성공 후 화면에 없는 항목과 실행 전용 값도 포함해 캐시를 갱신한다.
+                ReloadSection(section, CancellationToken.None);
             }
         }
 

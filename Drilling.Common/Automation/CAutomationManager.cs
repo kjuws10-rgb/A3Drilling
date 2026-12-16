@@ -306,7 +306,7 @@
             var resolvedControllerFileName = string.IsNullOrWhiteSpace(controllerFileName) ? CreateControllerFileName(localScriptPath, cancellationToken) : CreateControllerFileName(controllerFileName, cancellationToken);
             if (IsSimul(number))
             {
-                return CreateSimulationTaskStatus(taskIndex, "Idle", resolvedControllerFileName);
+                return RunSimulationScript(number, taskIndex, resolvedControllerFileName, cancellationToken);
             }
 
             return await ExecuteRaw($"AUTOMATION1:SCRIPT|RUN_LOCAL|{taskIndex}|{resolvedLocalScriptPath}|{resolvedControllerFileName}", number, cancellationToken);
@@ -328,7 +328,7 @@
             var controllerFileName = CreateControllerFileName(scriptFileName, cancellationToken);
             if (IsSimul(number))
             {
-                return CreateSimulationTaskStatus(taskIndex, "Idle", controllerFileName);
+                return RunSimulationScript(number, taskIndex, controllerFileName, cancellationToken);
             }
 
             return await ExecuteRaw($"AUTOMATION1:SCRIPT|RUN|{taskIndex}|{controllerFileName}", number, cancellationToken);
@@ -340,7 +340,7 @@
             ValidateTaskIndex(taskIndex);
             var controllerFileName = CreateControllerFileName(scriptFileName, cancellationToken);
             if (IsSimul(number))
-                return CreateSimulationTaskStatus(taskIndex, "Idle", controllerFileName);
+                return RunSimulationScript(number, taskIndex, controllerFileName, cancellationToken);
             return await ExecuteRaw($"AUTOMATION1:SCRIPT|RUN_IF_IDLE|{taskIndex}|{controllerFileName}", number, cancellationToken);
         }
 
@@ -1285,6 +1285,25 @@
 
 #endregion
 #region StageSimulation
+        private string RunSimulationScript(int controller, int task, string file, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var session = new CStageSimulatedTask(file, buffered: false, () => StatusSnapshots.InvalidateTask(task, controller));
+            session.CompleteImmediately();
+            // @시뮬 [Automation] 상태교체 - 일반 RUN은 즉시 Idle 동작을 유지하면서 이전 Buffered 완료와 파일명을 새 실행 상태로 바꾼다.
+            _stageSimulationTasks.AddOrUpdate((controller, task), session, (_, previous) =>
+            {
+                var state = previous.State;
+                // @시뮬 [Automation] 재시작 - STOP이 끝난 가상 Task는 기존처럼 다시 실행하되 실행 중 상태와 Fault는 덮어쓰지 않는다.
+                if (!(state.Equals("Idle", StringComparison.OrdinalIgnoreCase) || state.Equals("ProgramComplete", StringComparison.OrdinalIgnoreCase) || state.Equals("QueueComplete", StringComparison.OrdinalIgnoreCase))
+                    && state != "Stopped")
+                    throw new InvalidOperationException($"Simulated Task is not idle: A{controller}/T{task}. State={state}");
+                return session;
+            });
+            StatusSnapshots.InvalidateTask(task, controller);
+            return CreateSimulationTaskStatus(task, session.State, session.File);
+        }
+
         private CStageSimulatedTask RegisterStageSimulationTask(int controller, int task, string file, bool buffered)
         {
             var session = new CStageSimulatedTask(file, buffered, () => StatusSnapshots.InvalidateTask(task, controller));
@@ -1338,6 +1357,16 @@
 
             public bool IsActive => State is "QueueRunning" or "ProgramRunning";
             public Task Completion => _completion.Task;
+
+            public void CompleteImmediately()
+            {
+                lock (_sync)
+                {
+                    _state = "Idle";
+                    _completion.TrySetResult();
+                    _stop.Dispose();
+                }
+            }
 
             public void Start(TimeSpan duration, CancellationToken token)
             {

@@ -247,15 +247,9 @@
             ResetAutoStepStatesCore(preserveSequenceActions);
             SetSequenceState(EN_STATION_SEQUENCE.Ready);
             var runtimeParameters = BuildRuntimeParameters(recipeId, parameters, cancellationToken);
-            if (manualHeads is not null)
-            {
-                var scoped = new Dictionary<string, string>(runtimeParameters, StringComparer.OrdinalIgnoreCase);
-                for (var head = 1; head <= 8; head++)
-                    scoped[$"H{head:00}_USE"] = manualHeads.Contains(head) ? "ON" : "OFF";
-                runtimeParameters = scoped;
-            }
-
-            _processModel = BuildProcessModel(processId, recipeId, glassId, lotId, runtimeParameters);
+            _processModel = manualHeads is null
+                ? BuildProcessModel(processId, recipeId, glassId, lotId, runtimeParameters)
+                : BuildProcessModelForHeads(processId, recipeId, glassId, lotId, runtimeParameters, manualHeads);
             _preparedReviewOffsetInvalidated = false;
             _stageModelLogCycle = StageRequests?.LogCycleId ?? "";
             _protectWindowCounted = false;
@@ -659,7 +653,7 @@
         {
             var bufferedRun = IsBufferedRunEnabled(processModel.Parameters);
             var scriptDirectoryName = bufferedRun ? BufferedRunScriptDirectoryName : StandardScriptDirectoryName;
-            _lastScript = _automationScriptFile.Build(GetProcessModel(), scriptDirectoryName, cancellationToken);
+            _lastScript = _automationScriptFile.Build(processModel, scriptDirectoryName, cancellationToken);
             _scriptCreatedAt = _lastScript.CreatedAt;
             _statistics = BuildStatistics(processModel, 35.0, TimeSpan.FromSeconds(12));
             AddProcessLog("INFO", "SCRIPT", $"{_lastScript.FileName} generated in {scriptDirectoryName}. ({_lastScript.TotalShots} shots)");
@@ -1606,9 +1600,22 @@
         }
 
         private static ST_PROCESS_MODEL BuildProcessModel(string processId, string recipeId, string glassId, string lotId, IReadOnlyDictionary<string, string> sourceParameters)
+            => BuildProcessModelForHeads(processId, recipeId, glassId, lotId, sourceParameters, null);
+
+        private static ST_PROCESS_MODEL BuildProcessModelForHeads(string processId, string recipeId, string glassId, string lotId,
+            IReadOnlyDictionary<string, string> sourceParameters, IReadOnlySet<int>? manualHeads)
         {
             var parameters = new Dictionary<string, string>(sourceParameters, StringComparer.OrdinalIgnoreCase);
-            var coordinatePlan = CShotCoordinatePlanBuilder.Build(parameters);
+            // @보호 [수동MOF] 시작검증 - APPLY 이후 Head 선택이나 Recipe가 바뀔 수 있어 현재 가공 범위로 다시 배정한다. AUTO는 Shift가 0이다.
+            var hasShift = ReadDoubleAny(parameters, 0, "SHIFT_OFFSET_X") != 0 || ReadDoubleAny(parameters, 0, "SHIFT_OFFSET_Y") != 0;
+            var coordinatePlan = manualHeads is not null || hasShift
+                ? CShotCoordinatePlanBuilder.BuildManualMof(parameters, manualHeads)
+                : CShotCoordinatePlanBuilder.Build(parameters);
+            if (manualHeads is not null)
+            {
+                for (var head = 1; head <= 8; head++)
+                    parameters[$"H{head:00}_USE"] = manualHeads.Contains(head) ? "ON" : "OFF";
+            }
             var shotMaskingPlan = CRecipeShotMaskingPlan.Build(parameters);
             var processShots = coordinatePlan.Shots.Where(shot => !shotMaskingPlan.EvaluateShot(shot).IsChessSkipped).Select((shot, index) => shot with { SequenceNo = index + 1 }).ToArray();
             var defaultMarkSpeed = ReadDoubleAny(parameters, 900.0, "SCANNER_MARK_SPEED");
@@ -3427,8 +3434,8 @@
             {
                 Parameters = new Dictionary<string, string>(request.Parameters, StringComparer.OrdinalIgnoreCase)
             };
-            var shiftOffsetX = ReadManualMofShiftOffset(frozen.Parameters, "SHIFT_OFFSET_X");
-            var shiftOffsetY = ReadManualMofShiftOffset(frozen.Parameters, "SHIFT_OFFSET_Y");
+            var shiftOffsetX = CManualMofShiftOffset.ReadAxis(frozen.Parameters, "SHIFT_OFFSET_X");
+            var shiftOffsetY = CManualMofShiftOffset.ReadAxis(frozen.Parameters, "SHIFT_OFFSET_Y");
             lock (_sequenceLock)
             {
                 if (_manualMofRunning || _manualMofRequiresStop || StageRequests.IsRunning || _sequenceState != EN_STATION_SEQUENCE.Ready || !_stageOwnedTasks.IsEmpty || !_stageBufferedRuns.IsEmpty)
@@ -3712,15 +3719,6 @@
         private static double ReadRequiredManualMofNumber(IReadOnlyDictionary<string, string> parameters, string key)
         {
             if (!parameters.TryGetValue(key, out var text) || !double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || !double.IsFinite(value))
-                throw new InvalidOperationException($"{key} 설정값을 확인해 주세요.");
-            return value;
-        }
-
-        private static double ReadManualMofShiftOffset(IReadOnlyDictionary<string, string> parameters, string key)
-        {
-            if (!parameters.TryGetValue(key, out var text) || string.IsNullOrWhiteSpace(text))
-                return 0.0;
-            if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || !double.IsFinite(value))
                 throw new InvalidOperationException($"{key} 설정값을 확인해 주세요.");
             return value;
         }
@@ -4051,7 +4049,8 @@
                 }, 
                     token => Task.Run(() =>
                 {
-                    var model = GetProcessModel();
+                    // @흐름 [자동공정] MOF 구분 - MANUAL의 MAIN START도 같은 생성 함수를 사용하므로 Stage 요청에만 AUTO 설정을 적용한다.
+                    var model = GetProcessModel() with { IsAutoRun = true };
                     BuildAutomationScript(model, token);
                     UploadAutomationScript(model, token);
                     token.ThrowIfCancellationRequested();
@@ -4070,7 +4069,7 @@
                     review, tpm,
                     token => Task.Run(() =>
                     {
-                        var model = GetProcessModel();
+                        var model = GetProcessModel() with { IsAutoRun = true };
                         var mode = IsBufferedRunEnabled(model.Parameters) ? BufferedRunScriptDirectoryName : StandardScriptDirectoryName;
                         _lastScript = _automationScriptFile.LoadLatest(model, mode, token);
                         _scriptCreatedAt = _lastScript.CreatedAt;

@@ -11,6 +11,7 @@
     <SolidColorBrush x:Key="PanelBorderBrush" Color="#5B6F84" />
     <SolidColorBrush x:Key="TextPrimaryBrush" Color="#050505" />
     <SolidColorBrush x:Key="TextSecondaryBrush" Color="#111111" />
+    <SolidColorBrush x:Key="RangeLimitTextBrush" Color="#C51620" />
     <SolidColorBrush x:Key="TextMutedBrush" Color="#1F1F1F" />
     <SolidColorBrush x:Key="TextInvertedBrush" Color="#FFFFFF" />
     <SolidColorBrush x:Key="GridBackgroundBrush" Color="#FFFFFF" />
