@@ -1,0 +1,9 @@
+{
+  "sourceCommit": "c8fadf0b395fc32771f0c8a3aaabb8d9d972baf9",
+  "sourcePath": "Drilling.Common/Interface/CPowerMeasureService.cs",
+  "sourceSha256": "fadec749e3b8b692b7814f776fa8fd7e97e0109ca3f4607c1be5430ef985a7aa",
+  "sourceStartLine": 230,
+  "originalMethodSha256": "045f677d2a62beede4b9f0a7a291d595e1c5c8c1d79a6eef17ef16e575dcb01f",
+  "projectionSha256": "f75d9c41d528e2c9b692cc35346bf71725ac0a1dea233181ae12b99875020fff",
+  "scope": "Exact pure NextAngle function; only private-to-public visibility changed. No equipment session or vendor code projected."
+}
