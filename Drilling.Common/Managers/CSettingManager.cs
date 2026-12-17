@@ -39,6 +39,13 @@ namespace Drilling.Common.Managers
             return ReloadSection(section, cancellationToken);
         }
 
+        // @보호 [Setting] 실행 전 대조 - 저장 중간값을 읽거나 다른 설정까지 실행 중인 캐시에 반영하지 않는다.
+        public IReadOnlyList<ST_SYSTEM_PARAMETER> ReadPersistedSection(EN_SETTING_TAB section, CancellationToken cancellationToken = default)
+        {
+            lock (_saveLock)
+                return settingFile.Load(section, cancellationToken);
+        }
+
         public IReadOnlyList<ST_SYSTEM_PARAMETER> ReloadSection(EN_SETTING_TAB section, CancellationToken cancellationToken = default)
         {
             // @스레드 [Setting] 재로딩 - Save와 같은 Lock에서 파일을 읽어 저장 중간 상태가 Cache에 보이지 않게 한다.

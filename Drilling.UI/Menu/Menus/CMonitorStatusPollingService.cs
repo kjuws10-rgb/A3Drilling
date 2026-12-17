@@ -16,6 +16,7 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
     private static readonly TimeSpan CommunicationInterval = TimeSpan.FromSeconds(1);
     private readonly object _contextLock = new();
     private readonly object _snapshotLock = new();
+    private readonly object _melsecSnapshotLock = new();
     private bool _isActive;
     private readonly SemaphoreSlim _motorPollLock = new(1, 1);
     private ST_MONITOR_POLLING_CONTEXT _context = ST_MONITOR_POLLING_CONTEXT.Default;
@@ -59,7 +60,7 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
         }
     }
 
-    public void RefreshMelsecNow() => PollMelsec(GetContext().MelsecGroup, CancellationToken.None);
+    public void RefreshMelsecNow() => PollMelsec(CancellationToken.None);
 
     public Task RefreshMotorNowAsync(CancellationToken cancellationToken = default) =>
         Task.Run(() => PollMotorSerialized(true, cancellationToken), cancellationToken);
@@ -93,10 +94,6 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
             PollBet(context.BetNumber, token);
         }
 
-        void PollMelsecCallback(global::System.Threading.CancellationToken token)
-        {
-            PollMelsec(context.MelsecGroup, token);
-        }
 
             if (IsDue(ref _lastCommunicationPoll, now, CommunicationInterval))
             {
@@ -124,7 +121,7 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
                     SchedulePoll(PollPicoMotor, communicationPoll: false);
                     break;
                 case "MELSEC":
-                    SchedulePoll(PollMelsecCallback, communicationPoll: false);
+                    SchedulePoll(PollMelsec, communicationPoll: false);
                     break;
             }
 
@@ -288,7 +285,14 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
         UpdateSnapshot(SelectValue);
     }
 
-    private void PollMelsec(string selectedGroup, CancellationToken cancellationToken)
+    private void PollMelsec(CancellationToken cancellationToken)
+    {
+        // @스레드 [MELSEC] 화면 반영 - WRITE 직후 수신한 값을 이전 그룹의 백그라운드 스냅샷이 덮지 않게 한다.
+        lock (_melsecSnapshotLock)
+            PublishMelsecSnapshot(GetContext().MelsecGroup, cancellationToken);
+    }
+
+    private void PublishMelsecSnapshot(string selectedGroup, CancellationToken cancellationToken)
     {
         var cachedValues = interfaceManager.Melsec.GetCachedSnapshot(out var mapRows);
         var values = new Dictionary<string, ST_MONITOR_MELSEC_VALUE>(StringComparer.OrdinalIgnoreCase);

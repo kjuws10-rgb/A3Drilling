@@ -99,6 +99,9 @@ namespace Drilling.UI.Menu.Menus
         private string _selectedMelsecGroupOption = "ALL";
         private bool _isMelsecWriteLockVisible;
         private bool _isMelsecWriteUnlocked;
+        private bool _monitorMenuActive;
+        private bool _melsecTabActive;
+        private CancellationTokenSource? _melsecRefresh;
         private bool _liveRefreshRunning;
         private int? _lastLiveRefreshHash;
         private bool _coordinateReviewOffsetRefreshRunning;
@@ -771,12 +774,25 @@ namespace Drilling.UI.Menu.Menus
 
         public void SetPollingActive(bool active)
         {
+            _monitorMenuActive = active;
+            if (!active)
+                StopMelsecRefresh();
             _statusPollingService.SetActive(active && !IsLogViewer);
+        }
+
+        private void StopMelsecRefresh()
+        {
+            _melsecTabActive = false;
+            _melsecRefresh?.Cancel();
+            _melsecRefresh = null;
         }
 
         public override async Task<CScreenViewModel> Build(CancellationToken cancellationToken = default)
         {
             var selectedTab = NormalizeMonitorScreenTab(_selectedTabAccessor());
+            if (selectedTab != "MELSEC")
+                StopMelsecRefresh();
+            _statusPollingService.SetActive(_monitorMenuActive && selectedTab != "LOG VIEWER");
             if (selectedTab == "LOG VIEWER")
                 return BuildLogViewerScreen();
             _selectedLaserNumber = Math.Clamp(_selectedLaserNumber, 0, LaserHeadCount - 1);
@@ -791,12 +807,12 @@ namespace Drilling.UI.Menu.Menus
                 NormalizePowerMeterSelection();
             }
 
+            UpdatePollingContext(selectedTab);
             if (selectedTab == "COORDINATE VIEWER")
             {
                 return await BuildCoordinateViewerScreen(cancellationToken);
             }
 
-            UpdatePollingContext(selectedTab);
             _statusPollingService.Start();
             var monitorSnapshot = _statusPollingService.GetSnapshot();
             if (selectedTab is "LASER" or "POWER METER")
@@ -865,6 +881,8 @@ namespace Drilling.UI.Menu.Menus
             AttenuatorStatusItems = UpdateDisplayRows(AttenuatorStatusItems, CreateAttenuatorStatusItems(selectedTab, snapshot));
             AttenuatorSettingItems = UpdateDisplayRows(AttenuatorSettingItems, CreateAttenuatorSettingItems(selectedTab, snapshot));
             ApplyProductDetails(product, productError, productRecipeDefinition);
+            MelsecGroups = melsecGroups;
+            SetMelsecRows(melsecRows);
             Apply(
                 CreateTabSections(tabs), 
                 selectedTab, 
@@ -896,8 +914,11 @@ namespace Drilling.UI.Menu.Menus
                 PowerMeterGraphMaxText, 
                 PowerMeterGraphTargetText
             );
-            MelsecGroups = melsecGroups;
-            SetMelsecRows(melsecRows);
+            if (selectedTab == "MELSEC" && _monitorMenuActive && !_melsecTabActive)
+            {
+                _melsecTabActive = true;
+                _ = RefreshMelsecValuesAsync(full: true);
+            }
             ApplyCoordinateViewerData(coordinateViewerData);
             if (selectedTab == "PICO MOTOR")
             {
@@ -972,6 +993,9 @@ namespace Drilling.UI.Menu.Menus
                     monitorSnapshot = RefreshPowerMeterSnapshotFromCache(monitorSnapshot, cancellationToken);
                 }
 
+                // @흐름 [MELSEC] 탭 갱신 - 캐시가 그대로여도 화면이 열린 동안에는 단발 WRITE 주소를 다시 조회한다.
+                if (selectedTab == "MELSEC" && _melsecTabActive)
+                    _ = RefreshMelsecValuesAsync(full: false);
                 var liveRefreshHash = CreateLiveRefreshHash(selectedTab, monitorSnapshot);
                 if (_lastLiveRefreshHash == liveRefreshHash)
                 {
@@ -1273,6 +1297,7 @@ namespace Drilling.UI.Menu.Menus
             var selectedTab = NormalizeMonitorScreenTab(tab);
             if (!selectedTab.Equals("MELSEC", StringComparison.OrdinalIgnoreCase))
             {
+                StopMelsecRefresh();
                 ResetMelsecWriteLock();
             }
 
@@ -2797,7 +2822,6 @@ namespace Drilling.UI.Menu.Menus
         private CScreenViewModel BuildLogViewerScreen()
         {
             const string selectedTab = "LOG VIEWER";
-            _statusPollingService.SetActive(false);
             _lastLiveRefreshHash = null;
             var tabs = MonitorTabs.Select(tab => new ST_MONITOR_TAB(GetMonitorTabDisplayName(tab), tab == selectedTab)).ToArray();
             Apply(
@@ -3119,12 +3143,55 @@ namespace Drilling.UI.Menu.Menus
                 selectedGroup = "ALL";
             }
 
+            if (!_melsecTabActive)
+                return;
+
+            var groupChanged = !_selectedMelsecGroup.Equals(selectedGroup, StringComparison.OrdinalIgnoreCase);
             _selectedMelsecGroup = selectedGroup;
             SelectedMelsecGroupOption = selectedGroup;
             UpdatePollingContext("MELSEC");
-            _statusPollingService.RefreshMelsecNow();
-            _setStatusMessage($"MELSEC group {_selectedMelsecGroup} refreshed.");
-            await _refreshCurrentScreen();
+            if (groupChanged)
+            {
+                _statusPollingService.RefreshMelsecNow();
+                await _refreshCurrentScreen();
+            }
+            await RefreshMelsecValuesAsync(full: true, manual: true);
+        }
+
+        private async Task RefreshMelsecValuesAsync(bool full, bool manual = false)
+        {
+            if (!_melsecTabActive || (_melsecRefresh != null && !full))
+                return;
+
+            _melsecRefresh?.Cancel();
+            using var request = new CancellationTokenSource();
+            _melsecRefresh = request;
+            try
+            {
+                if (manual)
+                    _setStatusMessage("MELSEC 현재값을 조회하고 있습니다.");
+                await _interfaceManager.Melsec.RefreshMonitorAsync(full, request.Token);
+                if (manual && !request.IsCancellationRequested)
+                    _setStatusMessage($"MELSEC group {_selectedMelsecGroup} refreshed.");
+            }
+            catch (OperationCanceledException) when (request.IsCancellationRequested)
+            {
+                // 탭 이탈 또는 새 REFRESH가 앞선 요청을 대체했다.
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or TimeoutException)
+            {
+                if (full && !request.IsCancellationRequested)
+                    _setStatusMessage($"MELSEC 현재값 조회 실패. {ex.Message}");
+            }
+            finally
+            {
+                if (ReferenceEquals(_melsecRefresh, request))
+                {
+                    _melsecRefresh = null;
+                    if (_melsecTabActive)
+                        RefreshMelsecCacheDisplay();
+                }
+            }
         }
 
         private async Task WriteMelsec(object? parameter)
@@ -3159,19 +3226,35 @@ namespace Drilling.UI.Menu.Menus
                 return;
             }
 
-            ST_DEVICE_COMMAND_RESULT ExecuteMelsecWriteCallback()
+            var result = await WriteAndReadMelsecAsync(row);
+            if (_melsecTabActive)
             {
-                return ExecuteMelsecWrite(row);
+                _setStatusMessage(result.Message);
+                _refreshShellStatus();
+            }
+        }
+
+        private async Task<ST_DEVICE_COMMAND_RESULT> WriteAndReadMelsecAsync(ST_MONITOR_MELSEC_ROW row)
+        {
+            var value = row.WriteValue.Trim();
+            _melsecWriteValues[row.Id] = value;
+            var result = await Task.Run(() => ExecuteMelsecWrite(row, value));
+            if (!result.IsSuccess || !row.CanRead)
+                return result;
+
+            // @통신 [MELSEC] WRITE 확인 - 전송값을 Current에 복사하지 않고 실제로 다시 읽은 값만 반영한다.
+            try
+            {
+                await _interfaceManager.Melsec.RefreshCachedValueAsync(row.Id);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or IOException or InvalidDataException or TimeoutException or OperationCanceledException or ArgumentException or OverflowException or FormatException)
+            {
+                result = new(true, $"MELSEC WRITE {row.Id} 전송 성공. 현재값 재조회 실패. {ex.Message}");
             }
 
-            var result = await Task.Run(ExecuteMelsecWriteCallback);
-            if (result.IsSuccess)
-            {
+            if (_melsecTabActive)
                 RefreshMelsecCacheDisplay();
-            }
-
-            _setStatusMessage(result.Message);
-            _refreshShellStatus();
+            return result;
         }
 
         private void ToggleMelsecWriteLock()
@@ -3240,7 +3323,7 @@ namespace Drilling.UI.Menu.Menus
             return null;
         }
 
-        private ST_DEVICE_COMMAND_RESULT ExecuteMelsecWrite(ST_MONITOR_MELSEC_ROW row)
+        private ST_DEVICE_COMMAND_RESULT ExecuteMelsecWrite(ST_MONITOR_MELSEC_ROW row, string value)
         {
             try
             {
@@ -3249,8 +3332,6 @@ namespace Drilling.UI.Menu.Menus
                     return new ST_DEVICE_COMMAND_RESULT(false, $"MELSEC WRITE is blocked by ACCESS={row.Access}: {row.Id}");
                 }
 
-                var value = row.WriteValue.Trim();
-                _melsecWriteValues[row.Id] = value;
                 switch (row.DataType)
                 {
                     case "BIT":
@@ -3263,9 +3344,6 @@ namespace Drilling.UI.Menu.Menus
                     case "DOUBLE":
                     case "FLOAT":
                         _interfaceManager.Melsec.WriteDouble(row.Id, double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture));
-                        if (row.Id.StartsWith("IOF_POS_ARRAY_", StringComparison.OrdinalIgnoreCase)
-                            && int.TryParse(row.Id[14..], NumberStyles.None, CultureInfo.InvariantCulture, out _))
-                            _interfaceManager.Melsec.ReadDouble(row.Id); // One requested coordinate; update last-read cache, no array poll.
                         break;
                     case "STRING":
                         _interfaceManager.Melsec.WriteString(row.Id, value);

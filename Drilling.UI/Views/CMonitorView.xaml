@@ -2949,7 +2949,7 @@
                                        Margin="0,0,12,0"
                                        FontSize="14"
                                        FontWeight="Bold" />
-                            <ComboBox Grid.Column="1"
+                            <ComboBox x:Name="MelsecGroupPicker" Grid.Column="1"
                                       ItemsSource="{Binding CurrentScreen.Monitor.MelsecGroups}"
                                       DisplayMemberPath="Name"
                                       SelectedValuePath="Name"
@@ -2961,7 +2961,7 @@
                             <Button Grid.Column="2"
                                     Content="REFRESH"
                                     menu:CButtonCommandBehavior.Command="{Binding CurrentScreen.Monitor.SelectMelsecGroupCommand}"
-                                    CommandParameter="{Binding CurrentScreen.Monitor.SelectedMelsecGroupOption}"
+                                    CommandParameter="{Binding SelectedValue, ElementName=MelsecGroupPicker}"
                                     Style="{StaticResource IoCommandButton}"
                                     Height="32"
                                     Width="118"

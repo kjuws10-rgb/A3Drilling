@@ -135,7 +135,7 @@
         private CManualMofStagePanel? _mofStage;
         private CManualStageMoveOperation? _manualStageMoveOperation;
         public bool IsManualStageMovePending => _manualStageMoveOperation?.CanStop == true;
-        public bool HasActiveOperation => IsManualStageMovePending
+        public bool HasActiveOperation => IsMotionAuxZeroBusy || IsManualStageMovePending
             || _mofRun?.IsBusy == true
             || _powerMeasurePanel?.IsRunning == true
             || _isVisionProtocolBusy
@@ -214,10 +214,10 @@
             _refreshCurrentScreen = refreshCurrentScreen;
             _manager.Interface().ProtocolTrace += OnVisionProtocolTrace;
             _selectFocusedHeadCommand = selectHeadCommand;
-            SelectHeadCommand = new CButtonCommand(ToggleManualHead, parameter => _powerMeasurePanel?.IsRunning != true && _mofRun?.IsBusy != true && selectHeadCommand.CanExecute(parameter));
-            SelectManualHeadsCommand = new CButtonCommand(SelectManualHeads, _ => _powerMeasurePanel?.IsRunning != true && _mofRun?.IsBusy != true && selectHeadCommand.CanExecute(null));
+            SelectHeadCommand = new CButtonCommand(ToggleManualHead, parameter => !IsMotionAuxZeroBusy && _powerMeasurePanel?.IsRunning != true && _mofRun?.IsBusy != true && selectHeadCommand.CanExecute(parameter));
+            SelectManualHeadsCommand = new CButtonCommand(SelectManualHeads, _ => !IsMotionAuxZeroBusy && _powerMeasurePanel?.IsRunning != true && _mofRun?.IsBusy != true && selectHeadCommand.CanExecute(null));
             selectHeadCommand.CanExecuteChanged += (_, _) => SelectManualHeadsCommand.NotifyCanExecuteChanged();
-            SelectManualControlTabCommand = new CButtonCommand(SelectManualControlTab);
+            SelectManualControlTabCommand = new CButtonCommand(SelectManualControlTab, _ => !IsMotionAuxZeroBusy);
             async void SelectSettingCallback(object? parameter)
             {
                 await SelectSetting(parameter);
@@ -381,7 +381,7 @@
             async void DisableControllerMofCallback(object? parameter) => await DisableControllerMof(parameter);
             DisableControllerMofCommand = new CButtonCommand(DisableControllerMofCallback);
             ShowResetSequenceCommand = new CButtonCommand(ShowResetSequenceDialog);
-            SelectManualWorkspaceCommand = new CButtonCommand(SelectManualWorkspace);
+            SelectManualWorkspaceCommand = new CButtonCommand(SelectManualWorkspace, _ => !IsMotionAuxZeroBusy);
             SelectStageAxisCommand = new CButtonCommand(SelectStageAxis);
             StageAbsMoveCommand = new CButtonCommand(StageAbsMove);
             StageRelMoveCommand = new CButtonCommand(StageRelMove);
@@ -1298,6 +1298,11 @@
         private bool TryBlockManualAutomationCommand(string commandName)
         {
             var recovery = commandName.Contains("STOP", StringComparison.OrdinalIgnoreCase) || commandName.EndsWith("OFF", StringComparison.OrdinalIgnoreCase) || commandName.Contains("DISABLE", StringComparison.OrdinalIgnoreCase) || commandName.Contains("FAULT_CLEAR", StringComparison.OrdinalIgnoreCase) || commandName.EndsWith("_RESET", StringComparison.OrdinalIgnoreCase);
+            if (!recovery && IsMotionAuxZeroBusy)
+            {
+                ShowManualWarning("AUX ZERO SET 완료 후 실행해 주세요.");
+                return true;
+            }
             if (!recovery && !CheckOperationAlarm(commandName))
                 return true;
             // The move delegate checks this guard after claiming its own pending state.
@@ -1749,6 +1754,7 @@
             }
 
             MotionPanel.RefreshHeads(ManualControllerHeads);
+            RefreshMotionAux();
             RefreshManualHomeSpeedTargets();
             RefreshManualScanAssignments();
             RefreshPowerMeasurePanel();
@@ -3626,6 +3632,7 @@
 
         internal async Task StopAllManualMotion()
         {
+            _motionAuxZeroRun?.Cancel();
             _manualMotionScriptCancellation?.Cancel();
             try
             {
@@ -6250,6 +6257,7 @@
             if (tab is not ("CONTROLLER" or "MOTION" or "SCAN" or "POWERMEASURE" or "MOF") || tab == _manualControlTab)
                 return;
             _manualControlTab = tab;
+            RefreshMotionAux();
             if (tab != "MOTION")
                 _ = StopMotionJog();
             if (!IsManualStageReviewTab)
@@ -6375,6 +6383,7 @@
         private void RefreshPowerMeasurePanel() => _powerMeasurePanel?.UpdateHeads(SelectedManualHeadNos);
         public override async Task StopForHeavyAlarm()
         {
+            _motionAuxZeroRun?.Cancel();
             // Stop only this menu's operations. Stage-owned MOF Y travel remains Stage-owned.
             var stageOwned = _manager.Station().StageRequests.IsRunning || _manager.Station().StageRequests.NeedsCleanup || _manager.Station().ManualMofStatus is { IsRunning: true } or { RequiresStop: true };
             _manualMotionScriptCancellation?.Cancel();
@@ -7941,6 +7950,22 @@
         public string XCurrentPosition => FormatCurrentPosition(XAxis);
         public string YCurrentPosition => FormatCurrentPosition(YAxis);
         public string ZCurrentPosition => FormatCurrentPosition(ZAxis);
+        public string MotionAuxAxis { get; private set; } = "-";
+        public string MotionAuxFeedback { get; private set; } = "-";
+
+        internal void SetMotionAux(string axis, string value)
+        {
+            // @상태 [수동모션] AUX 갱신 - 누르는 중인 버튼과 행을 유지하고 변경된 표시값만 알린다.
+            if (MotionAuxAxis != axis)
+            {
+                MotionAuxAxis = axis;
+                PropertyChanged?.Invoke(this, new(nameof(MotionAuxAxis)));
+            }
+            if (MotionAuxFeedback == value)
+                return;
+            MotionAuxFeedback = value;
+            PropertyChanged?.Invoke(this, new(nameof(MotionAuxFeedback)));
+        }
 
         private static string FormatCurrentPosition(ST_MANUAL_SCANNER_AXIS? axis) => axis is null ? "-" : axis.IsControlEnabled ? axis.CurrentPosition : "NOT USE";
         public ST_MANUAL_DIO_TARGET? DioTarget { get; private set; }

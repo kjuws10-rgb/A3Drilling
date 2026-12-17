@@ -922,7 +922,8 @@
                             <TextBlock Text="CURRENT POSITION" Style="{StaticResource PanelTitle}" />
                             <Grid Height="30" Background="{DynamicResource GridBackgroundBrush}">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="150" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="108" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="1.2*" /><ColumnDefinition Width="154" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Text="HEAD" Margin="12,0" VerticalAlignment="Center" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" />
                                 <TextBlock Grid.Column="1" Text="X NAME" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" />
@@ -931,6 +932,15 @@
                                 <TextBlock Grid.Column="4" Text="CUR(mm)" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" />
                                 <TextBlock Grid.Column="5" Text="Z NAME" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" />
                                 <TextBlock Grid.Column="6" Text="CUR(mm)" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <TextBlock Grid.Column="7" Text="AUX" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <Grid Grid.Column="8" Margin="4,2">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="64" /></Grid.ColumnDefinitions>
+                                    <TextBlock Text="ZERO SET" FontSize="13" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                    <Button x:Name="MotionAuxZeroAllButton" Grid.Column="1" Content="ALL" Style="{StaticResource ManualCommandButton}"
+                                            Background="{DynamicResource ButtonSuccessBrush}" BorderBrush="{DynamicResource ButtonSuccessBorderBrush}"
+                                            ToolTip="표에 표시된 모든 HEAD의 AUX 피드백을 0으로 설정합니다."
+                                            Command="{Binding CurrentScreen.Manual.MotionAuxZeroCommand}" CommandParameter="ALL" />
+                                </Grid>
                             </Grid>
                             <ListBox x:Name="MotionHeadTable" ItemsSource="{Binding CurrentScreen.Manual.ManualControllerHeads}"
                                      SelectedItem="{Binding CurrentScreen.Manual.MotionPanel.SelectedHead, Mode=TwoWay}"
@@ -956,7 +966,8 @@
                                                     </Style>
                                                 </Grid.Resources>
                                                 <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="150" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="108" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="1.2*" /><ColumnDefinition Width="154" />
                                                 </Grid.ColumnDefinitions>
                                                 <TextBlock Text="{Binding HeadName}" HorizontalAlignment="Left" Margin="12,0" Foreground="{DynamicResource AccentTextBrush}" />
                                                 <TextBlock Grid.Column="1" Text="{Binding XAxis.AxisReference, TargetNullValue=-, FallbackValue=-}" ToolTip="{Binding XAxis.Detail}" FontSize="13" TextTrimming="CharacterEllipsis" />
@@ -965,6 +976,10 @@
                                                 <TextBlock Grid.Column="4" Text="{Binding YCurrentPosition}" ToolTip="{Binding YAxis.Detail}" />
                                                 <TextBlock Grid.Column="5" Text="{Binding ZAxis.AxisReference, TargetNullValue=-, FallbackValue=-}" ToolTip="{Binding ZAxis.Detail}" FontSize="13" TextTrimming="CharacterEllipsis" />
                                                 <TextBlock Grid.Column="6" Text="{Binding ZCurrentPosition}" ToolTip="{Binding ZAxis.Detail}" />
+                                                <TextBlock Grid.Column="7" Text="{Binding MotionAuxFeedback}" ToolTip="{Binding MotionAuxAxis}" TextTrimming="CharacterEllipsis" />
+                                                <Button x:Name="MotionAuxZeroButton" Grid.Column="8" Content="ZERO SET" Margin="4,1" FontSize="13"
+                                                        Style="{StaticResource ManualCommandButton}" CommandParameter="{Binding}"
+                                                        Command="{Binding DataContext.CurrentScreen.Manual.MotionAuxZeroCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" />
                                             </Grid>
                                         </Border>
                                     </DataTemplate>

@@ -1157,7 +1157,14 @@
             StatusSnapshots.InvalidateAuxiliaryFeedback(axis, controller);
         }
 
-        public Task ZeroMofFeedbackIfNeeded(IEnumerable<ST_MOF_ZERO_TARGET> targets, CancellationToken token = default) => new CMofZeroOperation(target => StatusSnapshots.GetAuxiliaryFeedback(target.Axis, target.Controller), (target, ct) => SetAuxiliaryFeedbackZero(target.Axis, target.Task, target.Controller, ct)).Execute(targets, token);
+        public Task ZeroMofFeedbackIfNeeded(IEnumerable<ST_MOF_ZERO_TARGET> targets, CancellationToken token = default)
+            => ZeroMofFeedbackIfNeeded(targets, token, null);
+
+        public Task ZeroMofFeedbackIfNeeded(IEnumerable<ST_MOF_ZERO_TARGET> targets, CancellationToken token,
+            IProgress<ST_MOF_ZERO_PROGRESS>? progress) =>
+            new CMofZeroOperation(target => StatusSnapshots.GetAuxiliaryFeedback(target.Axis, target.Controller),
+                (target, ct) => SetAuxiliaryFeedbackZero(target.Axis, target.Task, target.Controller, ct))
+            { Progress = progress }.Execute(targets, token);
 #endregion
 #region ConfiguredHomeSpeed
         /// <summary>Reads saved HomeSpeed values, which may differ from the active values until controller reset.</summary>
@@ -1469,9 +1476,14 @@
 
     public sealed record ST_AUXILIARY_FEEDBACK(double Position);
     public sealed record ST_MOF_ZERO_TARGET(int Controller, int Task, string Axis);
+    public enum EN_MOF_ZERO_PHASE { Reading, Setting, Verifying, Verified }
+    public sealed record ST_MOF_ZERO_PROGRESS(ST_MOF_ZERO_TARGET Target, int Completed, int Total, EN_MOF_ZERO_PHASE Phase);
+
     /// <summary>Uses the shared acquisition cache; zero axes are never sent a write command.</summary>
     public sealed class CMofZeroOperation(Func<ST_MOF_ZERO_TARGET, ST_AUTOMATION_STATUS_SNAPSHOT<ST_AUXILIARY_FEEDBACK>> read, Func<ST_MOF_ZERO_TARGET, CancellationToken, Task> zero)
     {
+        public IProgress<ST_MOF_ZERO_PROGRESS>? Progress { get; init; }
+
         public async Task Execute(IEnumerable<ST_MOF_ZERO_TARGET> targets, CancellationToken token = default)
         {
             token.ThrowIfCancellationRequested();
@@ -1485,6 +1497,7 @@
                 read(target);
             }
 
+            var completed = 0;
             foreach (var target in preparedTargets)
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -1492,23 +1505,30 @@
                 var phase = "새 보조 피드백 수집";
                 try
                 {
+                    Progress?.Report(new(target, completed, preparedTargets.Length, EN_MOF_ZERO_PHASE.Reading));
                     var before = await WaitForValue(target, preparationStarted, timeout.Token).ConfigureAwait(false);
-                    if (before.Value!.Position == 0)
-                        continue;
-                    phase = "ZERO_AUX 명령";
-                    timeout.Token.ThrowIfCancellationRequested();
-                    await zero(target, timeout.Token).ConfigureAwait(false);
-                    var commandCompleted = Stopwatch.GetTimestamp();
-                    phase = "ZERO_AUX 이후 새 0점 피드백 확인";
-                    // The command invalidates the cache generation. Also require a collection
-                    // started after its acknowledgement, not an earlier cached or in-flight read.
-                    while (true)
+                    if (before.Value!.Position != 0)
                     {
-                        var after = await WaitForValue(target, commandCompleted, timeout.Token).ConfigureAwait(false);
-                        if (after.Version > before.Version && after.Value!.Position == 0)
-                            break;
-                        await Task.Delay(50, timeout.Token).ConfigureAwait(false);
+                        phase = "ZERO_AUX 명령";
+                        timeout.Token.ThrowIfCancellationRequested();
+                        Progress?.Report(new(target, completed, preparedTargets.Length, EN_MOF_ZERO_PHASE.Setting));
+                        await zero(target, timeout.Token).ConfigureAwait(false);
+                        var commandCompleted = Stopwatch.GetTimestamp();
+                        phase = "ZERO_AUX 이후 새 0점 피드백 확인";
+                        Progress?.Report(new(target, completed, preparedTargets.Length, EN_MOF_ZERO_PHASE.Verifying));
+                        // Only a new collection started after acknowledgement may confirm the zero.
+                        while (true)
+                        {
+                            var after = await WaitForValue(target, commandCompleted, timeout.Token).ConfigureAwait(false);
+                            if (after.Version > before.Version && after.Value!.Position == 0)
+                                break;
+                            await Task.Delay(50, timeout.Token).ConfigureAwait(false);
+                        }
                     }
+
+                    // @상태 [보조 엔코더] 완료 집계 - 명령 송신이 아니라 새 피드백에서 0을 확인한 축만 집계한다.
+                    completed++;
+                    Progress?.Report(new(target, completed, preparedTargets.Length, EN_MOF_ZERO_PHASE.Verified));
                 }
                 catch (OperationCanceledException error)when (timeout.IsCancellationRequested && !token.IsCancellationRequested)
                 {

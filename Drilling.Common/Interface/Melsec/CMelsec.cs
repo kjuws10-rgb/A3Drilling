@@ -52,6 +52,7 @@ namespace Drilling.Common.Interface
         private readonly Dictionary<string, PollBlock> _pollBlockById = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<int, DateTimeOffset> _pollDeviceBackoff = new();
         private List<PollBlock> _pollBlocks = [];
+        private List<PollBlock> _monitorBlocks = [];
         private readonly Queue<PollBlock> _requestedPollBlocks = new();
         private readonly HashSet<PollBlock> _requestedPollBlockSet = new();
         private bool _serveRequestedPoll = true;
@@ -2440,7 +2441,7 @@ namespace Drilling.Common.Interface
             lock (_pollLock)
             {
                 _pollDeviceBackoff.Remove(deviceNo);
-                foreach (var block in _pollBlocks.Where(block => block.DeviceNo == deviceNo))
+                foreach (var block in _pollBlocks.Concat(_monitorBlocks).Where(block => block.DeviceNo == deviceNo))
                 {
                     block.NextReadAt = DateTimeOffset.MinValue;
                     SetBlockState(block, EN_MELSEC_CACHE_STATE.Offline, "MELSEC interface settings changed.");
@@ -2624,10 +2625,23 @@ namespace Drilling.Common.Interface
             if (IsOnDemandValueId(key) && GetMapData(key).PollMs == 0)
             {
                 var data = GetMapData(key);
-                await Task.Run(() => data.DataType is EN_MELSEC_DATA_TYPE.Word or EN_MELSEC_DATA_TYPE.DWord
-                    ? ReadWordNoLog(key, cancellationToken) : ReadDouble(key, cancellationToken), cancellationToken).ConfigureAwait(false);
+                var before = GetCachedValue(key);
+                try
+                {
+                    await Task.Run(() => data.DataType is EN_MELSEC_DATA_TYPE.Word or EN_MELSEC_DATA_TYPE.DWord
+                        ? ReadWordNoLog(key, cancellationToken) : ReadDouble(key, cancellationToken), cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // @보호 [MELSEC] 단발 재조회 실패 - 이전 값은 무효화하고 그 사이 들어온 새 수신값은 보존한다.
+                    lock (_pollLock)
+                        if (_cachedValues.TryGetValue(key, out var current) && ReferenceEquals(current, before))
+                            _cachedValues[key] = current with { Value = null, State = EN_MELSEC_CACHE_STATE.Error, ErrorMessage = ex.Message };
+                    throw;
+                }
                 lock (_pollLock)
-                    return _cachedValues[key];
+                    return _cachedValues.TryGetValue(key, out var refreshed) && refreshed.IsValid ? refreshed
+                        : throw new IOException($"MELSEC feedback is unavailable: {id}.");
             }
             PollBlock block;
             long previousAttempt;
@@ -2699,6 +2713,7 @@ namespace Drilling.Common.Interface
             var sortedMap = Array.AsReadOnly(map.Values.OrderBy(row => row.Group, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(row => row.DeviceNo).ThenBy(row => row.Id, StringComparer.OrdinalIgnoreCase).ToArray());
             var items = new List<PollItem>();
+            var onDemand = new List<PollItem>();
             var entries = new Dictionary<string, ST_MELSEC_CACHED_VALUE>(StringComparer.OrdinalIgnoreCase);
             foreach (var row in map.Values.Where(row => row.Use && row.Access != EN_MELSEC_ACCESS.Write))
             {
@@ -2706,11 +2721,6 @@ namespace Drilling.Common.Interface
                 try
                 {
                     ValidateMapData(row);
-                    if (IsOnDemandValueId(id) && row.PollMs == 0)
-                    {
-                        entries[id] = new(id, null, EN_MELSEC_CACHE_STATE.Pending, null, 0, "Read on demand: waiting for an explicit read.");
-                        continue;
-                    }
                     var count = row.DataType switch
                     {
                         EN_MELSEC_DATA_TYPE.Bit or EN_MELSEC_DATA_TYPE.Word => 1,
@@ -2723,7 +2733,15 @@ namespace Drilling.Common.Interface
                         throw new InvalidDataException($"MELSEC polling length is invalid: {row.Id}, {count} words.");
                     var address = ParseAddress(row.Address);
                     _ = checked(address.Number + count - 1);
-                    items.Add(new PollItem(row, address, count, row.PollMs > 0 ? row.PollMs : DefaultPollingIntervalMs));
+                    var item = new PollItem(row, address, count, row.PollMs > 0 ? row.PollMs : DefaultPollingIntervalMs);
+                    if (IsOnDemandValueId(id) && row.PollMs == 0)
+                    {
+                        entries[id] = new(id, null, EN_MELSEC_CACHE_STATE.Pending, null, 0, "Read on demand: waiting for an explicit read.");
+                        if (!IsSimulationOnlyRoute(row))
+                            onDemand.Add(item);
+                        continue;
+                    }
+                    items.Add(item);
                     entries[id] = new(id, null, EN_MELSEC_CACHE_STATE.Pending, null, 0, "Waiting for MELSEC feedback.");
                 }
                 catch (Exception exception)when (exception is FormatException or InvalidDataException or InvalidOperationException or NotSupportedException or OverflowException)
@@ -2732,34 +2750,8 @@ namespace Drilling.Common.Interface
                 }
             }
 
-            var blocks = new List<PollBlock>();
-            foreach (var group in items.GroupBy(item => (item.Data.DeviceNo, item.Address.Device)))
-            {
-                PollBlock? current = null;
-                foreach (var item in group.OrderBy(item => item.Address.Number).ThenBy(item => item.WordCount))
-                {
-                    var end = checked(item.Address.Number + item.WordCount - 1);
-                    // Word addresses advance by one word. Do not assume that address
-                    // arithmetic for native bit devices (B/X/Y etc.) has that meaning.
-                    var wordAddressed = item.Address.Device is "W" or "SW" or "D" or "SD" or "R" or "ZR";
-                    var overlaps = current != null && item.Address.Number <= current.End;
-                    var adjacent = current != null && (long)item.Address.Number == (long)current.End + 1 && item.IntervalMs == current.IntervalMs;
-                    var canMerge = current != null && (wordAddressed ? overlaps || adjacent : item.Address.Number == current.Start && item.WordCount == current.WordCount) && (long)Math.Max(end, current.End) - current.Start + 1 <= MelsecNetMaximumTransferBytes / sizeof(short);
-                    if (!canMerge)
-                    {
-                        current = new PollBlock(item);
-                        blocks.Add(current);
-                    }
-                    else
-                    {
-                        current!.Items.Add(item);
-                        current.IsControl |= IsControlPollItem(item);
-                        current.End = Math.Max(current.End, end);
-                        current.IntervalMs = Math.Min(current.IntervalMs, item.IntervalMs);
-                    }
-                }
-            }
-
+            var blocks = BuildPollBlocks(items, monitorOnly: false);
+            var monitorBlocks = BuildPollBlocks(onDemand, monitorOnly: true);
             lock (_pollLock)
             {
                 lock (_mapLock)
@@ -2769,6 +2761,7 @@ namespace Drilling.Common.Interface
                 }
                 _pollGeneration++;
                 _pollBlocks = blocks;
+                _monitorBlocks = monitorBlocks;
                 _requestedPollBlocks.Clear();
                 _requestedPollBlockSet.Clear();
                 _serveRequestedPoll = true;
@@ -2786,6 +2779,104 @@ namespace Drilling.Common.Interface
                         _pollBlockById[NormalizeId(item.Data.Id)] = block;
                 lock (_readStateLock)
                     _readSnapshots.Clear();
+            }
+        }
+
+        private static List<PollBlock> BuildPollBlocks(List<PollItem> items, bool monitorOnly)
+        {
+            var blocks = new List<PollBlock>();
+            foreach (var group in items.GroupBy(item => (item.Data.DeviceNo, item.Address.Device, ReadOnly: monitorOnly && item.Data.Access == EN_MELSEC_ACCESS.Read)))
+            {
+                PollBlock? current = null;
+                foreach (var item in group.OrderBy(item => item.Address.Number).ThenBy(item => item.WordCount))
+                {
+                    var end = checked(item.Address.Number + item.WordCount - 1);
+                    // Word addresses advance by one word. Do not assume that address
+                    // arithmetic for native bit devices (B/X/Y etc.) has that meaning.
+                    var wordAddressed = item.Address.Device is "W" or "SW" or "D" or "SD" or "R" or "ZR";
+                    var overlaps = current != null && item.Address.Number <= current.End;
+                    var adjacent = current != null && (long)item.Address.Number == (long)current.End + 1 && item.IntervalMs == current.IntervalMs;
+                    var canMerge = current != null && (wordAddressed ? overlaps || adjacent : item.Address.Number == current.Start && item.WordCount == current.WordCount) && (long)Math.Max(end, current.End) - current.Start + 1 <= MelsecNetMaximumTransferBytes / sizeof(short);
+                    if (!canMerge)
+                    {
+                        current = new PollBlock(item, monitorOnly);
+                        blocks.Add(current);
+                    }
+                    else
+                    {
+                        current!.Items.Add(item);
+                        current.IsControl |= IsControlPollItem(item);
+                        current.End = Math.Max(current.End, end);
+                        current.IntervalMs = Math.Min(current.IntervalMs, item.IntervalMs);
+                    }
+                }
+            }
+            return blocks;
+        }
+
+        // @통신 [MELSEC] 화면 조회 - 제어용 폴링 주기는 그대로 두고 단발 항목만 연속 주소 단위로 추가 요청한다.
+        public async Task RefreshMonitorAsync(bool full, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!_acceptRequests || !IsRunning)
+                throw new InvalidOperationException("MELSEC communication is not running.");
+
+            var targets = new List<(PollBlock Block, long Attempt)>();
+            int generation;
+            lock (_pollLock)
+            {
+                generation = _pollGeneration;
+                if (full)
+                {
+                    foreach (var block in _pollBlocks)
+                    {
+                        block.NextReadAt = DateTimeOffset.MinValue;
+                        targets.Add((block, block.AttemptNo));
+                    }
+                }
+                foreach (var block in _monitorBlocks)
+                {
+                    if (!full && block.Items[0].Data.Access == EN_MELSEC_ACCESS.Read)
+                        continue;
+                    block.MonitorRequest = token;
+                    targets.Add((block, block.AttemptNo));
+                }
+            }
+
+            var elapsed = Stopwatch.StartNew();
+            try
+            {
+                while (true)
+                {
+                    token.ThrowIfCancellationRequested();
+                    lock (_pollLock)
+                    {
+                        if (!_acceptRequests || generation != _pollGeneration)
+                            throw new InvalidOperationException("MELSEC communication stopped or the map changed.");
+                        if (targets.All(t => t.Block.AttemptNo > t.Attempt))
+                        {
+                            if (targets.Any(t => t.Block.LastAttemptFailed))
+                                throw new IOException("일부 MELSEC 주소를 읽지 못했습니다.");
+                            return;
+                        }
+                        if (elapsed.ElapsedMilliseconds >= DefaultWriteTimeoutMs)
+                        {
+                            const string message = "MELSEC 현재값 조회 시간이 초과되었습니다.";
+                            foreach (var (block, attempt) in targets)
+                                if (block.MonitorOnly && block.AttemptNo == attempt)
+                                    SetBlockState(block, EN_MELSEC_CACHE_STATE.Stale, message);
+                            throw new TimeoutException(message);
+                        }
+                    }
+                    await Task.Delay(20, token).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                lock (_pollLock)
+                    foreach (var (block, _) in targets)
+                        if (block.MonitorRequest == token)
+                            block.MonitorRequest = null;
             }
         }
 
@@ -2819,7 +2910,7 @@ namespace Drilling.Common.Interface
         {
             lock (_pollLock)
             {
-                foreach (var block in _pollBlocks)
+                foreach (var block in _pollBlocks.Concat(_monitorBlocks))
                     SetBlockState(block, state, message);
             }
         }
@@ -2850,9 +2941,11 @@ namespace Drilling.Common.Interface
         private void SetItemState(PollItem item, EN_MELSEC_CACHE_STATE state, string message)
         {
             var id = NormalizeId(item.Data.Id);
+            if (!_cachedValues.TryGetValue(id, out var previous) ||
+                (previous.State == state && previous.ErrorMessage == message && previous.Value is null))
+                return;
             QueuePollQualityLog(item, state, message);
-            if (_cachedValues.TryGetValue(id, out var previous))
-                _cachedValues[id] = previous with { Value = null, State = state, ErrorMessage = message };
+            _cachedValues[id] = previous with { Value = null, State = state, ErrorMessage = message };
         }
 
         // Caller holds _pollLock. Explicit callers share one request per block.
@@ -2937,6 +3030,18 @@ namespace Drilling.Common.Interface
                     foreach (var block in _pollBlocks)
                         if (PollDue(block, now) && (selected is null || block.NextReadAt < selected.NextReadAt))
                             selected = block;
+                // @성능 [MELSEC] 추가 조회 - 제어 및 일반 폴링이 비었을 때만 한 블록씩 읽는다.
+                if (selected is null)
+                {
+                    foreach (var block in _monitorBlocks)
+                    {
+                        if (block.MonitorRequest is not { IsCancellationRequested: false } || !PollDue(block, now))
+                            continue;
+                        block.MonitorRequest = null;
+                        selected = block;
+                        break;
+                    }
+                }
                 if (selected is not null)
                 {
                     selected.IsReading = true;
@@ -2986,12 +3091,14 @@ namespace Drilling.Common.Interface
                             ? WithCacheFreshness(id, previous, updatedAt).State : EN_MELSEC_CACHE_STATE.Pending;
                         QueuePollReadLog(pair.Item, words, selected.Start, previousQuality, updatedAt);
                         _cachedValues[id] = new(id, pair.Value, EN_MELSEC_CACHE_STATE.Valid, updatedAt, cycle, "");
-                        SaveReadSnapshot(id, pair.Value);
+                        if (!selected.MonitorOnly)
+                            SaveReadSnapshot(id, pair.Value);
                     }
 
                     selected.AttemptNo++;
+                    selected.LastAttemptFailed = false;
                     selected.LastReadAt = updatedAt;
-                    selected.NextReadAt = updatedAt.AddMilliseconds(selected.IntervalMs);
+                    selected.NextReadAt = selected.MonitorOnly ? DateTimeOffset.MinValue : updatedAt.AddMilliseconds(selected.IntervalMs);
                     _pollDeviceBackoff.Remove(selected.DeviceNo);
                 }
             }
@@ -3014,10 +3121,17 @@ namespace Drilling.Common.Interface
                 if (generation != _pollGeneration || !_acceptRequests)
                     return;
                 block.AttemptNo++;
+                block.LastAttemptFailed = true;
+                if (block.MonitorOnly)
+                {
+                    // @보호 [MELSEC] 조회 실패 - 추가 표시 주소의 오류를 장치 전체의 제어 신호에 전파하지 않는다.
+                    SetBlockState(block, state, message);
+                    return;
+                }
                 var retryAt = DateTimeOffset.UtcNow.AddMilliseconds(PollingFailureBackoffMs);
                 block.NextReadAt = retryAt;
                 _pollDeviceBackoff[block.DeviceNo] = retryAt;
-                foreach (var affected in _pollBlocks.Where(candidate => candidate.DeviceNo == block.DeviceNo))
+                foreach (var affected in _pollBlocks.Concat(_monitorBlocks).Where(candidate => candidate.DeviceNo == block.DeviceNo))
                     SetBlockState(affected, state, message);
             }
         }
@@ -3058,8 +3172,11 @@ namespace Drilling.Common.Interface
             || item.Data.Id.StartsWith("MOTOR_CAMERA_", StringComparison.OrdinalIgnoreCase)
             || item.Data.Id.Equals(StageAlignBusyWordId, StringComparison.OrdinalIgnoreCase)
             || item.Data.Id.Equals(StageProtectWindowCompleteId, StringComparison.OrdinalIgnoreCase);
-        private sealed class PollBlock(PollItem first)
+        private sealed class PollBlock(PollItem first, bool monitorOnly)
         {
+            public bool MonitorOnly { get; } = monitorOnly;
+            public CancellationToken? MonitorRequest { get; set; }
+            public bool LastAttemptFailed { get; set; }
             public List<PollItem> Items { get; } = [first];
             public int DeviceNo => Items[0].Data.DeviceNo;
             public ST_MELSEC_ADDRESS Address => first.Address with

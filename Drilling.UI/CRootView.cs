@@ -293,6 +293,8 @@ namespace Drilling.UI
             {
                 _screenBuildCts.Cancel();
             }
+            if (_menus.TryGetValue(EN_MENU.Monitor, out var menu) && menu is CMenuMonitor monitor)
+                monitor.SetPollingActive(false);
             _protectWindowNotice?.Dispose();
             _stageSimulationDialog?.Close();
             _alarmPopup?.Close();
@@ -891,8 +893,13 @@ namespace Drilling.UI
                 warn("작업 진행 중", "Manual Inspection 동작/보정 저장을 완료하거나 STOP 정리가 끝난 후 전환하세요.");
                 return false;
             }
-            var manualMovePending = _menus.TryGetValue(EN_MENU.Manual, out var menu)
-                && menu is CMenuManual manual && manual.IsManualStageMovePending;
+            _menus.TryGetValue(EN_MENU.Manual, out var menu);
+            if (menu is CMenuManual { IsMotionAuxZeroBusy: true })
+            {
+                warn(operation == "AUTO" ? "AUTO 전환 불가" : "공정 시작 불가", "AUX ZERO SET 완료 후 실행해 주세요.");
+                return false;
+            }
+            var manualMovePending = menu is CMenuManual { IsManualStageMovePending: true };
             if (!manualMovePending && !_interfaceManager.StageReviewSequences.IsActive)
                 return true;
             StatusMessage = $"{operation} blocked while Stage/Review motion or cleanup is active.";
@@ -2809,7 +2816,10 @@ namespace Drilling.UI
                 menu.OperationAllowed = CheckHeavyAlarmForOperation;
             reviewMenu.OperationAllowed = CheckHeavyAlarmForOperation;
             var mainStatus = menus.OfType<CMenuMain>().Single();
-            menus.OfType<CMenuManual>().Single().ConfigureAutomationStatusReader(mainStatus.ReadAutomationControllerStatusSnapshot);
+            var manual = menus.OfType<CMenuManual>().Single();
+            manual.ConfigureAutomationStatusReader(mainStatus.ReadAutomationControllerStatusSnapshot);
+            manual.MotionAuxZeroAllowed = () => _operationMode == EN_SYSTEM_MODE.Manual && !_pmLockStatus.IsLocked
+                && !TryGetManualOperationBlocker(out _);
             return menus.ToDictionary(SelectMenu);
         }
 
