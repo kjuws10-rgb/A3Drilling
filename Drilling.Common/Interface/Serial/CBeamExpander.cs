@@ -17,6 +17,7 @@ internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT
     private const int AxisSettleTimeoutMs = 30000;
     private const double AxisSettleTolerance = 1;
     private const string MoveTimeoutPrefix = "ERR:BET_MOVE_TIMEOUT:";
+    private const string AckTimeoutPrefix = "ERR:BET_ACK_TIMEOUT:";
     private const int ResponseQuietTimeoutMs = 50;
     private const int ResponsePollIntervalMs = 5;
     private const int MaxResponseLength = 128;
@@ -184,8 +185,11 @@ internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT
         var text = function.Trim().ToUpperInvariant();
         if (text is "#I:" or "#I:!" or "#0:" or "#0:!")
         {
-            SendAndWaitAck(text, token);
-            return "OK";
+            if (SendAndWaitAck(text, token, requireStandaloneAck: true))
+                return "OK";
+
+            var name = text[1] == 'I' ? "INIT" : "RESET";
+            return $"{AckTimeoutPrefix}{name} timeout={CommandAckTimeoutMs} ms";
         }
 
         if (text.StartsWith("#1:", StringComparison.Ordinal) || text.StartsWith("#2:", StringComparison.Ordinal))
@@ -248,20 +252,34 @@ internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT
         return FormattableString.Invariant($"{MoveTimeoutPrefix}{axis} target={target}, last={actual}, tolerance=±{AxisSettleTolerance} step, timeout={AxisSettleTimeoutMs} ms");
     }
 
-    private void SendAndWaitAck(string command, CancellationToken token)
+    private bool SendAndWaitAck(string command, CancellationToken token, bool requireStandaloneAck = false)
     {
         token.ThrowIfCancellationRequested();
         SerialPort!.DiscardInBuffer();
         SerialPort.DiscardOutBuffer();
         SerialPort.Write(NormalizeAckWriteCommand(command));
         var expiresAt = Environment.TickCount64 + CommandAckTimeoutMs;
+        var hasPayload = false;
         while (Environment.TickCount64 < expiresAt)
         {
             token.ThrowIfCancellationRequested();
-            if (SerialPort.BytesToRead > 0 && SerialPort.ReadExisting().Contains('!'))
-                return;
+            if (SerialPort.BytesToRead > 0)
+            {
+                // INIT and RESET expect a lone '!'. A position reply can end in '!' across separate reads.
+                foreach (var ch in SerialPort.ReadExisting())
+                {
+                    if (ch == '!' && (!requireStandaloneAck || !hasPayload))
+                        return true;
+                    if (ch is '\r' or '\n' or '!')
+                        hasPayload = false;
+                    else if (!char.IsWhiteSpace(ch))
+                        hasPayload = true;
+                }
+            }
             WaitUntilNextPoll(expiresAt, ResponsePollIntervalMs, token);
         }
+        token.ThrowIfCancellationRequested();
+        return false;
     }
 
     private string SendPolling(string command, CancellationToken token)
@@ -385,7 +403,8 @@ internal sealed class CBeamExpander(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT
 
     private static EN_BET_ERROR ReadError(string response)
     {
-        if (response.StartsWith(MoveTimeoutPrefix, StringComparison.Ordinal))
+        if (response.StartsWith(MoveTimeoutPrefix, StringComparison.Ordinal) ||
+            response.StartsWith(AckTimeoutPrefix, StringComparison.Ordinal))
             return EN_BET_ERROR.Timeout;
         var value = response.StartsWith("ERR:", StringComparison.OrdinalIgnoreCase) ? response[4..] : "";
         if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var code))

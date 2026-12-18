@@ -252,18 +252,7 @@
             await OpticSnapshots.StopAsync();
             foreach (var device in _devices.Values)
             {
-                var beforeState = device.ConnectionState;
-                device.SuppressAutoReconnect();
-                if (device.Data.Device == EN_EQP_MODULE.Melsec)
-                {
-                    DisconnectMelsecDevice(device, cancellationToken);
-                }
-                else
-                {
-                    await device.Disconnect(cancellationToken);
-                }
-
-                WriteConnectionLog("DISCONNECT", device, beforeState);
+                await DisconnectDevice(device, cancellationToken);
             }
 
             _melsec.DeInitialize();
@@ -659,7 +648,9 @@
         private async Task DisconnectDevice(CInterfaceDevice device, CancellationToken cancellationToken)
         {
             var beforeState = device.ConnectionState;
-            device.SuppressAutoReconnect();
+            // XPS commits its reconnect policy only after checking cancellation in Disconnect.
+            if (device.Data.InterfaceType != EN_INTERFACE_TYPE.XpsNet)
+                device.SuppressAutoReconnect();
             if (device.Data.Device == EN_EQP_MODULE.Melsec)
             {
                 DisconnectMelsecDevice(device, cancellationToken);
@@ -802,6 +793,12 @@
                 return;
             }
 
+            if (device.Data.Device == EN_EQP_MODULE.TalonLaser && !device.IsSimulation
+                && !command.StartsWith('?') && response == "OK")
+            {
+                sentCommand = logText ?? command;
+                loggedResponse = "TX ONLY";
+            }
             _logManager.WriteInterfaceCommand(device.Data.Device, device.Data.NickName, sentCommand, loggedResponse, FormatConnectionState(status.ConnectionState));
         }
 
@@ -988,8 +985,8 @@
 
             if (IsInterfaceSimulation(interfaceData))
             {
-                var status = CTalonLaser.Apply(command, parameter, "", GetTalonStatus(number), simulation: true);
-                SetTalonStatus(number, status);
+                var simulated = CTalonLaser.Apply(command, parameter, "", GetTalonStatus(number), simulation: true);
+                SetTalonStatus(number, simulated);
                 if (!suppressCommandLog)
                 {
                     WriteTalonCommandLog(interfaceData, commandText, "SIMULATION OK");
@@ -998,45 +995,70 @@
                 return new ST_DEVICE_COMMAND_RESULT(true, $"SIM:TALON:{number}:{command}:OK");
             }
 
-            if (!IsConnect(interfaceData.Device, interfaceData.Number))
+            bool query = CTalonLaser.ExpectsResponse(command);
+            try
             {
-                await AutoReconnectDevice(interfaceData.Device, interfaceData.Number, cancellationToken);
+                var (status, result) = await ExchangeTalon(interfaceData, command, parameter, commandText,
+                    GetTalonStatus(number), cancellationToken, suppressCommandLog).ConfigureAwait(false);
+                if (query)
+                    SetTalonStatus(number, status);
+                else if (!result.IsSuccess)
+                    _talonStatuses.AddOrUpdate(number, status, (_, previous) => previous with { LastError = status.LastError });
+                return result;
+            }
+            finally
+            {
+                // The write may already have left the port when cancellation is observed.
+                if (!query) OpticSnapshots.Invalidate(EN_EQP_MODULE.TalonLaser, number);
+            }
+        }
+
+        private async Task<(ST_TALON_STATUS Status, ST_DEVICE_COMMAND_RESULT Result)> ExchangeTalon(
+            ST_INTERFACE_DATA data, EN_TALON_COMMAND command, double parameter, string text, ST_TALON_STATUS current,
+            CancellationToken token, bool suppressLog)
+        {
+            (ST_TALON_STATUS, ST_DEVICE_COMMAND_RESULT) Fail(EN_TALON_ERROR error, string detail)
+            {
+                if (!suppressLog) WriteTalonErrorLog(data, text, detail);
+                return (current with { LastError = error }, new(false, $"Talon {text}: {detail}"));
             }
 
-            if (!IsConnect(interfaceData.Device, interfaceData.Number))
+            try
             {
-                SetTalonStatus(number, GetTalonStatus(number)with { LastError = EN_TALON_ERROR.Timeout });
-                if (!suppressCommandLog)
-                {
-                    WriteTalonErrorLog(interfaceData, commandText, "OFFLINE");
-                }
+                token.ThrowIfCancellationRequested();
+                if (!IsConnect(data.Device, data.Number))
+                    await AutoReconnectDevice(data.Device, data.Number, token).ConfigureAwait(false);
+                if (!IsConnect(data.Device, data.Number))
+                    return Fail(EN_TALON_ERROR.Timeout, "OFFLINE");
 
-                return new ST_DEVICE_COMMAND_RESULT(false, $"Talon interface is offline: {FormatDeviceName(interfaceData)}");
+                var response = suppressLog
+                    ? await ExecuteFunctionNoLog(data.Device, data.Number, text, token).ConfigureAwait(false)
+                    : await ExecuteFunction(data.Device, data.Number, text, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                bool query = CTalonLaser.ExpectsResponse(command);
+                if (string.IsNullOrWhiteSpace(response))
+                    return Fail(EN_TALON_ERROR.Timeout, query ? "No response" : "Write failed");
+                if (!query)
+                    return response == "OK" ? (current, new(true, $"Talon command sent: {text}"))
+                        : Fail(EN_TALON_ERROR.Error, $"Write failed ({response})");
+
+                var updated = CTalonLaser.Apply(command, parameter, response, current, simulation: false);
+                return updated.LastError == EN_TALON_ERROR.Ok ? (updated, new(true, response))
+                    : Fail(updated.LastError, $"Invalid response ({response})");
             }
-
-            var response = suppressCommandLog ? await ExecuteFunctionNoLog(interfaceData.Device, interfaceData.Number, commandText, cancellationToken) : await ExecuteFunction(interfaceData.Device, interfaceData.Number, commandText, cancellationToken);
-            var expectsResponse = CTalonLaser.ExpectsResponse(command);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (expectsResponse && !CTalonLaser.IsValidResponse(response))
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException or UnauthorizedAccessException)
             {
-                SetTalonStatus(number, GetTalonStatus(number)with { LastError = EN_TALON_ERROR.InvalidResponse });
-                if (!suppressCommandLog)
-                {
-                    WriteTalonErrorLog(interfaceData, commandText, $"INVALID RESPONSE / {response}");
-                }
-
-                return new ST_DEVICE_COMMAND_RESULT(false, $"Talon invalid response. Command={commandText}, Response={response}");
+                token.ThrowIfCancellationRequested();
+                return Fail(ex is TimeoutException ? EN_TALON_ERROR.Timeout : EN_TALON_ERROR.Error, ex.Message);
             }
-
-            var updatedStatus = CTalonLaser.Apply(command, parameter, response, GetTalonStatus(number), simulation: false);
-            SetTalonStatus(number, updatedStatus);
-            return new ST_DEVICE_COMMAND_RESULT(true, expectsResponse ? response : $"Talon command sent: {commandText}");
         }
 
         public ST_TALON_STATUS RefreshTalonLaserStatus(CancellationToken cancellationToken = default)
         {
             var interfaceData = GetTalonInterfaceData();
-            return interfaceData is null ? ST_TALON_STATUS.Empty : RefreshTalonLaserStatus(interfaceData.Number, cancellationToken);
+            return interfaceData is null
+                ? ST_TALON_STATUS.Empty with { LastError = EN_TALON_ERROR.Error, StatusMessage = "Talon interface is not registered." }
+                : RefreshTalonLaserStatus(interfaceData.Number, cancellationToken);
         }
 
         public ST_TALON_STATUS RefreshTalonLaserStatus(int number, CancellationToken cancellationToken = default)
@@ -1048,35 +1070,47 @@
         public async Task<ST_TALON_STATUS> RefreshTalonLaserStatusAsync(int number, CancellationToken cancellationToken, bool suppressCommandLog)
         {
             var interfaceData = GetTalonInterfaceData(number);
+            if (interfaceData is null)
+                return ST_TALON_STATUS.Empty with { LastError = EN_TALON_ERROR.Error, StatusMessage = "Talon interface is not registered." };
             if (IsInterfaceSimulation(interfaceData))
-            {
                 return GetTalonStatus(number);
-            }
 
             EN_TALON_COMMAND[] commands = [
-                EN_TALON_COMMAND.GetDiodeCurrent, 
-                EN_TALON_COMMAND.GetDiodeTemp, 
-                EN_TALON_COMMAND.GetGateOpenClose, 
-                EN_TALON_COMMAND.GetShutterOpenClose, 
-                EN_TALON_COMMAND.GetExtGateEnableDisable, 
-                EN_TALON_COMMAND.GetOutputPower, 
-                EN_TALON_COMMAND.GetTowerTemp, 
-                EN_TALON_COMMAND.GetQsw, 
-                EN_TALON_COMMAND.GetThgSpot, 
-                EN_TALON_COMMAND.GetThgHour, 
-                EN_TALON_COMMAND.RequestStatusString, 
+                EN_TALON_COMMAND.GetLaserOnOff,
+                EN_TALON_COMMAND.GetDiodeCurrent,
+                EN_TALON_COMMAND.GetDiodeTemp,
+                EN_TALON_COMMAND.GetGateOpenClose,
+                EN_TALON_COMMAND.GetShutterOpenClose,
+                EN_TALON_COMMAND.GetExtGateEnableDisable,
+                EN_TALON_COMMAND.GetOutputPower,
+                EN_TALON_COMMAND.GetTowerTemp,
+                EN_TALON_COMMAND.GetQsw,
+                EN_TALON_COMMAND.GetEprf,
+                EN_TALON_COMMAND.GetShg,
+                EN_TALON_COMMAND.GetThgSpot,
+                EN_TALON_COMMAND.GetThgHour,
+                EN_TALON_COMMAND.RequestStatusString,
                 EN_TALON_COMMAND.GetQMode
             ];
+            // Publish one complete sample per head. Never mix new values with a partially failed scan.
+            var previous = GetTalonStatus(number);
+            var sample = previous;
             foreach (var command in commands)
             {
-                var result = await ExecuteTalonLaserCommand(number, command, cancellationToken: cancellationToken, suppressCommandLog: suppressCommandLog).ConfigureAwait(false);
+                var text = CTalonLaser.Build(command, 0);
+                var (status, result) = await ExchangeTalon(interfaceData, command, 0, text, sample,
+                    cancellationToken, suppressCommandLog).ConfigureAwait(false);
                 if (!result.IsSuccess)
                 {
-                    return GetTalonStatus(number);
+                    sample = previous with { LastError = status.LastError, StatusMessage = result.Message };
+                    break;
                 }
+                sample = status;
             }
 
-            return GetTalonStatus(number);
+            cancellationToken.ThrowIfCancellationRequested();
+            SetTalonStatus(number, sample);
+            return sample;
         }
 
         public ST_ATTENUATOR_STATUS GetAttenuatorStatus(CancellationToken cancellationToken = default)
@@ -2100,8 +2134,8 @@
                 return new(null, "OFFLINE", "장치가 연결되지 않았습니다.", default);
             var value = await RefreshTalonLaserStatusAsync(number, token, suppressCommandLog: true).ConfigureAwait(false);
             if (value.LastError != EN_TALON_ERROR.Ok)
-                return new(null, "ERROR", $"LASER 상태 수집 실패: {value.LastError}", default);
-            return new(new(value.LaserOn, value.ShutterOpen, value.GateOpen, value.OutputPower), "OK", "", DateTimeOffset.Now);
+                return new(null, "ERROR", $"LASER 상태 수집 실패: {value.LastError} · {value.StatusMessage}", default);
+            return new(new(value.LaserOn, value.ShutterOpen, value.GateOpen, value.OutputPower) { Talon = value }, "OK", "", DateTimeOffset.Now);
         }
 
         private async Task<ST_SHARED_DEVICE_SNAPSHOT<ST_BET_STATUS>> ReadOpticBetStatus(int number, CancellationToken token)

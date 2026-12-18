@@ -66,6 +66,8 @@ public sealed class CManualInspectionController : IManualInspectionController
     private string _synchronizationText = "같은 Recipe·기판의 최근 측정과 활성 보정을 자동 확인합니다.";
     private CManualInspectionUpdateMonitor? _updateMonitor;
     private bool _retired;
+    private readonly CancellationTokenSource _lifetime = new();
+    private int _lifetimeReferences = 1; // Retire owns the first reference until Cancel returns.
     private CManualInspectionSavedOffsetSnapshot? _finalOffsets;
     private IReadOnlyDictionary<string,CManualInspectionUiOffset> _finalUiPoints=new Dictionary<string,CManualInspectionUiOffset>(StringComparer.Ordinal);
     private IReadOnlySet<string> _finalInitializedPointKeys=FrozenSet<string>.Empty;
@@ -150,14 +152,16 @@ public sealed class CManualInspectionController : IManualInspectionController
         if (_retired) return;
         if (IsBusy || (_source is not null && _backend != _production)) return;
         using var refreshScope = BeginDataRefresh(token);
+        if (_retired) return;
         if (_source is not null)
         {
             var refresh = _syncPending || _source.ReadOnly || _fileChangeVersion != _loadedFileChangeVersion;
             if (!refresh)
             {
-                if (!await _command.WaitAsync(0,token)) return;
+                using var operation = new ControllerOperation(this, token);
+                if (!await _command.WaitAsync(0,operation.Token)) return;
                 _busy=true;_idle=new(TaskCreationOptions.RunContinuationsAsynchronously);
-                _cancellation=CancellationTokenSource.CreateLinkedTokenSource(token);
+                _cancellation=operation.Cancellation;
                 SetProgress("PREPARING","현재 모델 기준을 확인하는 중");
                 try
                 {
@@ -171,10 +175,11 @@ public sealed class CManualInspectionController : IManualInspectionController
                         await RefreshFinalOffsets(_cancellation.Token,true);
                     }
                 }
+                catch (OperationCanceledException) when (_retired && !token.IsCancellationRequested) { return; }
                 catch (InvalidOperationException) { refresh=true; }
                 finally
                 {
-                    _busy=false;_cancellation.Dispose();_cancellation=null;
+                    _busy=false;_cancellation=null;
                     SetProgress("IDLE","",publish:false);
                     try { Publish(reusePoints:true); }
                     finally { _idle.TrySetResult();_command.Release(); }
@@ -191,7 +196,7 @@ public sealed class CManualInspectionController : IManualInspectionController
     /// <summary>File invalidation only; no catalogue/plan reload after a manual action.</summary>
     public void EnableAutomaticUpdates()
     {
-        if (_updateMonitor is not null || _production.WatchRoots.Count == 0) return;
+        if (_retired || _updateMonitor is not null || _production.WatchRoots.Count == 0) return;
         try { _updateMonitor = new CManualInspectionUpdateMonitor(_production.WatchRoots, () =>
         {
             var dispatcher = Application.Current?.Dispatcher;
@@ -203,14 +208,44 @@ public sealed class CManualInspectionController : IManualInspectionController
 
     public void DisableAutomaticUpdates() { _updateMonitor?.Dispose(); _updateMonitor = null; }
 
+    // Like Retire, operations enter on the UI dispatcher. Independent offset reads can
+    // overlap the active command, so each operation keeps its own linked token alive.
+    private sealed class ControllerOperation : IDisposable
+    {
+        private readonly CManualInspectionController _owner;
+        public CancellationTokenSource Cancellation { get; }
+        public CancellationToken Token => Cancellation.Token;
+
+        public ControllerOperation(CManualInspectionController owner, CancellationToken caller = default)
+        {
+            _owner = owner;
+            Cancellation = CancellationTokenSource.CreateLinkedTokenSource(caller, owner._lifetime.Token);
+            Interlocked.Increment(ref owner._lifetimeReferences);
+        }
+
+        public void Dispose()
+        {
+            Cancellation.Dispose();
+            _owner.ReleaseLifetime();
+        }
+    }
+
+    private void ReleaseLifetime()
+    {
+        if (Interlocked.Decrement(ref _lifetimeReferences) == 0) _lifetime.Dispose();
+    }
+
     internal void Retire()
     {
+        if (_retired) return;
         _retired = true;
-        DisableAutomaticUpdates();
+        _syncQueued = _finalOffsetReadQueued = false;
         // Recipe changes are blocked while motion or offset writes own the controller.
-        // Cancel an outstanding read without issuing any device STOP.
-        try { _cancellation?.Cancel(); }
+        // Cancel outstanding reads without issuing any device STOP.
+        try { _lifetime.Cancel(); }
         catch (Exception error) { TraceObserverFailure("recipe change cancellation", error); }
+        finally { ReleaseLifetime(); }
+        DisableAutomaticUpdates();
     }
 
     /// <summary>
@@ -220,7 +255,7 @@ public sealed class CManualInspectionController : IManualInspectionController
     /// </summary>
     public void NotifyFilesChanged() => OnUi(() =>
     {
-        if(_backend==_production) _fileChangeVersion++;
+        if(!_retired && _backend==_production) _fileChangeVersion++;
     });
 
     /// <summary>Legacy Review completion notification. Reads saved results/offsets; never starts motion or applies a candidate.</summary>
@@ -252,7 +287,7 @@ public sealed class CManualInspectionController : IManualInspectionController
 
     private async Task RefreshFinalOffsets(CancellationToken token,bool waitForFresh=false)
     {
-        if(_source is null) return;
+        if(_retired || _source is null) return;
         if(!await _finalOffsetReadGate.WaitAsync(waitForFresh?Timeout.Infinite:0,token))
         { _finalOffsetReadQueued=true;return; }
         var publishCancelledRead=false;
@@ -262,13 +297,15 @@ public sealed class CManualInspectionController : IManualInspectionController
             // notifications yield to the dispatcher, so continuous writes cannot spin this call.
             for(var attempt=0;attempt<2;attempt++)
             {
+                token.ThrowIfCancellationRequested();
                 _finalOffsetReadQueued=false;
                 var source=_source;var backend=_backend;
-                bool CurrentFrame()=>_source is not null && backend==_backend && source.Context.RecipeId==_source.Context.RecipeId
+                bool CurrentFrame()=>!_retired && _source is not null && backend==_backend && source.Context.RecipeId==_source.Context.RecipeId
                     && source.Context.RunId==_source.Context.RunId && source.Context.CoordinateSignature==_source.Context.CoordinateSignature;
                 try
                 {
                     var saved=await backend.ReadSavedOffsetSnapshotAsync(source,token);
+                    token.ThrowIfCancellationRequested();
                     if(!CurrentFrame()) { _finalOffsetReadQueued=false;return; }
                     AcceptFinalOffsets(saved);
                 }
@@ -288,7 +325,7 @@ public sealed class CManualInspectionController : IManualInspectionController
         }
         finally
         {
-            try { VerifyLastSavedOffsets(); }
+            try { if (!_retired) VerifyLastSavedOffsets(); }
             finally
             {
                 _finalOffsetReadGate.Release();
@@ -331,15 +368,16 @@ public sealed class CManualInspectionController : IManualInspectionController
 
     private void ScheduleFinalOffsetFollowup()
     {
-        if(!_finalOffsetReadQueued || _finalOffsetFollowupScheduled) return;
+        if(_retired || !_finalOffsetReadQueued || _finalOffsetFollowupScheduled) return;
         var dispatcher=Application.Current?.Dispatcher;
         if(dispatcher is null || dispatcher.HasShutdownStarted) { _finalOffsetReadQueued=false;return; }
         _finalOffsetFollowupScheduled=true;
         dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(async()=>
         {
             _finalOffsetFollowupScheduled=false;
-            if(!_finalOffsetReadQueued) return;
-            try { await RefreshFinalOffsets(CancellationToken.None);Publish(reusePoints:true); }
+            if(_retired || !_finalOffsetReadQueued) return;
+            using var operation = new ControllerOperation(this);
+            try { await RefreshFinalOffsets(operation.Token);Publish(reusePoints:true); }
             catch(OperationCanceledException) { _finalOffsetReadQueued=false; }
         }));
     }
@@ -363,8 +401,10 @@ public sealed class CManualInspectionController : IManualInspectionController
         }
         // The saved map is a separate read-only projection, so drafts, incomplete runs and an
         // explicitly opened result keep their raw/candidate state while still seeing the latest file.
-        using var refreshScope = BeginDataRefresh(cancellationToken);
-        await RefreshFinalOffsets(cancellationToken);
+        using var operation = new ControllerOperation(this, cancellationToken);
+        using var refreshScope = BeginDataRefresh(operation.Token);
+        try { await RefreshFinalOffsets(operation.Token); }
+        catch (OperationCanceledException) when (_retired && !cancellationToken.IsCancellationRequested) { return; }
         if (_retired) return;
         if (_explicitResultView)
         { _synchronizationText = "선택한 파일 작업 유지 · 자동으로 다른 자료로 전환하지 않습니다. 원래 작업은 파일 메뉴에서 돌아가세요."; Publish(reusePoints: true); return; }
@@ -377,11 +417,11 @@ public sealed class CManualInspectionController : IManualInspectionController
                 : "새 결과 확인 대기 · 미적용 후보를 보존했습니다. 결과 새로고침에서 확인 후 갱신하세요.";
             Publish(reusePoints: true); return;
         }
-        if (!await _command.WaitAsync(0, cancellationToken)) { _syncPending = true; Publish(reusePoints: true); return; }
+        if (!await _command.WaitAsync(0, operation.Token)) { _syncPending = true; Publish(reusePoints: true); return; }
         _busy = true; _syncQueued = false; _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _cancellation = operation.Cancellation;
         SetProgress("REFRESHING","최근 결과를 확인하는 중");
         _stopRequestError = "";
-        _cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         try
         {
             await LoadSource(null, _cancellation.Token, automatic: true);
@@ -393,7 +433,7 @@ public sealed class CManualInspectionController : IManualInspectionController
         {
             if (_source is not null) _source = _source with { ReadOnly = true };
             _syncPending = true; _synchronizationText = "동기화 중지 · 다음 동작 때 현재 모델 기준을 다시 연결합니다.";
-            throw;
+            if (!_retired || cancellationToken.IsCancellationRequested) throw;
         }
         catch (Exception e)
         {
@@ -403,7 +443,7 @@ public sealed class CManualInspectionController : IManualInspectionController
         finally
         {
             try { await SaveLocalSessionAsync(); } catch (Exception e) { _persistence = "자동 보관 실패 · " + e.Message; }
-            _busy = false; _cancellation?.Dispose(); _cancellation = null;SetProgress("IDLE","",publish:false);
+            _busy = false; _cancellation = null;SetProgress("IDLE","",publish:false);
             try { Publish(); }
             finally { _idle?.TrySetResult(); _command.Release(); }
             ScheduleQueuedSynchronization();
@@ -412,7 +452,7 @@ public sealed class CManualInspectionController : IManualInspectionController
 
     private void ScheduleQueuedSynchronization()
     {
-        if (!_syncQueued || _engine.HasIncompleteMeasurements
+        if (_retired || !_syncQueued || _engine.HasIncompleteMeasurements
             || _engine.Candidate is { State: not EN_MANUAL_CANDIDATE_STATE.Applied }) return;
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is null || dispatcher.HasShutdownStarted) return;
@@ -434,7 +474,8 @@ public sealed class CManualInspectionController : IManualInspectionController
         if (action == EN_MANUAL_INSPECTION_UI_ACTION.MoveMeasureCorrect)
             throw new InvalidOperationException("이동 후 측정 및 보정은 제공하지 않습니다. 이동 후 측정한 뒤 일괄 보정을 사용하세요.");
         if (request.ExpectedVersion != Snapshot.Version) throw new InvalidOperationException("선택/확인 뒤 작업 기준이 바뀌었습니다. 현재 화면에서 다시 요청하세요.");
-        if (!await _command.WaitAsync(0, cancellationToken)) throw new InvalidOperationException("다른 작업이 진행 중입니다.");
+        using var operation = new ControllerOperation(this, cancellationToken);
+        if (!await _command.WaitAsync(0, operation.Token)) throw new InvalidOperationException("다른 작업이 진행 중입니다.");
         _busy = true; _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         _stopRequestError = "";
         // A modal information/export dialog owns the UI command gate, but no device or offset write.
@@ -448,7 +489,7 @@ public sealed class CManualInspectionController : IManualInspectionController
             or EN_MANUAL_INSPECTION_UI_ACTION.CopyReference or EN_MANUAL_INSPECTION_UI_ACTION.InitializeOffsets
             or EN_MANUAL_INSPECTION_UI_ACTION.UndoOffsets or EN_MANUAL_INSPECTION_UI_ACTION.RedoOffsets;
         _waitForControlStop |= action==EN_MANUAL_INSPECTION_UI_ACTION.LocateCurrentPosition;
-        _cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _cancellation = operation.Cancellation;
         var token = _cancellation.Token;
         using var refreshScope = action is EN_MANUAL_INSPECTION_UI_ACTION.LoadCurrentRecipe
             or EN_MANUAL_INSPECTION_UI_ACTION.Refresh or EN_MANUAL_INSPECTION_UI_ACTION.LoadResultFile
@@ -459,6 +500,7 @@ public sealed class CManualInspectionController : IManualInspectionController
         try
         {
             await YieldToPresentation();
+            token.ThrowIfCancellationRequested();
             if (_engine.HasPendingOffsetEdit && action is not (EN_MANUAL_INSPECTION_UI_ACTION.Validate or EN_MANUAL_INSPECTION_UI_ACTION.Apply
                 or EN_MANUAL_INSPECTION_UI_ACTION.CancelOffsetEdit or EN_MANUAL_INSPECTION_UI_ACTION.UpdateLimits
                 or EN_MANUAL_INSPECTION_UI_ACTION.UpdateLevels or EN_MANUAL_INSPECTION_UI_ACTION.SetAllowManual
@@ -516,7 +558,7 @@ public sealed class CManualInspectionController : IManualInspectionController
                         {
                             try
                             {
-                                var actual=await _backend.LoadAsync(_explicitResultView?_source!.SourcePath:null,CancellationToken.None,beforeInit.Points.Select(p=>p.Key).ToArray());
+                                var actual=await _backend.LoadAsync(_explicitResultView?_source!.SourcePath:null,_lifetime.Token,beforeInit.Points.Select(p=>p.Key).ToArray());
                                 var same=actual.Context==beforeInit.Context&&actual.Values.Count==beforeInit.ActiveValuesByPointKey.Count
                                     &&actual.Values.All(pair=>beforeInit.ActiveValuesByPointKey.TryGetValue(pair.Key,out var value)&&value==pair.Value)
                                     &&(actual.StoredInitializedOffsetKeys??new HashSet<string>()).SetEquals(_engine.ActiveInitializedOffsetKeys);
@@ -528,7 +570,7 @@ public sealed class CManualInspectionController : IManualInspectionController
                                 else
                                 {
                                     _engine.CancelOffsetReplacement();
-                                    await LoadSource(_explicitResultView?_source!.SourcePath:null,CancellationToken.None,keepBackend:true);
+                                    await LoadSource(_explicitResultView?_source!.SourcePath:null,_lifetime.Token,keepBackend:true);
                                 }
                             }
                             catch(Exception recoveryError)
@@ -651,7 +693,7 @@ public sealed class CManualInspectionController : IManualInspectionController
         finally
         {
             try { if(action!=EN_MANUAL_INSPECTION_UI_ACTION.LocateCurrentPosition) await SaveLocalSessionAsync(); } catch (Exception e) { _persistence = "자동 보관 실패 · " + e.Message; }
-            _busy = false; _waitForControlStop = false; _cancellation?.Dispose(); _cancellation = null;SetProgress("IDLE","",publish:false);
+            _busy = false; _waitForControlStop = false; _cancellation = null;SetProgress("IDLE","",publish:false);
             try
             {
                 Publish();
@@ -673,7 +715,9 @@ public sealed class CManualInspectionController : IManualInspectionController
         if (previous is not null) await SaveCapturedSessionAsync(previous);
         if (!keepBackend) _backend = _production;
         _status = "실제 Recipe·Setting·보정·측정 위치를 확인하는 중…"; Publish();
+        token.ThrowIfCancellationRequested();
         var next = await _backend.LoadAsync(path, token);
+        token.ThrowIfCancellationRequested();
         if (automatic && _source is not null && !_source.ReadOnly
             && next.ObservationFingerprint.Length > 0 && next.ObservationFingerprint == _source.ObservationFingerprint
             && SameFrame(_source.Context, next.Context))
@@ -829,7 +873,7 @@ public sealed class CManualInspectionController : IManualInspectionController
                 {
                     var reloaded = await before.Backend.LoadAsync(
                         string.IsNullOrWhiteSpace(before.Source.SourcePath)?null:before.Source.SourcePath,
-                        CancellationToken.None,before.Engine.Points.Select(p=>p.Key).ToArray());
+                        _lifetime.Token,before.Engine.Points.Select(p=>p.Key).ToArray());
                     _loadFailureRecovered = SameFrame(before.Source.Context,reloaded.Context);
                     _backend=before.Backend;_engine=before.Engine;
                     _source = _loadFailureRecovered ? reloaded : before.Source with { ReadOnly=true };
@@ -866,7 +910,7 @@ public sealed class CManualInspectionController : IManualInspectionController
                 if (_source is not null)
                 {
                     var active = await _backend.LoadAsync(_explicitResultView?_source.SourcePath:null,
-                        CancellationToken.None,_engine.Points.Select(p=>p.Key).ToArray());
+                        _lifetime.Token,_engine.Points.Select(p=>p.Key).ToArray());
                     _loadFailureRecovered=SameFrame(_source.Context,active.Context);
                     _source = _loadFailureRecovered ? active : _source with { ReadOnly=true };
                 }
@@ -1403,7 +1447,7 @@ public sealed class CManualInspectionController : IManualInspectionController
                     : _source.AppliedOffsetKeys.Concat(_source.Points.Where(p => written.Contains(p.OffsetKey)).Select(p => p.Key)).ToHashSet(StringComparer.Ordinal)
             };
             BeginSaveConfirmation();
-            await RefreshFinalOffsets(CancellationToken.None,true);
+            await RefreshFinalOffsets(_lifetime.Token,true);
             _status = "모델 통합 Offset 저장 완료 · 보호 Offset·기존 파일/원측정 이력 보존"+SaveConfirmationSuffix;
         }
         catch { if(!committed)_engine.AbortApply(snapshot);throw; }
@@ -1426,7 +1470,7 @@ public sealed class CManualInspectionController : IManualInspectionController
                 StoredInitializedOffsetKeys=_engine.ActiveInitializedOffsetKeys.ToHashSet(StringComparer.Ordinal) };
             ClearMeasurementReceipt();
             BeginSaveConfirmation();
-            await RefreshFinalOffsets(CancellationToken.None,true);
+            await RefreshFinalOffsets(_lifetime.Token,true);
             _status=(redo?"보정을 다시 적용했습니다.":"이전 보정으로 되돌렸습니다.")+$" 되돌리기 {_engine.UndoCount}/10 · 다시 적용 {_engine.RedoCount}회 · 원측정 이력 보존"+SaveConfirmationSuffix;
         }
         catch { if(!committed)_engine.AbortRestore(snapshot);throw; }
@@ -1821,6 +1865,7 @@ public sealed class CManualInspectionController : IManualInspectionController
 
     private void Publish(bool reusePoints = false)
     {
+        if (_retired) return;
         var c = _engine.Context; var candidate = _engine.Candidate; var bases = _engine.ActiveOffsets;
         var commonReviewLevels = ReadCommonReviewLevels();
         var offsetEdit=_engine.HasPendingOffsetEdit;

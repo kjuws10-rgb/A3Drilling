@@ -35,55 +35,91 @@ internal sealed class CTalonLaser(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
                 await Connect(cancellationToken);
             }
 
-            if (SerialPort is null || !SerialPort.IsOpen)
-            {
+            var port = SerialPort;
+            if (port is null || !port.IsOpen)
                 return "";
-            }
 
             LastSent = FormatCommand(function);
             var expectsResponse = LastSent.StartsWith("?", StringComparison.Ordinal);
             try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                LastReceived = await Task.Run(() =>
+                var response = await Task.Run(() =>
                 {
-                    SerialPort.NewLine = "\n";
-                    SerialPort.Write(LastSent + "\r");
-                    if (!expectsResponse)
-                    {
-                        return "";
-                    }
-
-                    return SerialPort.ReadLine().TrimEnd('\r', '\n').Trim();
-                }, cancellationToken);
-                LastError = expectsResponse && string.IsNullOrWhiteSpace(LastReceived) ? "Talon response timeout." : "";
-                SetState(EN_COMM_STATE.Online);
-                return LastReceived;
-            }
-            catch (TimeoutException)
-            {
-                LastReceived = SerialPort.ReadExisting().TrimEnd('\r', '\n').Trim();
-                if (string.IsNullOrWhiteSpace(LastReceived))
-                {
-                    CloseSerialPort();
-                    SetError("Talon response timeout.");
-                    return "";
-                }
-
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (expectsResponse) port.DiscardInBuffer();
+                    port.Write(LastSent + "\r");
+                    // Non-query commands have no device reply. OK means the port accepted the write.
+                    return expectsResponse
+                        ? ReadReply(port.ReadByte, ms => port.ReadTimeout = ms, port.ReadTimeout, cancellationToken)
+                        : "OK";
+                }, cancellationToken).ConfigureAwait(false);
+                LastReceived = expectsResponse ? response : "";
                 LastError = "";
                 SetState(EN_COMM_STATE.Online);
-                return LastReceived;
+                return response;
             }
-            catch (Exception ex)when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ObjectDisposedException or OperationCanceledException)
+            catch (Exception ex) when (expectsResponse && (ex is TimeoutException or InvalidDataException))
+            {
+                SetCommandError($"Talon {LastSent}: {ex.Message}");
+                return LastReceived = "";
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException or UnauthorizedAccessException or InvalidOperationException)
             {
                 CloseSerialPort();
                 SetError(ex);
-                return "";
+                return LastReceived = "";
             }
         }
         finally
         {
             SerialLock.Release();
+        }
+    }
+
+    // Talon Rev. C, Appendix A: ECHO 0 = LF, 16 = CRLF, 128 = CR.
+    // Do not accept a truncated numeric value on timeout.
+    internal static string ReadReply(Func<int> readByte, Action<int> setReadTimeout, int timeoutMs, CancellationToken token)
+    {
+        const int cancellationPollMs = 50;
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        int RemainingMs()
+        {
+            token.ThrowIfCancellationRequested();
+            var remaining = timeoutMs - timer.ElapsedMilliseconds;
+            if (remaining <= 0) throw new TimeoutException("Incomplete Talon reply.");
+            return (int)remaining;
+        }
+
+        var frame = new System.Text.StringBuilder();
+        int activeTimeout = timeoutMs;
+        try
+        {
+            while (true)
+            {
+                int slice = Math.Min(cancellationPollMs, RemainingMs());
+                if (slice != activeTimeout)
+                {
+                    setReadTimeout(slice);
+                    activeTimeout = slice;
+                }
+
+                int b;
+                try { b = readByte(); }
+                catch (TimeoutException) { continue; } // Only this slice expired. Keep the partial frame.
+                RemainingMs(); // A terminator can arrive after cancellation or the frame deadline.
+                if (b is '\r' or '\n')
+                {
+                    if (frame.Length == 0) continue;
+                    return frame.ToString().Trim();
+                }
+                if (b < 0x20 || b > 0x7e || frame.Length >= 256)
+                    throw new InvalidDataException("Invalid Talon reply.");
+                frame.Append((char)b);
+            }
+        }
+        finally
+        {
+            if (activeTimeout != timeoutMs) setReadTimeout(timeoutMs);
         }
     }
 
@@ -120,7 +156,7 @@ internal sealed class CTalonLaser(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
             EN_TALON_COMMAND.GetQMode => "?QMODE",
             EN_TALON_COMMAND.GetDiodeTemp => "?T1",
             EN_TALON_COMMAND.GetTowerTemp => "?TT",
-            EN_TALON_COMMAND.GetLaserOnOff => "?F",
+            EN_TALON_COMMAND.GetLaserOnOff => "?D",
             EN_TALON_COMMAND.RequestStatusString => "?F",
             EN_TALON_COMMAND.RequestStatusCode => "?FH",
             EN_TALON_COMMAND.RequestSave => "SAVE",
@@ -128,21 +164,18 @@ internal sealed class CTalonLaser(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
         };
     }
 
-    public static bool IsValidResponse(string response)
-    {
-        return !string.IsNullOrWhiteSpace(response) && !response.Trim().Equals("ERR", StringComparison.OrdinalIgnoreCase);
-    }
-
     public static ST_TALON_STATUS Apply(EN_TALON_COMMAND command, double parameter, string response, ST_TALON_STATUS current, bool simulation)
     {
-        var value = simulation ? CreateSimulationResponse(command, parameter, current) : response.Trim();
-        if (!simulation && ExpectsResponse(command) && !IsValidResponse(value))
+        if (!simulation && !ExpectsResponse(command))
         {
-            return current with
-            {
-                LastError = EN_TALON_ERROR.InvalidResponse
-            };
+            // A command can be ignored by the laser (e.g. ON during an interlock).
+            // Only a subsequent query may change live feedback.
+            return response == "OK" ? current : current with { LastError = EN_TALON_ERROR.InvalidResponse };
         }
+
+        var value = simulation ? CreateSimulationResponse(command, parameter, current) : response.Trim();
+        if (!simulation && !IsValidReply(command, value))
+            return current with { LastError = EN_TALON_ERROR.InvalidResponse };
 
         var ok = current with
         {
@@ -200,7 +233,7 @@ internal sealed class CTalonLaser(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
             },
             EN_TALON_COMMAND.GetEprf => ok with
             {
-                Eprf = ReadInt(value)
+                Eprf = ReadDouble(value)
             },
             EN_TALON_COMMAND.GetDiodeTemp => ok with
             {
@@ -248,7 +281,7 @@ internal sealed class CTalonLaser(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
             },
             EN_TALON_COMMAND.GetLaserOnOff => ok with
             {
-                LaserOn = ReadLaserEmission(value)
+                LaserOn = value == "1"
             },
             EN_TALON_COMMAND.RequestStatusString => ok with
             {
@@ -256,7 +289,7 @@ internal sealed class CTalonLaser(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
             },
             EN_TALON_COMMAND.RequestStatusCode => ok with
             {
-                StatusCode = ReadInt(value)
+                StatusCode = ReadInt(value.Split(';', ',')[0])
             },
             _ => ok
         };
@@ -288,39 +321,41 @@ internal sealed class CTalonLaser(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
         };
     }
 
-    private static double ReadDouble(string value)
+    private static bool IsValidReply(EN_TALON_COMMAND command, string value)
     {
-        var normalized = ReadLeadingNumber(value);
-        return double.TryParse(normalized, NumberStyles.Float, CultureInfo.InvariantCulture, out var result) ? result : 0.0;
-    }
+        if (string.IsNullOrWhiteSpace(value) || value.StartsWith("ERR", StringComparison.OrdinalIgnoreCase))
+            return false;
 
-    private static int ReadInt(string value)
-    {
-        return (int)Math.Round(ReadDouble(value));
-    }
-
-    private static bool ReadBool(string value)
-    {
-        var normalized = value.Trim();
-        return normalized.Equals("1", StringComparison.OrdinalIgnoreCase) || normalized.Equals("ON", StringComparison.OrdinalIgnoreCase) || normalized.Equals("OPEN", StringComparison.OrdinalIgnoreCase) || normalized.Equals("TRUE", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool ReadLaserEmission(string value)
-    {
-        var normalized = value.Trim();
-        return normalized.Contains("emission", StringComparison.OrdinalIgnoreCase) || normalized.Equals("1", StringComparison.OrdinalIgnoreCase) || normalized.Equals("ON", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string ReadLeadingNumber(string value)
-    {
-        bool MatchesChar(char character)
+        switch (command)
         {
-            return char.IsDigit(character) || character == '-' || character == '+' || character == '.';
+            case EN_TALON_COMMAND.RequestStatusString:
+                return char.IsAsciiLetter(value[0]) && !value.Equals("OK", StringComparison.OrdinalIgnoreCase);
+            case EN_TALON_COMMAND.RequestStatusCode:
+                return int.TryParse(value.Split(';', ',')[0], NumberStyles.None, CultureInfo.InvariantCulture, out _);
+            case EN_TALON_COMMAND.GetGateOpenClose:
+                return value.ToUpperInvariant() is "OPEN" or "CLOSED" or "CLOSE" or "1" or "0";
+            case EN_TALON_COMMAND.GetLaserOnOff:
+            case EN_TALON_COMMAND.GetShutterOpenClose:
+            case EN_TALON_COMMAND.GetExtGateEnableDisable:
+            case EN_TALON_COMMAND.GetShgAutotune:
+                return value is "0" or "1";
+            default:
+                if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)
+                    || !double.IsFinite(number)) return false;
+                return command switch
+                {
+                    EN_TALON_COMMAND.GetQMode => number is 0 or 1 or 2,
+                    EN_TALON_COMMAND.GetEprf => number is >= 0 and <= 500_000,
+                    EN_TALON_COMMAND.GetQsw or EN_TALON_COMMAND.GetThgSpot or EN_TALON_COMMAND.GetShg
+                        => number >= 0 && number <= int.MaxValue && number == Math.Truncate(number),
+                    _ => true
+                };
         }
-
-        var chars = value.Trim().TakeWhile(MatchesChar).ToArray();
-        return chars.Length == 0 ? "0" : new string (chars);
     }
+
+    private static double ReadDouble(string value) => double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+    private static int ReadInt(string value) => (int)ReadDouble(value);
+    private static bool ReadBool(string value) => value == "1" || value.Equals("OPEN", StringComparison.OrdinalIgnoreCase);
 }
 
 public enum EN_TALON_COMMAND
@@ -364,11 +399,14 @@ public enum EN_TALON_ERROR
     InvalidResponse = -2
 }
 
-public sealed record ST_LASER_STATUS(bool PowerOn, bool ShutterOpen, bool GateOn, double OutputPower);
+public sealed record ST_LASER_STATUS(bool PowerOn, bool ShutterOpen, bool GateOn, double OutputPower)
+{
+    public ST_TALON_STATUS? Talon { get; init; }
+}
 public sealed record ST_TALON_STATUS(
     double DiodeCurrent, 
     int Qsw, 
-    int Eprf, 
+    double Eprf,
     double DiodeTemp, 
     double TowerTemp, 
     double OutputPower, 

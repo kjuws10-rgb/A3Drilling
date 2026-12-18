@@ -137,6 +137,7 @@ namespace Drilling.UI.Menu.Menus
         public IReadOnlyList<ST_MONITOR_OPERATION_BUTTON> OperationButtons { get; private set; } = [];
         public IReadOnlyList<ST_MONITOR_PARAMETER_ROW> OperationFields { get; private set; } = [];
         public IReadOnlyList<ST_MONITOR_HEAD_SELECT_ROW> HeadSelectRows { get; private set; } = [];
+        public string LaserFeedbackText { get; private set; } = "조회 대기";
         public IReadOnlyList<ST_MONITOR_LASER_CONTROL_ROW> LaserControlRows { get; private set; } = [];
         public IReadOnlyList<ST_MONITOR_PARAMETER_ROW> ParameterRows { get; private set; } = [];
         public IReadOnlyList<ST_MONITOR_BET_TABLE_ROW> BetTableRows { get; private set; } = [];
@@ -877,6 +878,7 @@ namespace Drilling.UI.Menu.Menus
 
             HeadSelectRows = UpdateDisplayRows(HeadSelectRows, CreateHeadSelectRows(selectedTab, GetSelectedHeadNumber(selectedTab), GetHeadDeviceModule(selectedTab), GetHeadDeviceNickPrefix(selectedTab)));
             var operationFields = CreateOperationFields(selectedTab, picoMotorStatus);
+            LaserFeedbackText = GetLaserFeedbackText(talonStatus);
             LaserControlRows = CreateLaserControlRows(selectedTab, selectedLaserStatus, talonStatus, operationFields);
             AttenuatorStatusItems = UpdateDisplayRows(AttenuatorStatusItems, CreateAttenuatorStatusItems(selectedTab, snapshot));
             AttenuatorSettingItems = UpdateDisplayRows(AttenuatorSettingItems, CreateAttenuatorSettingItems(selectedTab, snapshot));
@@ -1025,11 +1027,12 @@ namespace Drilling.UI.Menu.Menus
                     StatusRows = UpdateDisplayRows(StatusRows, CreateStatusRows(selectedTab, snapshot, communication, GetSelectedHeadConnectionText(selectedTab), talonStatus));
                     OperationButtons = CreateOperationButtons(selectedTab, selectedLaserStatus, talonStatus);
                     HeadSelectRows = UpdateDisplayRows(HeadSelectRows, CreateHeadSelectRows(selectedTab, _selectedLaserNumber, EN_EQP_MODULE.TalonLaser, "TALON"));
+                    LaserFeedbackText = GetLaserFeedbackText(talonStatus);
                     LaserControlRows = CreateLaserControlRows(selectedTab, selectedLaserStatus, talonStatus, OperationFields);
                     SummaryItems = UpdateDisplayRows(SummaryItems, CreateSummaryItems(selectedTab, snapshot));
                     PwmSettingRows = CreatePwmSettingRows(selectedTab);
                     PwmDeviceRows = UpdateDisplayRows(PwmDeviceRows, CreatePwmDeviceRows(selectedTab, snapshot));
-                    NotifyMonitorLiveProperties(nameof(StatusRows), nameof(OperationButtons), nameof(HeadSelectRows), nameof(LaserControlRows), nameof(SelectedHeadDeviceName), nameof(SummaryItems), nameof(PwmSettingRows), nameof(PwmDeviceRows));
+                    NotifyMonitorLiveProperties(nameof(StatusRows), nameof(OperationButtons), nameof(HeadSelectRows), nameof(LaserControlRows), nameof(LaserFeedbackText), nameof(SelectedHeadDeviceName), nameof(SummaryItems), nameof(PwmSettingRows), nameof(PwmDeviceRows));
                     return Task.CompletedTask;
                 }
 
@@ -1413,6 +1416,14 @@ namespace Drilling.UI.Menu.Menus
             var tab = SelectedTab;
             var session = _tiltSession;
             var confirmationKey = NormalizeMonitorOperation(label);
+            var laserCommand = tab == "LASER" && !isPowerMeterCommand;
+            int laserNumber = _selectedLaserNumber;
+            int laserValue = 0;
+            if (laserCommand && !TryReadLaserSetting(confirmationKey, out laserValue, out var warning))
+            {
+                CRecipeConfirmDialog.ShowWarning("레이저 설정값 확인", warning);
+                return;
+            }
             if (!CanOperateTilt(tab, confirmationKey))
             {
                 _setStatusMessage(TiltLockedMessage);
@@ -1445,13 +1456,21 @@ namespace Drilling.UI.Menu.Menus
             }
 
             var isAttenuatorReset = SelectedTab == "ATTENUATOR" && confirmationKey == "RESET";
-            if (RequiresOperationConfirmation(SelectedTab, label) && !CRecipeConfirmDialog.ShowConfirmation(isAttenuatorReset ? "감쇠기 초기화" : GetOperationConfirmationTitle(SelectedTab), GetOperationConfirmationText(label), isAttenuatorReset ? "초기화" : "확인"))
+            var title = laserCommand ? $"레이저 제어 · {SelectedLaserName}"
+                : isAttenuatorReset ? "감쇠기 초기화" : GetOperationConfirmationTitle(tab);
+            if (RequiresOperationConfirmation(tab, label) && !CRecipeConfirmDialog.ShowConfirmation(title, GetOperationConfirmationText(label, laserValue), isAttenuatorReset ? "초기화" : "확인"))
             {
                 return;
             }
 
             if (tab != SelectedTab || (tab is "XPS" or "PICO MOTOR" && session != _tiltSession))
                 return;
+            if (laserCommand && (laserNumber != _selectedLaserNumber ||
+                !LoadEnabledHeadDeviceNumbers(CancellationToken.None).Contains(laserNumber)))
+            {
+                CRecipeConfirmDialog.ShowWarning("레이저 제어", $"H{laserNumber + 1:00} 선택 또는 사용 설정이 변경되어 명령을 보내지 않았습니다.");
+                return;
+            }
 
             SaveOperationFieldValues(SelectedTab);
             if (isPowerMeterCommand || SelectedTab == "POWER METER")
@@ -1463,13 +1482,15 @@ namespace Drilling.UI.Menu.Menus
             {
                 "XPS" => await ExecuteMotorOperation(label),
                 "LASER" when isPowerMeterCommand => await ExecutePowerMeterOperation(label),
-                "LASER" => await ExecuteLaserOperation(label),
+                "LASER" => await ExecuteLaserOperation(label, laserNumber, laserValue),
                 "ATTENUATOR" => await ExecuteAttenuatorOperation(label),
                 "BET" => await ExecuteBETOperation(label),
                 "POWER METER" => await ExecutePowerMeterOperation(label),
                 "PICO MOTOR" => await ExecutePicoMotorOperation(label),
                 _ => new ST_DEVICE_COMMAND_RESULT(false, $"Monitor {SelectedTab} command is not connected yet: {label}")};
             _setStatusMessage(result.Message);
+            if (!result.IsSuccess && laserCommand)
+                CRecipeConfirmDialog.ShowWarning("레이저 통신 실패", result.Message);
             if (!result.IsSuccess && tab == "XPS")
                 CRecipeConfirmDialog.ShowWarning("XPS 동작 실패", result.Message);
             if (!result.IsSuccess && tab == "BET" && result.Message.Contains("ERR:BET_MOVE_TIMEOUT:", StringComparison.Ordinal))
@@ -1522,7 +1543,7 @@ namespace Drilling.UI.Menu.Menus
             };
         }
 
-        private string GetOperationConfirmationText(string label)
+        private string GetOperationConfirmationText(string label, int laserValue)
         {
             var key = NormalizeMonitorOperation(label);
             if (SelectedTab == "XPS")
@@ -1553,22 +1574,22 @@ namespace Drilling.UI.Menu.Menus
             {
                 if (key == "SETQSW")
                 {
-                    return $"QSW 값을 {ReadOperationField("QSW", 20000.0).ToString("0.###", CultureInfo.InvariantCulture)} Hz로 설정하시겠습니까?";
+                    return $"QSW 값을 {laserValue} Hz로 설정하시겠습니까?";
                 }
 
                 if (key == "SETEPRF")
                 {
-                    return $"EPRF 값을 {ReadOperationField("EPRF", 20000.0).ToString("0.###", CultureInfo.InvariantCulture)} Hz로 설정하시겠습니까?";
+                    return $"EPRF 값을 {laserValue} Hz로 설정하시겠습니까?";
                 }
 
                 if (key == "SETSHG")
                 {
-                    return $"SHG 값을 {ReadOperationField("SHG Count", 0.0).ToString("0", CultureInfo.InvariantCulture)} count로 설정하시겠습니까?";
+                    return $"SHG 값을 {laserValue} count로 설정하시겠습니까?";
                 }
 
                 if (key == "SETQMODE")
                 {
-                    return $"Q MODE 값을 {ReadOperationField("Q Mode", 0.0).ToString("0", CultureInfo.InvariantCulture)}으로 설정하시겠습니까?";
+                    return $"Q MODE 값을 {laserValue}으로 설정하시겠습니까?";
                 }
             }
 
@@ -1926,7 +1947,8 @@ namespace Drilling.UI.Menu.Menus
                         nameof(OperationButtons), 
                         nameof(OperationFields), 
                         nameof(HeadSelectRows), 
-                        nameof(LaserControlRows), 
+                        nameof(LaserControlRows),
+                        nameof(LaserFeedbackText),
                         nameof(ParameterRows), 
                         nameof(TrendPoints), 
                         nameof(SummaryItems), 
@@ -2249,16 +2271,18 @@ namespace Drilling.UI.Menu.Menus
             var laserTalonStatus = talonStatus ?? ST_TALON_STATUS.Empty;
             return tab switch
             {
+                "LASER" when laserTalonStatus.LastError != EN_TALON_ERROR.Ok => [
+                    new("System", laserTalonStatus.StatusMessage, "-", "-", "Laser system status")
+                ],
                 "LASER" => [
-                    new("Output Power", snapshot.Laser.OutputPower.ToString("F3"), snapshot.Laser.PowerOn ? "ON" : "SAFE", "W", "Measured output power"), 
-                    new("Set Power", "1.200", "-", "W", "Target output power"), 
-                    new("Frequency", "20.000", "-", "kHz", "Pulse frequency"), 
+                    new("Output Power", snapshot.Laser.OutputPower.ToString("F3"), snapshot.Laser.PowerOn ? "ON" : "OFF", "W", "Measured output power"),
+                    new("Frequency", laserTalonStatus.Qsw.ToString(CultureInfo.InvariantCulture), "-", "Hz", "Pulse frequency"),
                     new("Gate", snapshot.Laser.GateOn ? "OPEN" : "CLOSE", snapshot.Laser.GateOn ? "OPEN" : "CLOSE", "-", "Laser gate state"), 
                     new("Ext Gate", laserTalonStatus.ExtGateEnable ? "ENABLED" : "DISABLED", laserTalonStatus.ExtGateEnable ? "ENABLED" : "DISABLED", "-", "Laser external gate input setting"), 
                     new("Shutter", snapshot.Laser.ShutterOpen ? "OPEN" : "CLOSE", snapshot.Laser.ShutterOpen ? "OPEN" : "CLOSE", "-", "Laser shutter state"), 
-                    new("Laser Mode", snapshot.Laser.PowerOn ? "ON" : "SAFE", snapshot.Laser.PowerOn ? "ON" : "SAFE", "-", "Laser operating mode"), 
-                    new("Diode State", "OK", "OK", "-", "Diode status"), 
-                    new("Temperature", "24.6", "OK", "C", "Laser head temperature")
+                    new("Laser Mode", snapshot.Laser.PowerOn ? "ON" : "OFF", snapshot.Laser.PowerOn ? "ON" : "OFF", "-", "Laser operating mode"), 
+                    new("System", laserTalonStatus.StatusMessage, "-", "-", "Laser system status"),
+                    new("Diode Temp", laserTalonStatus.DiodeTemp.ToString("F2", CultureInfo.InvariantCulture), "-", "C", "Laser diode temperature")
                 ],
                 "ATTENUATOR" => [
                     new("Controller", "CONEX_AGP", "OK", "-", "Attenuator controller"), 
@@ -2726,7 +2750,11 @@ namespace Drilling.UI.Menu.Menus
         {
             return tab switch
             {
-                "LASER" => [new("Output Power", snapshot.Laser.OutputPower.ToString("F3"), "W", "Accent"), new("Temperature", "24.6", "C", "Warn")],
+                "LASER" when snapshot.Laser.Talon is { LastError: EN_TALON_ERROR.Ok } laser => [
+                    new("Output Power", laser.OutputPower.ToString("F3"), "W", "Accent"),
+                    new("Diode Temp", laser.DiodeTemp.ToString("F2"), "C", "Warn")
+                ],
+                "LASER" => [],
                 "ATTENUATOR" => [
                     new("Cur Pos", snapshot.Attenuator.CurrentPosition.ToString("F3", CultureInfo.InvariantCulture), "DEG", "Accent"), 
                     new("Target", snapshot.Attenuator.TargetPosition.ToString("F3", CultureInfo.InvariantCulture), "DEG", "Warn"), 
@@ -5455,13 +5483,40 @@ namespace Drilling.UI.Menu.Menus
             return blockedItem is null ? "InterLock is not ready." : $"{blockedItem.Signal}: {blockedItem.Detail}";
         }
 
-        private async Task<ST_DEVICE_COMMAND_RESULT> ExecuteLaserOperation(string label)
+        private bool TryReadLaserSetting(string key, out int value, out string warning)
         {
+            value = 0;
+            warning = "";
+            // Talon Rev. C, Appendix A. The EPRF minimum depends on the laser model.
+            var (field, min, max) = key switch
+            {
+                "SETQSW" => ("QSW", 0, 2_000_000),
+                "SETEPRF" => ("EPRF", 1, 500_000),
+                "SETSHG" => ("SHG Count", 20_000, 65_535),
+                "SETQMODE" => ("Q Mode", 0, 2),
+                _ => ("", 0, 0)
+            };
+            if (field.Length == 0) return true;
+
+            var input = OperationFields.FirstOrDefault(row => row.Parameter == field)?.Value;
+            if (int.TryParse(input, NumberStyles.Integer, CultureInfo.InvariantCulture, out value)
+                && value >= min && value <= max) return true;
+
+            warning = key == "SETEPRF" ? "EPRF는 장비 모델의 최솟값 이상, 500000 Hz 이하의 양의 정수로 입력해 주세요."
+                : $"{field}에 {min} ~ {max} 범위의 정수를 입력해 주세요.";
+            return false;
+        }
+
+        private async Task<ST_DEVICE_COMMAND_RESULT> ExecuteLaserOperation(string label, int number, int value)
+        {
+            var name = SelectedLaserName;
             var key = NormalizeMonitorOperation(label);
             if (key == "REFRESH")
             {
-                var status = _interfaceManager.RefreshTalonLaserStatus(_selectedLaserNumber);
-                return new ST_DEVICE_COMMAND_RESULT(true, $"{SelectedLaserName} Talon laser refreshed. Power {status.OutputPower.ToString("F3", CultureInfo.InvariantCulture)} W.");
+                var status = await _interfaceManager.RefreshTalonLaserStatusAsync(number, CancellationToken.None, suppressCommandLog: false);
+                return status.LastError == EN_TALON_ERROR.Ok
+                    ? new(true, $"{name} 레이저 조회 완료 · {status.OutputPower:F3} W")
+                    : new(false, $"{name} 레이저 조회 실패 · {status.StatusMessage}");
             }
 
             var command = key switch
@@ -5474,10 +5529,10 @@ namespace Drilling.UI.Menu.Menus
                 "EXTGATEOFF" or "EXTGATEDISABLE" => (Command: EN_TALON_COMMAND.SetExtGateEnableDisable, Parameter: 0.0, Name: "EXT GATE DISABLE"),
                 "SHUTTEROPEN" => (Command: EN_TALON_COMMAND.SetShutterOpenClose, Parameter: 1.0, Name: "SHUTTER OPEN"),
                 "SHUTTERCLOSE" => (Command: EN_TALON_COMMAND.SetShutterOpenClose, Parameter: 0.0, Name: "SHUTTER CLOSE"),
-                "SETQSW" => (Command: EN_TALON_COMMAND.SetQsw, Parameter: ReadOperationField("QSW", 20000.0), Name: "SET QSW"),
-                "SETEPRF" => (Command: EN_TALON_COMMAND.SetEprf, Parameter: ReadOperationField("EPRF", 20000.0), Name: "SET EPRF"),
-                "SETSHG" => (Command: EN_TALON_COMMAND.SetShg, Parameter: ReadOperationField("SHG Count", 0.0), Name: "SET SHG"),
-                "SETQMODE" => (Command: EN_TALON_COMMAND.SetQMode, Parameter: ReadOperationField("Q Mode", 0.0), Name: "SET Q MODE"),
+                "SETQSW" => (Command: EN_TALON_COMMAND.SetQsw, Parameter: (double)value, Name: "SET QSW"),
+                "SETEPRF" => (Command: EN_TALON_COMMAND.SetEprf, Parameter: (double)value, Name: "SET EPRF"),
+                "SETSHG" => (Command: EN_TALON_COMMAND.SetShg, Parameter: (double)value, Name: "SET SHG"),
+                "SETQMODE" => (Command: EN_TALON_COMMAND.SetQMode, Parameter: (double)value, Name: "SET Q MODE"),
                 "SAVE" => (Command: EN_TALON_COMMAND.RequestSave, Parameter: 0.0, Name: "SAVE"),
                 _ => (Command: EN_TALON_COMMAND.RequestStatusString, Parameter: 0.0, Name: "")};
             if (string.IsNullOrWhiteSpace(command.Name))
@@ -5485,9 +5540,12 @@ namespace Drilling.UI.Menu.Menus
                 return new ST_DEVICE_COMMAND_RESULT(false, $"Unknown Talon monitor command: {label}");
             }
 
-            var result = await _interfaceManager.ExecuteTalonLaserCommand(_selectedLaserNumber, command.Command, command.Parameter);
-            var message = result.IsSuccess ? $"{SelectedLaserName} Talon {command.Name} command OK. Response: {result.Message}" : $"{SelectedLaserName} Talon {command.Name} command failed. {result.Message}";
-            return new ST_DEVICE_COMMAND_RESULT(result.IsSuccess, message);
+            var result = await _interfaceManager.ExecuteTalonLaserCommand(number, command.Command, command.Parameter);
+            if (!result.IsSuccess)
+                return new(false, $"{name} {command.Name} 송신 실패 · {result.Message}");
+            return new(true, _interfaceManager.IsSimul(EN_EQP_MODULE.TalonLaser, number)
+                ? $"{name} {command.Name} SIMUL 적용 완료"
+                : $"{name} {command.Name} 송신 완료 · 실제 상태는 장치 응답으로 표시됩니다.");
         }
 
         private async Task<ST_DEVICE_COMMAND_RESULT> ExecuteAttenuatorOperation(string label)
@@ -5791,6 +5849,9 @@ namespace Drilling.UI.Menu.Menus
                 return new ST_DEVICE_COMMAND_RESULT(false, "PICO_MOTOR is disconnected. Connect first.");
             }
 
+            if (command.Item1 is EN_PICO_MOTOR_COMMAND.StopMotion or EN_PICO_MOTOR_COMMAND.AllMotorStop)
+                return await StopPicoMotion(command.Item1, _selectedPicoMotorNo);
+
             var isPositionMove = command.Item1 is EN_PICO_MOTOR_COMMAND.Home or EN_PICO_MOTOR_COMMAND.MoveRelativeNegative or EN_PICO_MOTOR_COMMAND.MoveRelativePositive or EN_PICO_MOTOR_COMMAND.MoveAbsolute;
             if (isPositionMove && _picoMotionTask is { IsCompleted: false })
             {
@@ -5858,23 +5919,57 @@ namespace Drilling.UI.Menu.Menus
 
         private async Task StopPicoJog()
         {
-            // A pending press must not start after mouse release, re-lock or navigation.
-            ++_picoJogRequestVersion;
-            _picoJogCancellationSource?.Cancel();
+            var result = await StopPicoMotion(EN_PICO_MOTOR_COMMAND.StopMotion, _picoJogMotorNo, jogOnly: true);
+            if (result.Message.Length > 0)
+                _setStatusMessage(result.Message);
+        }
+
+        private async Task<ST_DEVICE_COMMAND_RESULT> StopPicoMotion(EN_PICO_MOTOR_COMMAND command, int motorNo, bool jogOnly = false)
+        {
+            var all = command == EN_PICO_MOTOR_COMMAND.AllMotorStop;
+            var jog = _picoJogCancellationSource;
+            var targetsJog = jogOnly || all || motorNo == _picoJogMotorNo;
+            if (targetsJog)
+            {
+                // Cancel pending presses and simulation immediately. Keep the motor for STOP retries.
+                ++_picoJogRequestVersion;
+                jog?.Cancel();
+            }
+
+            ST_DEVICE_COMMAND_RESULT result;
             await _picoJogCommandLock.WaitAsync();
             try
             {
-                if (_picoJogCancellationSource == null)
-                    return;
-                _picoJogCancellationSource.Dispose();
-                _picoJogCancellationSource = null;
-                var result = await _interfaceManager.ExecutePicoMotorCommand(EN_PICO_MOTOR_COMMAND.StopMotion, _picoJogMotorNo);
-                _setStatusMessage(result.IsSuccess ? "PICO_MOTOR JOG stopped." : $"PICO_MOTOR JOG stop failed. {result.Message}");
+                // Mouse release and re-lock can request STOP for the same JOG.
+                if (jogOnly && (jog is null || jog != _picoJogCancellationSource))
+                    return new(true, "");
+
+                result = await _interfaceManager.ExecutePicoMotorCommand(command, motorNo);
+                if (result.IsSuccess && targetsJog && jog is not null && jog == _picoJogCancellationSource)
+                {
+                    jog.Dispose();
+                    _picoJogCancellationSource = null;
+                    _picoJogMotorNo = 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                result = new(false, ex.Message);
             }
             finally
             {
                 _picoJogCommandLock.Release();
             }
+
+            if (!result.IsSuccess)
+            {
+                var target = all ? "전체 모터" : $"MOTOR {motorNo}";
+                var retry = all ? "ALL MOVE의 STOP을 다시 실행하세요." : $"MOTOR {motorNo} 선택 후 STOP MOTION을 다시 실행하세요.";
+                var message = $"{target} 정지 명령이 실패했습니다.\n{retry}\n\n{result.Message}";
+                CRecipeConfirmDialog.ShowWarning("DOE TILT 정지 실패", message);
+                return new(false, message);
+            }
+            return jogOnly ? new(true, "PICO_MOTOR JOG stopped.") : result;
         }
 
         private bool IsPicoMotorSimulation()
@@ -6684,17 +6779,27 @@ namespace Drilling.UI.Menu.Menus
             MultiMoveAxisRows = rows;
         }
 
+        private string GetLaserFeedbackText(ST_TALON_STATUS status)
+        {
+            if (status.LastError != EN_TALON_ERROR.Ok)
+                return string.IsNullOrWhiteSpace(status.StatusMessage) ? status.LastError.ToString() : status.StatusMessage;
+            if (_interfaceManager.IsSimul(EN_EQP_MODULE.TalonLaser, _selectedLaserNumber))
+                return status.LaserOn ? "SIMUL · ON" : "SIMUL · OFF";
+            return status.StatusMessage;
+        }
+
         private static IReadOnlyList<ST_MONITOR_OPERATION_BUTTON> CreateLaserOperationButtons(ST_LASER_STATUS status, ST_TALON_STATUS talonStatus)
         {
-            return[
-                new("LASER ON", "", status.PowerOn ? "Green" : "Dark"), 
-                new("SHUTTER OPEN", "", status.ShutterOpen ? "Green" : "Dark"), 
-                new("GATE ON", "", status.GateOn ? "Green" : "Dark"), 
-                new("EXT GATE ENABLE", "", talonStatus.ExtGateEnable ? "Green" : "Dark"), 
-                new("LASER OFF", "", status.PowerOn ? "Dark" : "Red"), 
-                new("SHUTTER CLOSE", "", status.ShutterOpen ? "Dark" : "Red"), 
-                new("GATE OFF", "", status.GateOn ? "Dark" : "Red"), 
-                new("EXT GATE DISABLE", "", talonStatus.ExtGateEnable ? "Dark" : "Red")
+            bool valid = talonStatus.LastError == EN_TALON_ERROR.Ok;
+            return [
+                new("LASER ON", "", valid && status.PowerOn ? "Green" : "Dark"),
+                new("SHUTTER OPEN", "", valid && status.ShutterOpen ? "Green" : "Dark"),
+                new("GATE ON", "", valid && status.GateOn ? "Green" : "Dark"),
+                new("EXT GATE ENABLE", "", valid && talonStatus.ExtGateEnable ? "Green" : "Dark"),
+                new("LASER OFF", "", !valid || status.PowerOn ? "Dark" : "Red"),
+                new("SHUTTER CLOSE", "", !valid || status.ShutterOpen ? "Dark" : "Red"),
+                new("GATE OFF", "", !valid || status.GateOn ? "Dark" : "Red"),
+                new("EXT GATE DISABLE", "", !valid || talonStatus.ExtGateEnable ? "Dark" : "Red")
             ];
         }
 
@@ -6876,7 +6981,7 @@ namespace Drilling.UI.Menu.Menus
 
             var thgHourLimit = ReadLaserThgHourLimit();
             var thgHourTone = talonStatus.ThgHour >= thgHourLimit ? "Error" : "Dark";
-            return[
+            ST_MONITOR_LASER_CONTROL_ROW[] rows = [
                 new("Diode Current", talonStatus.DiodeCurrent.ToString("F4", CultureInfo.InvariantCulture), "A", new ST_MONITOR_PARAMETER_ROW("Diode Current", "-", "-"), "-", "READ ONLY", "Dark", false), 
                 new("Diode Temp", talonStatus.DiodeTemp.ToString("F4", CultureInfo.InvariantCulture), "C", new ST_MONITOR_PARAMETER_ROW("Diode Temp", "-", "-"), "-", "READ ONLY", "Dark", false), 
                 new("Tower Temp", talonStatus.TowerTemp.ToString("F4", CultureInfo.InvariantCulture), "C", new ST_MONITOR_PARAMETER_ROW("Tower Temp", "-", "-"), "-", "READ ONLY", "Dark", false), 
@@ -6888,6 +6993,9 @@ namespace Drilling.UI.Menu.Menus
                 new("SHG Count", talonStatus.ShgReadBackCount.ToString(CultureInfo.InvariantCulture), "count", Field("SHG Count"), "count", "SET SHG"), 
                 new("Q Mode", talonStatus.QMode.ToString(CultureInfo.InvariantCulture), "-", Field("Q Mode"), "-", "SET Q MODE")
             ];
+            return talonStatus.LastError == EN_TALON_ERROR.Ok
+                ? rows
+                : rows.Select(row => row with { CurrentValue = "-", Tone = "Dark" }).ToArray();
         }
 
         private int ReadLaserThgHourLimit()

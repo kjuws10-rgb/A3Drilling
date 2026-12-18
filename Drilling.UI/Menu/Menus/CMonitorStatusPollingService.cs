@@ -23,7 +23,6 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
     private ST_MONITOR_STATUS_SNAPSHOT _snapshot = ST_MONITOR_STATUS_SNAPSHOT.Empty;
     private DateTimeOffset _lastCommunicationPoll = DateTimeOffset.MinValue;
     private long? _lastSuccessfulMotorPollTimestamp;
-    private DateTimeOffset _lastLaserPoll = DateTimeOffset.MinValue;
     private DateTimeOffset _lastAttenuatorPoll = DateTimeOffset.MinValue;
     private DateTimeOffset _lastBetPoll = DateTimeOffset.MinValue;
     private DateTimeOffset _lastPowerMeterPoll = DateTimeOffset.MinValue;
@@ -54,10 +53,39 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
 
     public ST_MONITOR_STATUS_SNAPSHOT GetSnapshot()
     {
+        ST_MONITOR_STATUS_SNAPSHOT snapshot;
         lock (_snapshotLock)
+            snapshot = _snapshot;
+
+        var context = GetContext();
+        if (context.SelectedTab != "LASER")
+            return snapshot;
+
+        // The optics reader already polls each head. Use one complete sample from the selected head.
+        var number = context.LaserNumber;
+        ST_TALON_STATUS talon;
+        if (interfaceManager.IsSimul(EN_EQP_MODULE.TalonLaser, number))
+            talon = interfaceManager.GetCachedTalonStatus(number);
+        else
         {
-            return _snapshot;
+            var shared = interfaceManager.OpticSnapshots.GetLaser(number);
+            talon = shared.State == "OK" && shared.Value?.Talon is { } measured
+                ? measured
+                : ST_TALON_STATUS.Empty with
+                {
+                    LastError = EN_TALON_ERROR.Error,
+                    StatusMessage = shared.State == "LOADING" ? "조회 대기" : $"{shared.State} · {shared.Detail}"
+                };
         }
+
+        return snapshot with
+        {
+            TalonStatus = talon,
+            DeviceStatus = snapshot.DeviceStatus with
+            {
+                Laser = new(talon.LaserOn, talon.ShutterOpen, talon.GateOpen, talon.OutputPower) { Talon = talon }
+            }
+        };
     }
 
     public void RefreshMelsecNow() => PollMelsec(CancellationToken.None);
@@ -79,11 +107,6 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
 
         var context = GetContext();
         var now = DateTimeOffset.Now;
-        void PollLaserCallback(global::System.Threading.CancellationToken token)
-        {
-            PollLaser(context.LaserNumber, token);
-        }
-
         void PollAttenuatorCallback(global::System.Threading.CancellationToken token)
         {
             PollAttenuator(context.AttenuatorNumber, token);
@@ -104,9 +127,6 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
             {
                 case "XPS":
                     SchedulePoll(PollMotorWhenDue, communicationPoll: false);
-                    break;
-                case "LASER" when IsDue(ref _lastLaserPoll, now, ActiveInterval):
-                    SchedulePoll(PollLaserCallback, communicationPoll: false);
                     break;
                 case "ATTENUATOR" when IsDue(ref _lastAttenuatorPoll, now, ActiveInterval):
                     SchedulePoll(PollAttenuatorCallback, communicationPoll: false);
@@ -191,27 +211,6 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
                 {
                     Motors = motors
                 }
-            };
-        }
-
-        UpdateSnapshot(SelectValue);
-    }
-
-    private void PollLaser(int laserNumber, CancellationToken cancellationToken)
-    {
-        var talonStatus = interfaceManager.IsConnect(EN_EQP_MODULE.TalonLaser, laserNumber)
-            ? interfaceManager.RefreshTalonLaserStatus(laserNumber, cancellationToken, suppressCommandLog: true)
-            : ST_TALON_STATUS.Empty with { StatusMessage = "OFFLINE", LastError = EN_TALON_ERROR.Timeout };
-        var laserStatus = new ST_LASER_STATUS(talonStatus.LaserOn, talonStatus.ShutterOpen, talonStatus.GateOpen, talonStatus.OutputPower);
-        global::Drilling.UI.Menu.Menus.ST_MONITOR_STATUS_SNAPSHOT SelectValue(global::Drilling.UI.Menu.Menus.ST_MONITOR_STATUS_SNAPSHOT snapshot)
-        {
-            return snapshot with
-            {
-                DeviceStatus = snapshot.DeviceStatus with
-                {
-                    Laser = laserStatus
-                },
-                TalonStatus = talonStatus
             };
         }
 
@@ -483,7 +482,7 @@ internal sealed record ST_MONITOR_STATUS_SNAPSHOT(
         ST_POWER_METER_STATUS.Empty
     ), 
         [], 
-        ST_TALON_STATUS.Empty, 
+        ST_TALON_STATUS.Empty with { LastError = EN_TALON_ERROR.Error, StatusMessage = "사용 헤드 없음" },
         ST_PICO_MOTOR_STATUS.Empty, 
         new Dictionary<string, ST_MONITOR_MELSEC_VALUE>(StringComparer.OrdinalIgnoreCase)
     );

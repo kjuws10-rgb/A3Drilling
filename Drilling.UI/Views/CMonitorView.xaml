@@ -1076,9 +1076,16 @@
                             <RowDefinition Height="*" />
                         </Grid.RowDefinitions>
 
-                        <TextBlock Text="Laser Control / Command"
-                                   Style="{StaticResource PanelTitle}"
-                                   FontSize="18" />
+                        <DockPanel>
+                            <TextBlock Text="Laser Control / Command"
+                                       Style="{StaticResource PanelTitle}"
+                                       FontSize="18" />
+                            <TextBlock Text="{Binding CurrentScreen.Monitor.LaserFeedbackText}"
+                                       ToolTip="{Binding CurrentScreen.Monitor.LaserFeedbackText}"
+                                       Margin="16,0,0,0" FontSize="15" FontWeight="SemiBold"
+                                       VerticalAlignment="Center" TextAlignment="Right"
+                                       TextTrimming="CharacterEllipsis" />
+                        </DockPanel>
 
                         <ItemsControl Grid.Row="1"
                                       ItemsSource="{Binding CurrentScreen.Monitor.OperationButtons}"

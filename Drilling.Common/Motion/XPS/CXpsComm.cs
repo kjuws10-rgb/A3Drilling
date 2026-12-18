@@ -75,11 +75,12 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
     public override async Task Disconnect(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        // Once reconnects are suppressed, drain the active command and close the primary socket.
         SuppressAutoReconnect();
-        await _commLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _commLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            await Task.Run(CloseApi, cancellationToken).ConfigureAwait(false);
+            await Task.Run(CloseApi).ConfigureAwait(false);
             SetPrimaryState(EN_COMM_STATE.Offline);
         }
         finally
@@ -212,7 +213,9 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
         switch (command)
         {
             case "SERVO_ON":
-                if (IsNotInitializedStatus(ReadGroupStatusText(api, groupName)))
+                var servoOnStatusText = ReadGroupStatusText(api, groupName);
+                validateCommandGeneration?.Invoke();
+                if (IsNotInitializedStatus(servoOnStatusText))
                 {
                     CheckResult(api, api.GroupInitialize(groupName, out var servoOnInitError), servoOnInitError);
                     validateCommandGeneration?.Invoke();
@@ -229,7 +232,9 @@ internal sealed class CXpsComm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTI
 
                 return $"OK:AXIS:{axisName}:SERVO_OFF";
             case "HOME":
-                if (IsNotInitializedStatus(ReadGroupStatusText(api, groupName)))
+                var homeStatusText = ReadGroupStatusText(api, groupName);
+                validateCommandGeneration?.Invoke();
+                if (IsNotInitializedStatus(homeStatusText))
                 {
                     CheckResult(api, api.GroupInitialize(groupName, out var initializeError), initializeError);
                     validateCommandGeneration?.Invoke();

@@ -4254,34 +4254,73 @@
             return settings;
         }
 
-        private IReadOnlyDictionary<int, (double X, double Y)> CaptureManualScanOrigins(IReadOnlyList<ST_MANUAL_SHAPE_SCAN_ROUTE> routes, IReadOnlyList<ST_SYSTEM_PARAMETER> options, bool useCurrentPosition)
+        private async Task<IReadOnlyDictionary<int, (double X, double Y)>> CaptureManualScanOriginsAsync(
+            IReadOnlyList<ST_MANUAL_SHAPE_SCAN_ROUTE> routes, bool useCurrentPosition, CancellationToken cancellationToken)
         {
-            var origins = new Dictionary<int, (double X, double Y)>();
-            // Capture every selected Head before the first asynchronous file read or confirmation.
+            cancellationToken.ThrowIfCancellationRequested();
+            if (useCurrentPosition && (_stoppingMotionJog || _motionSession?.IsActive == true || IsManualMotionScriptActive))
+                throw new InvalidOperationException("수동 이동 또는 JOG 정지가 완료된 후 CurPos를 다시 눌러 주세요.");
+
             foreach (var route in routes)
             {
                 if (!_manager.automation.IsSimul(route.AutomationNo) && !_manager.automation.IsConnect(route.AutomationNo))
-                    throw new InvalidOperationException($"CONTROLLER {route.AutomationNo + 1}이 연결되어 있지 않습니다.");
-                if (!useCurrentPosition)
-                {
-                    origins.Add(route.HeadNo, (0, 0));
-                    continue;
-                }
-
-                var definitions = CScannerStatusSnapshotReader.BuildAxisDefinitions(options, route.HeadNo);
-                double ReadPosition(string role)
-                {
-                    var axis = definitions.Single(definition => definition.AxisName == role);
-                    var snapshot = _manager.automation.StatusSnapshots.GetAxis(axis.AxisReference, axis.AutomationNo, axis.AioNo, axis.ReadExtendedStatus);
-                    if (snapshot.State != "OK" || snapshot.Value is not { } status || !double.IsFinite(status.PositionFeedback))
-                        throw new InvalidOperationException($"HEAD {route.HeadNo:00} / {axis.AxisReference}의 현재 위치를 확인할 수 없습니다.\n" + $"상태: {snapshot.State}\n공통 위치 스냅샷이 갱신된 후 CurPos를 다시 눌러 주세요.");
-                    return status.PositionFeedback;
-                }
-
-                origins.Add(route.HeadNo, (ReadPosition("X"), ReadPosition("Y")));
+                    throw new InvalidOperationException($"HEAD {route.HeadNo:00} / {route.XAxis}, {route.YAxis} · CONTROLLER {route.AutomationNo + 1}이 연결되어 있지 않습니다.");
             }
 
+            if (!useCurrentPosition)
+                return routes.ToDictionary(route => route.HeadNo, _ => (0.0, 0.0));
+
+            // @좌표 [수동가공] CurPos - 이동 직전의 공용 표시값을 피하고, 모든 축을 확인한 후에만 스크립트를 생성한다.
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            var origins = new Dictionary<int, (double X, double Y)>(routes.Count);
+            foreach (var route in routes)
+            {
+                var x = await ReadManualScanPositionAsync(route, route.XAxis, timeout.Token, cancellationToken);
+                var y = await ReadManualScanPositionAsync(route, route.YAxis, timeout.Token, cancellationToken);
+                origins.Add(route.HeadNo, (x, y));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
             return origins;
+        }
+
+        private async Task<double> ReadManualScanPositionAsync(
+            ST_MANUAL_SHAPE_SCAN_ROUTE route, string axis, CancellationToken timeoutToken, CancellationToken cancellationToken)
+        {
+            var label = $"HEAD {route.HeadNo:00} / {axis}";
+            ST_AUTOMATION_AXIS_STATUS status;
+            try
+            {
+                // BASIC에도 현재 위치와 이동 완료 비트가 포함되므로 부가 센서는 조회하지 않는다.
+                status = await Task.Run(() => _manager.automation.ReadAxisStatusByNameNoLog(
+                    axis, route.AutomationNo, 0, false, timeoutToken), timeoutToken).WaitAsync(timeoutToken);
+                timeoutToken.ThrowIfCancellationRequested();
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"{label} 현재 위치 조회 시간이 초과되었습니다. 통신 상태를 확인해 주세요.");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                throw new InvalidOperationException($"{label} 현재 위치 조회 실패\n{ex.Message}", ex);
+            }
+
+            return ValidateManualScanPosition(status, route.AutomationNo, axis, label);
+        }
+
+        private static double ValidateManualScanPosition(ST_AUTOMATION_AXIS_STATUS status, int controller, string axis, string label)
+        {
+            if (status.AutomationNo != controller || !string.Equals(status.AxisName, axis, StringComparison.OrdinalIgnoreCase)
+                || status.HasError || !double.IsFinite(status.PositionFeedback) || !double.IsFinite(status.PositionCommand)
+                || status.IsMotionDone is null || status.IsInPosition is null)
+                throw new InvalidOperationException($"{label}의 현재 위치 또는 이동 완료 상태를 확인할 수 없습니다. 축 상태와 통신을 확인해 주세요.");
+            if (!status.Able)
+                throw new InvalidOperationException($"{label}의 서보가 꺼져 있습니다. 축 상태를 확인해 주세요.");
+            if (status.IsMotionDone != true || status.IsInPosition != true)
+                throw new InvalidOperationException($"{label}의 이동 및 위치 결정이 완료된 후 CurPos를 다시 눌러 주세요.");
+
+            return status.PositionFeedback;
         }
 
         private static ST_MANUAL_SCAN_POSITION ResolveManualScanPosition(
@@ -4434,7 +4473,7 @@
         {
             var options = _manager.Setting().LoadSection(EN_SETTING_TAB.Option, cancellationToken);
             var routes = BuildManualShapeScanRoutes(options, SelectedManualHeadNos);
-            var origins = CaptureManualScanOrigins(routes, options, useCurrentPosition);
+            var origins = await CaptureManualScanOriginsAsync(routes, useCurrentPosition, cancellationToken);
             var programs = new List<ST_MANUAL_SHAPE_SCAN_PROGRAM>(routes.Count);
             foreach (var route in routes)
             {
@@ -4723,7 +4762,7 @@
         {
             var options = _manager.Setting().LoadSection(EN_SETTING_TAB.Option, cancellationToken);
             var routes = BuildManualShapeScanRoutes(options, SelectedManualHeadNos);
-            var origins = CaptureManualScanOrigins(routes, options, useCurrentPosition);
+            var origins = await CaptureManualScanOriginsAsync(routes, useCurrentPosition, cancellationToken);
             var programs = new List<ST_MANUAL_SHAPE_SCAN_PROGRAM>(routes.Count);
             foreach (var route in routes)
             {
