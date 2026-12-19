@@ -1581,8 +1581,8 @@
             "10000", 
             "2", 
             "0", 
-            "Spec 0.10 Config_Map Word Detail(가공) D176:I176 PROCESS_LDPRO_ALIVE; 1초마다 On Off 점멸; raw 0/10000; logical 0/1; 자동 송신 연결은 후속 작업; USE=0", 
-            use: false
+            "Spec 0.10 Config_Map Word Detail(가공) D176:I176 PROCESS_LDPRO_ALIVE; 1초마다 자동 ON/OFF; raw 0/10000; logical 0/1",
+            use: true
         ), 
             Row(
             "PROCESS_LDPRO_AUTO", 

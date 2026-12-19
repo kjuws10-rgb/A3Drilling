@@ -61,6 +61,10 @@ namespace Drilling.Common.Interface
         private long _lastMonitorPoll;
         private int _pollGeneration;
         private int _nextPollBlock;
+        public const string ProcessAliveId = "PROCESS_LDPRO_ALIVE";
+        private volatile ST_MELSEC_MAP_DATA? _processAliveOutput;
+        private long _nextProcessAliveAt;
+        private bool _processAliveOn;
         public const string StageAlignBusyWordId = "STAGE_MCC_BUSY_FLAGS";
         public const string StageProtectWindowCountId = "PTW_TRAY_COUNT";
         public const string StageProtectWindowCompleteId = "PTW_EXCHANGE_SEQ_COMPLETE";
@@ -202,34 +206,85 @@ namespace Drilling.Common.Interface
         {
             try
             {
-                CMelsecWriteCommand? activeCommand = GetActiveWriteCommand();
-                if (activeCommand != null)
-                {
+                if (GetActiveWriteCommand() is { } activeCommand)
                     ProcessWriteCommand(activeCommand);
-                    PollNextCacheBlock();
-                    return;
-                }
-
-                CMelsecThreadRequest? request = GetThreadRequest();
-                if (request != null)
-                {
+                else if (GetThreadRequest() is { } request)
                     ProcessThreadRequest(request);
-                    PollNextCacheBlock();
-                    return;
-                }
-
-                CMelsecWriteCommand? writeCommand = GetQueuedWriteCommand();
-                if (writeCommand != null)
-                {
+                else if (GetQueuedWriteCommand() is { } writeCommand)
                     ActivateWriteCommand(writeCommand);
-                }
 
                 PollNextCacheBlock();
+                SendProcessAliveIfDue();
             }
             finally
             {
                 FlushMelsecLogs();
                 PublishMelsecTimings();
+            }
+        }
+
+        // @통신 [MELSEC] 가공 PC 출력 전용. W4000 OPTIC 수신과 독립적으로 동작한다.
+        private static ST_MELSEC_MAP_DATA? ResolveProcessAlive(Dictionary<string, ST_MELSEC_MAP_DATA> map)
+        {
+            if (!map.TryGetValue(ProcessAliveId, out var row) || row is not
+                { Use: true, DeviceNo: 0, DataType: EN_MELSEC_DATA_TYPE.DWord, Direction: EN_MELSEC_DIRECTION.Out,
+                  Access: EN_MELSEC_ACCESS.ReadWrite, Length: 2, ReadScale: 0.0001, WriteScale: 10000 }
+                || !row.Address.Equals("W8007", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            // W8008도 같은 DWORD의 일부다. 별칭이 겹치거나 범위를 검증할 수 없으면 송신하지 않는다.
+            try
+            {
+                return map.Values.Any(other => !ReferenceEquals(row, other) && other.DeviceNo == row.DeviceNo &&
+                    other.Address.TrimStart().StartsWith("W", StringComparison.OrdinalIgnoreCase) && OverlapsWords(row, other))
+                    ? null : row;
+            }
+            catch (Exception ex) when (ex is FormatException or InvalidDataException or InvalidOperationException
+                or NotSupportedException or OverflowException or ArgumentException)
+            {
+                return null;
+            }
+        }
+
+        private void SendProcessAliveIfDue()
+        {
+            var row = _processAliveOutput;
+            if (row is null || Stopwatch.GetTimestamp() < _nextProcessAliveAt
+                || !_acceptRequests || IsPaused || IsStopRequested() || !_interfaceManager.IsConnect(EN_EQP_MODULE.Melsec, row.DeviceNo))
+                return;
+
+            // 제어 명령을 먼저 전송한다. 장시간 확인 대기 중에도 Alive는 같은 통신 스레드에서 갱신한다.
+            if (Process is not (EN_MELSEC_PROCESS.Ready or EN_MELSEC_PROCESS.WaitReadback))
+                return;
+            lock (_pollLock)
+                if (_pollDeviceBackoff.TryGetValue(row.DeviceNo, out var until) && until > DateTimeOffset.UtcNow)
+                    return;
+            if (!_interfaceManager.IsSimul(EN_EQP_MODULE.Melsec, row.DeviceNo))
+                lock (_ioLock)
+                    if (!_melsecNetPaths.ContainsKey(row.DeviceNo))
+                        return;
+
+            if (!ReferenceEquals(row, _processAliveOutput) || !_acceptRequests || IsPaused || IsStopRequested())
+                return;
+
+            // 매 주기 한 번만 시도한다. 승인된 쓰기만 다음 위상을 바꾸며 화면 값은 중앙 재수신으로 확인한다.
+            try
+            {
+                int raw = EncodeIntegerValue(row, _processAliveOn ? 0 : row.WriteScale);
+                WriteWords(row, ParseAddress(row.Address), Int32ToWords(raw, row.Length), CancellationToken.None, "PROCESS_ALIVE");
+                _processAliveOn = !_processAliveOn;
+            }
+            catch (Exception ex)
+            {
+                _logManager?.WriteInterfaceError(EN_EQP_MODULE.Melsec, ProcessAliveId, "W8007 ALIVE", ex.Message);
+            }
+            finally
+            {
+                // 통상적인 스레드 지연은 누적하지 않는다. 50ms 넘게 늦으면 재개 시점부터 새로 센다.
+                var now = Stopwatch.GetTimestamp();
+                var late = now - _nextProcessAliveAt;
+                _nextProcessAliveAt = (_nextProcessAliveAt == 0 || late > Stopwatch.Frequency / 20
+                    ? now : _nextProcessAliveAt) + Stopwatch.Frequency;
             }
         }
 
@@ -1979,6 +2034,8 @@ namespace Drilling.Common.Interface
             cancellationToken.ThrowIfCancellationRequested();
             var data = GetMapData(id);
             EnsureDataType(data, dataTypes);
+            if (data.Id.Equals(ProcessAliveId, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("W8007 ALIVE는 자동 송신 전용입니다.");
             if (data.Access == EN_MELSEC_ACCESS.Read)
             {
                 throw new InvalidOperationException($"MELSEC map is read only: {FormatMap(data)}");
@@ -2769,6 +2826,7 @@ namespace Drilling.Common.Interface
                 }
             }
 
+            var processAlive = ResolveProcessAlive(map);
             var blocks = BuildPollBlocks(items, monitorOnly: false);
             var monitorBlocks = BuildPollBlocks(onDemand, monitorOnly: true);
             lock (_pollLock)
@@ -2776,6 +2834,7 @@ namespace Drilling.Common.Interface
                 lock (_mapLock)
                 {
                     _map = map;
+                    _processAliveOutput = processAlive;
                     Volatile.Write(ref _mapSnapshot, sortedMap);
                 }
                 _pollGeneration++;

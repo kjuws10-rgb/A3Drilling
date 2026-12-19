@@ -7704,7 +7704,7 @@ namespace Drilling.UI.Menu.Menus
         {
             get
             {
-                return Access is "W" or "RW";
+                return (Access is "W" or "RW") && !Id.Equals(CMelsec.ProcessAliveId, StringComparison.OrdinalIgnoreCase);
             }
         }
 
