@@ -1,5 +1,4 @@
 ﻿using System.Diagnostics;
-using System.Globalization;
 using Drilling.Common.Interface;
 using Drilling.Common.Managers;
 using Drilling.Common.Motion;
@@ -16,7 +15,11 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
     private static readonly TimeSpan CommunicationInterval = TimeSpan.FromSeconds(1);
     private readonly object _contextLock = new();
     private readonly object _snapshotLock = new();
-    private readonly object _melsecSnapshotLock = new();
+    // SchedulePoll serializes active-device work. Keep the selection tied to one immutable map.
+    private IReadOnlyList<ST_MELSEC_MAP_DATA>? _projectionMap;
+    private string? _projectionGroup;
+    private string[] _projectionIds = [];
+    public event Action<ST_MONITOR_MELSEC_FRAME>? MelsecSnapshotReady;
     private bool _isActive;
     private readonly SemaphoreSlim _motorPollLock = new(1, 1);
     private ST_MONITOR_POLLING_CONTEXT _context = ST_MONITOR_POLLING_CONTEXT.Default;
@@ -88,7 +91,7 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
         };
     }
 
-    public void RefreshMelsecNow() => PollMelsec(CancellationToken.None);
+    public void RequestMelsecSnapshot() => SchedulePoll(PollMelsec, communicationPoll: false);
 
     public Task RefreshMotorNowAsync(CancellationToken cancellationToken = default) =>
         Task.Run(() => PollMotorSerialized(true, cancellationToken), cancellationToken);
@@ -286,81 +289,36 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
 
     private void PollMelsec(CancellationToken cancellationToken)
     {
-        // @스레드 [MELSEC] 화면 반영 - WRITE 직후 수신한 값을 이전 그룹의 백그라운드 스냅샷이 덮지 않게 한다.
-        lock (_melsecSnapshotLock)
-            PublishMelsecSnapshot(GetContext().MelsecGroup, cancellationToken);
-    }
+        var context = GetContext();
+        if (!IsActive() || context.SelectedTab != "MELSEC")
+            return;
 
-    private void PublishMelsecSnapshot(string selectedGroup, CancellationToken cancellationToken)
-    {
-        var cachedValues = interfaceManager.Melsec.GetCachedSnapshot(out var mapRows);
-        var values = new Dictionary<string, ST_MONITOR_MELSEC_VALUE>(StringComparer.OrdinalIgnoreCase);
-        foreach (var row in CreateMelsecPollingRows(mapRows, selectedGroup))
+        var plc = interfaceManager.Melsec;
+        var group = context.MelsecGroup;
+        var map = plc.Map;
+        IReadOnlyDictionary<string, ST_MELSEC_CACHED_VALUE> values;
+        if (group == "ALL")
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (row.Access == EN_MELSEC_ACCESS.Write)
+            values = plc.GetCachedSnapshot(out map);
+        }
+        else
+        {
+            if (!ReferenceEquals(map, _projectionMap) || group != _projectionGroup)
             {
-                continue;
+                _projectionIds = map.Where(row => row.Use && row.Access != EN_MELSEC_ACCESS.Write
+                    && CMelsec.MatchesMonitorGroup(row, group)).Select(row => row.Id).ToArray();
+                _projectionMap = map;
+                _projectionGroup = group;
             }
 
-            if (!row.Use || !cachedValues.TryGetValue(row.Id, out var cached))
-            {
-                values[row.Id] = new ST_MONITOR_MELSEC_VALUE(row.Id, "-", row.Use ? "WAIT" : "DISABLED", row.Description, null);
-                continue;
-            }
-
-            var state = cached.IsValid ? "OK" : cached.State.ToString().ToUpperInvariant();
-            var value = cached.IsValid ? FormatMelsecValue(row, cached.Value)
-                : cached.State == EN_MELSEC_CACHE_STATE.Pending ? "-" : "ERR";
-            var message = CMelsecCachePresentation.Describe(cached);
-            if (cached.IsValid && value == "ERR" && row.DataType != EN_MELSEC_DATA_TYPE.String)
-            {
-                state = "ERROR";
-                message = $"{row.Id} has invalid {row.DataType} feedback. {message}";
-            }
-
-            values[row.Id] = new ST_MONITOR_MELSEC_VALUE(row.Id, value, state, message, cached.UpdatedAt);
+            values = plc.GetCachedSnapshot(_projectionIds, out var sampledMap);
+            if (!ReferenceEquals(map, sampledMap))
+                return; // The next pass will select IDs from the reloaded map.
         }
 
-        UpdateSnapshot(snapshot => snapshot with { MelsecValues = values });
-    }
-
-    private static IReadOnlyList<ST_MELSEC_MAP_DATA> CreateMelsecPollingRows(IReadOnlyList<ST_MELSEC_MAP_DATA> mapRows, string selectedGroup)
-    {
-        if (selectedGroup.Equals("ALL", StringComparison.OrdinalIgnoreCase))
-        {
-            return mapRows;
-        }
-
-        var rows = new Dictionary<string, ST_MELSEC_MAP_DATA>(StringComparer.OrdinalIgnoreCase);
-        foreach (var row in mapRows.Where(row => string.IsNullOrWhiteSpace(selectedGroup) || row.Group.Equals(selectedGroup, StringComparison.OrdinalIgnoreCase)))
-        {
-            rows[row.Id] = row;
-        }
-
-        foreach (var row in mapRows)
-        {
-            if (row.Id.StartsWith("IF_", StringComparison.OrdinalIgnoreCase) ||
-                row.Id.StartsWith("HANDSHAKE_", StringComparison.OrdinalIgnoreCase))
-            {
-                rows.TryAdd(row.Id, row);
-            }
-        }
-
-        return rows.Values.ToArray();
-    }
-
-    private static string FormatMelsecValue(ST_MELSEC_MAP_DATA row, object? value)
-    {
-        return row.DataType switch
-        {
-            EN_MELSEC_DATA_TYPE.Bit when value is bool bit => bit ? "ON" : "OFF",
-            EN_MELSEC_DATA_TYPE.Word or EN_MELSEC_DATA_TYPE.DWord when double.IsFinite(CMelsecCachePresentation.NumericValue(value)) =>
-                CMelsecCachePresentation.NumericValue(value).ToString("0.########", CultureInfo.InvariantCulture),
-            EN_MELSEC_DATA_TYPE.Double or EN_MELSEC_DATA_TYPE.Float when value is double number && double.IsFinite(number) => number.ToString("F3", CultureInfo.InvariantCulture),
-            EN_MELSEC_DATA_TYPE.String when value is string text => text,
-            _ => "ERR"
-        };
+        cancellationToken.ThrowIfCancellationRequested();
+        if (IsActive() && ReferenceEquals(context, GetContext()))
+            MelsecSnapshotReady?.Invoke(new(map, group, values));
     }
 
     private ST_MONITOR_POLLING_CONTEXT GetContext()
@@ -468,8 +426,7 @@ internal sealed record ST_MONITOR_STATUS_SNAPSHOT(
     ST_DEVICE_STATUS DeviceStatus, 
     IReadOnlyList<ST_DEVICE_COMM_STATUS> Communication, 
     ST_TALON_STATUS TalonStatus, 
-    ST_PICO_MOTOR_STATUS PicoMotorStatus, 
-    IReadOnlyDictionary<string, ST_MONITOR_MELSEC_VALUE> MelsecValues
+    ST_PICO_MOTOR_STATUS PicoMotorStatus
 )
 {
     public static ST_MONITOR_STATUS_SNAPSHOT Empty { get; } = new(
@@ -483,9 +440,10 @@ internal sealed record ST_MONITOR_STATUS_SNAPSHOT(
     ), 
         [], 
         ST_TALON_STATUS.Empty with { LastError = EN_TALON_ERROR.Error, StatusMessage = "사용 헤드 없음" },
-        ST_PICO_MOTOR_STATUS.Empty, 
-        new Dictionary<string, ST_MONITOR_MELSEC_VALUE>(StringComparer.OrdinalIgnoreCase)
+        ST_PICO_MOTOR_STATUS.Empty
     );
 }
 
-internal sealed record ST_MONITOR_MELSEC_VALUE(string Id, string Value, string State, string Message, DateTimeOffset? UpdatedAt);
+internal sealed record ST_MONITOR_MELSEC_FRAME(
+    IReadOnlyList<ST_MELSEC_MAP_DATA> Map, string Group,
+    IReadOnlyDictionary<string, ST_MELSEC_CACHED_VALUE> Values);

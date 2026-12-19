@@ -3,6 +3,7 @@ using Drilling.Common.Interface;
 
 // @시뮬 [MELSEC] 검증 - 가짜 API 외에 Native DLL을 요청하는 경로가 있으면 즉시 실패한다.
 NativeLibrary.SetDllImportResolver(typeof(CMelsec).Assembly, (_, _, _) => throw new DllNotFoundException("Native access forbidden"));
+await MonitorGroupTests.Run();
 
 static void Check(bool condition, string message)
 {

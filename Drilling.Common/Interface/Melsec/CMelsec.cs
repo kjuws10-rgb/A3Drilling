@@ -57,6 +57,8 @@ namespace Drilling.Common.Interface
         private readonly HashSet<PollBlock> _requestedPollBlockSet = new();
         private bool _serveRequestedPoll = true;
         private int _controlPollStreak;
+        private const int MonitorServiceIntervalMs = 100;
+        private long _lastMonitorPoll;
         private int _pollGeneration;
         private int _nextPollBlock;
         public const string StageAlignBusyWordId = "STAGE_MCC_BUSY_FLAGS";
@@ -2784,6 +2786,7 @@ namespace Drilling.Common.Interface
                 _requestedPollBlockSet.Clear();
                 _serveRequestedPoll = true;
                 _controlPollStreak = 0;
+                _lastMonitorPoll = Stopwatch.GetTimestamp();
                 _nextPollBlock = 0;
                 _pollDeviceBackoff.Clear();
                 _pollBlockById.Clear();
@@ -2803,7 +2806,10 @@ namespace Drilling.Common.Interface
         private static List<PollBlock> BuildPollBlocks(List<PollItem> items, bool monitorOnly)
         {
             var blocks = new List<PollBlock>();
-            foreach (var group in items.GroupBy(item => (item.Data.DeviceNo, item.Address.Device, ReadOnly: monitorOnly && item.Data.Access == EN_MELSEC_ACCESS.Read)))
+            // 단발 주소가 서로 인접해 있어도 다른 화면 그룹까지 읽지 않는다. 정기 폴링의 묶음은 유지한다.
+            foreach (var group in items.GroupBy(item => (item.Data.DeviceNo, item.Address.Device,
+                ReadOnly: monitorOnly && item.Data.Access == EN_MELSEC_ACCESS.Read,
+                MonitorGroup: monitorOnly && !IsSharedMonitorRow(item.Data) ? item.Data.Group.ToUpperInvariant() : null)))
             {
                 PollBlock? current = null;
                 foreach (var item in group.OrderBy(item => item.Address.Number).ThenBy(item => item.WordCount))
@@ -2832,35 +2838,56 @@ namespace Drilling.Common.Interface
             return blocks;
         }
 
-        // @통신 [MELSEC] 화면 조회 - 제어용 폴링 주기는 그대로 두고 단발 항목만 연속 주소 단위로 추가 요청한다.
-        public async Task RefreshMonitorAsync(bool full, CancellationToken token)
+        private static bool IsSharedMonitorRow(ST_MELSEC_MAP_DATA row) =>
+            row.Id.StartsWith("IF_", StringComparison.OrdinalIgnoreCase) ||
+            row.Id.StartsWith("HANDSHAKE_", StringComparison.OrdinalIgnoreCase);
+
+        public static bool MatchesMonitorGroup(ST_MELSEC_MAP_DATA row, string? selectedGroup) =>
+            string.IsNullOrWhiteSpace(selectedGroup) || selectedGroup.Equals("ALL", StringComparison.OrdinalIgnoreCase) ||
+            row.Group.Equals(selectedGroup, StringComparison.OrdinalIgnoreCase) || IsSharedMonitorRow(row);
+
+        public Task RefreshMonitorAsync(bool full, CancellationToken token) =>
+            RefreshMonitorAsync(full, null, token);
+
+        // @통신 [MELSEC] 자동 조회는 선택 그룹의 단발 RW만 읽고, 명시적 조회에만 해당 그룹의 정기 및 R 주소를 포함한다.
+        public async Task RefreshMonitorAsync(bool full, string? selectedGroup, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             if (!_acceptRequests || !IsRunning)
                 throw new InvalidOperationException("MELSEC communication is not running.");
 
+            selectedGroup = selectedGroup?.Trim();
             var targets = new List<(PollBlock Block, long Attempt)>();
             int generation;
             lock (_pollLock)
             {
+                token.ThrowIfCancellationRequested();
                 generation = _pollGeneration;
                 if (full)
                 {
                     foreach (var block in _pollBlocks)
                     {
+                        if (!block.Items.Exists(item => MatchesMonitorGroup(item.Data, selectedGroup)))
+                            continue;
                         block.NextReadAt = DateTimeOffset.MinValue;
                         targets.Add((block, block.AttemptNo));
                     }
                 }
                 foreach (var block in _monitorBlocks)
                 {
-                    if (!full && block.Items[0].Data.Access == EN_MELSEC_ACCESS.Read)
+                    var first = block.Items[0].Data;
+                    if ((!full && first.Access == EN_MELSEC_ACCESS.Read) || !MatchesMonitorGroup(first, selectedGroup))
                         continue;
-                    block.MonitorRequest = token;
+                    block.AddMonitorRequest(token);
                     targets.Add((block, block.AttemptNo));
                 }
             }
 
+            if (targets.Count == 0)
+                return;
+
+            const string timeoutMessage = "MELSEC 현재값 조회 시간이 초과되었습니다.";
+            var timedOut = false;
             var elapsed = Stopwatch.StartNew();
             try
             {
@@ -2879,11 +2906,8 @@ namespace Drilling.Common.Interface
                         }
                         if (elapsed.ElapsedMilliseconds >= DefaultWriteTimeoutMs)
                         {
-                            const string message = "MELSEC 현재값 조회 시간이 초과되었습니다.";
-                            foreach (var (block, attempt) in targets)
-                                if (block.MonitorOnly && block.AttemptNo == attempt)
-                                    SetBlockState(block, EN_MELSEC_CACHE_STATE.Stale, message);
-                            throw new TimeoutException(message);
+                            timedOut = true;
+                            throw new TimeoutException(timeoutMessage);
                         }
                     }
                     await Task.Delay(20, token).ConfigureAwait(false);
@@ -2892,9 +2916,17 @@ namespace Drilling.Common.Interface
             finally
             {
                 lock (_pollLock)
-                    foreach (var (block, _) in targets)
-                        if (block.MonitorRequest == token)
-                            block.MonitorRequest = null;
+                {
+                    foreach (var (block, attempt) in targets)
+                    {
+                        if (!block.MonitorOnly)
+                            continue;
+                        block.RemoveMonitorRequest(attempt, token);
+                        if (timedOut && _acceptRequests && generation == _pollGeneration &&
+                            block.AttemptNo == attempt && !block.HasMonitorRequest)
+                            SetBlockState(block, EN_MELSEC_CACHE_STATE.Stale, timeoutMessage);
+                    }
+                }
             }
         }
 
@@ -2978,33 +3010,61 @@ namespace Drilling.Common.Interface
                 _requestedPollBlocks.Enqueue(block);
         }
 
+        // @성능 [MELSEC] 주기 조회가 밀렸을 때만 최대 두 묶음을 이어서 처리한다.
+        // 공통 CtrlThread의 대기와 쓰기/확인 주기는 바꾸지 않는다.
         private void PollNextCacheBlock()
         {
-            // Share one worker wake across cheap reads. A full monitoring sweep must
-            // not become stale merely because the OS rounds the 2 ms thread wait up.
-            var elapsed = Stopwatch.StartNew();
-            for (var attempt = 0; attempt < 4; attempt++)
+            const int maxBatches = 3;
+            const int blocksPerBatch = 4;
+            const int batchBudgetMs = 8;
+            for (var batch = 0; batch < maxBatches; batch++)
             {
-                if (attempt > 0)
+                if (batch > 0)
+                    Thread.Yield();
+
+                var started = Stopwatch.GetTimestamp();
+                for (var i = 0; i < blocksPerBatch; i++)
                 {
-                    if (elapsed.ElapsedMilliseconds >= 8)
+                    if (IsStopRequested() || !_acceptRequests || IsPaused)
+                        return;
+                    if (i > 0 && Stopwatch.GetElapsedTime(started).TotalMilliseconds >= batchBudgetMs)
                         break;
-                    // Control/STOP/write work keeps priority over every extra poll.
-                    lock (_requestLock)
-                        if (_requestQueue.Count > 0 || !_acceptRequests)
-                            break;
-                    lock (_writeLock)
-                        if (_activeWriteCommand is not null || _writeQueue.Count > 0)
-                            break;
+
+                    // Every additional block yields to a queued control request or write.
+                    // An active write keeps its original one feedback poll per worker turn.
+                    if (batch != 0 || i != 0)
+                    {
+                        lock (_requestLock)
+                            if (_requestQueue.Count != 0)
+                                return;
+                        lock (_writeLock)
+                            if (_activeWriteCommand is not null || _writeQueue.Count != 0)
+                                return;
+                    }
+
+                    // No future polls are moved forward. An empty schedule returns to the normal wait.
+                    if (!TryPollNextCacheBlock())
+                        return;
                 }
-                if (!TryPollNextCacheBlock())
-                    break;
             }
         }
 
         // Caller holds _pollLock. Device failure backoff is never bypassed by priority.
         private bool PollDue(PollBlock block, DateTimeOffset now) => !block.IsReading && block.NextReadAt <= now
             && (!_pollDeviceBackoff.TryGetValue(block.DeviceNo, out var retryAt) || retryAt <= now);
+
+        private PollBlock? LateOpticBlock(string? id, DateTimeOffset now) =>
+            id is not null && _pollBlockById.TryGetValue(id, out var block) && PollDue(block, now)
+                && block.LastReadAt is { } last && (now - last).TotalMilliseconds > block.IntervalMs + MonitorServiceIntervalMs
+                ? block : null;
+
+        private PollBlock? FindPendingMonitorBlock(DateTimeOffset now)
+        {
+            foreach (var block in _monitorBlocks)
+                if (block.HasMonitorRequest && PollDue(block, now))
+                    return block;
+            return null;
+        }
 
         private bool TryPollNextCacheBlock()
         {
@@ -3044,24 +3104,27 @@ namespace Drilling.Common.Interface
                     var block = _pollBlocks[index];
                     if (!PollDue(block, now) || block.IsControl && _controlPollStreak >= 3)
                         continue;
+                    // @성능 [MELSEC] 정기 요청이 끊이지 않는 경우에도 화면 단발 요청을 처리한다.
+                    // 제어 3회 뒤의 일반 슬롯에서만 100ms당 한 번 허용하고, 밀린 슬롯은 다음 순번으로 유지한다.
+                    if (_controlPollStreak >= 3 && _requestedPollBlocks.Count == 0
+                        && Stopwatch.GetElapsedTime(_lastMonitorPoll).TotalMilliseconds >= MonitorServiceIntervalMs
+                        && FindPendingMonitorBlock(now) is { } pending)
+                    {
+                        // 지연된 OPTIC 표본은 화면 요청보다 먼저 수신한다. 유효성 판정과 타임아웃은 그대로 둔다.
+                        selected = LateOpticBlock(_opticAliveId, now) ?? LateOpticBlock(_opticRunAbleId, now) ?? pending;
+                        if (selected != block)
+                            _nextPollBlock = index;
+                        break;
+                    }
                     selected = block;
                 }
                 if (selected is null)
                     foreach (var block in _pollBlocks)
                         if (PollDue(block, now) && (selected is null || block.NextReadAt < selected.NextReadAt))
                             selected = block;
-                // @성능 [MELSEC] 추가 조회 - 제어 및 일반 폴링이 비었을 때만 한 블록씩 읽는다.
-                if (selected is null)
-                {
-                    foreach (var block in _monitorBlocks)
-                    {
-                        if (block.MonitorRequest is not { IsCancellationRequested: false } || !PollDue(block, now))
-                            continue;
-                        block.MonitorRequest = null;
-                        selected = block;
-                        break;
-                    }
-                }
+                selected ??= FindPendingMonitorBlock(now);
+                if (selected?.MonitorOnly == true)
+                    _lastMonitorPoll = Stopwatch.GetTimestamp();
                 if (selected is not null)
                 {
                     selected.IsReading = true;
@@ -3096,8 +3159,10 @@ namespace Drilling.Common.Interface
                     }
                 }
 
+                var started = Stopwatch.GetTimestamp();
                 var words = ReadWords(first, selected.Address, selected.WordCount, CancellationToken.None, suppressLog: true);
                 var receivedMs = Environment.TickCount64;
+                var received = Stopwatch.GetTimestamp();
                 var updatedAt = DateTimeOffset.UtcNow;
                 var cycle = ReadCycleNo;
                 var values = selected.Items.Select(item => (Item: item, Value: DecodePollingValue(item, words, selected.Start))).ToArray();
@@ -3125,6 +3190,7 @@ namespace Drilling.Common.Interface
                     selected.NextReadAt = selected.MonitorOnly ? DateTimeOffset.MinValue : updatedAt.AddMilliseconds(selected.IntervalMs);
                     _pollDeviceBackoff.Remove(selected.DeviceNo);
                 }
+                ObservePollTiming(selected, started, received);
             }
             catch (Exception exception)
             {
@@ -3199,7 +3265,22 @@ namespace Drilling.Common.Interface
         private sealed class PollBlock(PollItem first, bool monitorOnly)
         {
             public bool MonitorOnly { get; } = monitorOnly;
-            public CancellationToken? MonitorRequest { get; set; }
+            // 같은 블록을 기다리는 요청은 한 번의 수신을 공유한다. 탭 전환으로 취소한 요청만 분리한다.
+            private List<(long Attempt, CancellationToken Token)>? _monitorRequests;
+            public void AddMonitorRequest(CancellationToken token) => (_monitorRequests ??= []).Add((AttemptNo, token));
+            public void RemoveMonitorRequest(long attempt, CancellationToken token) => _monitorRequests?.Remove((attempt, token));
+            public bool HasMonitorRequest
+            {
+                get
+                {
+                    if (_monitorRequests is not null)
+                        foreach (var request in _monitorRequests)
+                            if (request.Attempt == AttemptNo && !request.Token.IsCancellationRequested)
+                                return true;
+                    return false;
+                }
+            }
+
             public bool LastAttemptFailed { get; set; }
             public List<PollItem> Items { get; } = [first];
             public int DeviceNo => Items[0].Data.DeviceNo;
@@ -3215,6 +3296,7 @@ namespace Drilling.Common.Interface
             public long AttemptNo { get; set; }
             public bool IsReading { get; set; }
             public DateTimeOffset? LastReadAt { get; set; }
+            public long LastTimedReceive { get; set; }
             public bool IsControl { get; set; } = IsControlPollItem(first);
         }
 #endregion

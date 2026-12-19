@@ -24,15 +24,67 @@ namespace Drilling.Common.Interface
                 _melsecTimingPeaks[kind] = (milliseconds, id);
         }
 
+        // @진단 [MELSEC] 단일 통신 스레드에서 성공한 블록만 집계한다. 단발 조회는 주기 비교에서 제외한다.
+        private int _regularReads, _monitorReads;
+        private double _readTotalMs, _readPeakMs, _processPeakMs;
+        private (string? Id, double GapMs, int ExpectedMs) _worstPollGap;
+
+        private void ObservePollTiming(PollBlock block, long started, long received)
+        {
+            if (_logManager is null)
+                return;
+
+            var readMs = Stopwatch.GetElapsedTime(started, received).TotalMilliseconds;
+            _readTotalMs += readMs;
+            _readPeakMs = Math.Max(_readPeakMs, readMs);
+            _processPeakMs = Math.Max(_processPeakMs, Stopwatch.GetElapsedTime(received).TotalMilliseconds);
+            if (block.MonitorOnly)
+            {
+                _monitorReads++;
+                return;
+            }
+
+            _regularReads++;
+            if (block.LastTimedReceive != 0)
+            {
+                var gap = Stopwatch.GetElapsedTime(block.LastTimedReceive, received).TotalMilliseconds;
+                // Compare lateness, not absolute gap: a 1 s poll is on time at 1 s.
+                if (_worstPollGap.Id is null || gap - block.IntervalMs > _worstPollGap.GapMs - _worstPollGap.ExpectedMs)
+                    _worstPollGap = (block.Items[0].Data.Id, gap, block.IntervalMs);
+            }
+            block.LastTimedReceive = received;
+        }
+
         private void PublishMelsecTimings()
         {
             if (_logManager is null || Stopwatch.GetElapsedTime(_melsecTimingReportedAt).TotalSeconds < 5)
                 return;
             _melsecTimingReportedAt = Stopwatch.GetTimestamp();
-            foreach (var pair in _melsecTimingPeaks)
-                _logManager.WriteInterfaceCommand(EN_EQP_MODULE.Melsec, "MELSEC_CONTROL", "[MELSEC][지연 진단] " + pair.Key,
-                    FormattableString.Invariant($"최근 5초 최대={pair.Value.Milliseconds:0.0} ms | ID={pair.Value.Id}"));
-            _melsecTimingPeaks.Clear();
+            try
+            {
+                var count = _regularReads + _monitorReads;
+                if (count != 0)
+                {
+                    var gap = _worstPollGap.Id is null ? "" : FormattableString.Invariant(
+                        $" | 수신간격/설정={_worstPollGap.GapMs:0.#}/{_worstPollGap.ExpectedMs}ms {_worstPollGap.Id}");
+                    _logManager.WriteInterfaceCommand(EN_EQP_MODULE.Melsec, "MELSEC_CONTROL", "[MELSEC][주기 진단]",
+                        FormattableString.Invariant($"정기/단발={_regularReads}/{_monitorReads} | 읽기 평균/최대={_readTotalMs / count:0.00}/{_readPeakMs:0.00}ms | 반영 최대={_processPeakMs:0.00}ms") + gap);
+                }
+                foreach (var pair in _melsecTimingPeaks)
+                    _logManager.WriteInterfaceCommand(EN_EQP_MODULE.Melsec, "MELSEC_CONTROL", "[MELSEC][지연 진단] " + pair.Key,
+                        FormattableString.Invariant($"최근 5초 최대={pair.Value.Milliseconds:0.0} ms | ID={pair.Value.Id}"));
+            }
+            catch (Exception exception)
+            {
+                Debug.WriteLine("MELSEC timing log failed: " + exception.Message);
+            }
+            finally
+            {
+                _regularReads = _monitorReads = 0;
+                _readTotalMs = _readPeakMs = _processPeakMs = 0;
+                _worstPollGap = default;
+                _melsecTimingPeaks.Clear();
+            }
         }
 
         private sealed record MelsecLogSample(ushort[]? Words, EN_MELSEC_CACHE_STATE Quality, string Error);
