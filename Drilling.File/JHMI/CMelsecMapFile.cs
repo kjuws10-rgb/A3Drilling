@@ -1681,7 +1681,7 @@
         {
             // @통신 [MELSEC] OPTIC에서 보내는 1초 점멸을 여러 번 읽고 같은 주기로 운전 가능 신호를 읽는다. W400A는 배율을 적용하지 않는다.
             yield return Row("OPTIC_ALIVE", "OPTIC", "Optic Alive", 0, "W4000", "DWORD", "IN", "R",
-                "0.0001", "10000", "2", "200", "Optic PC 1초 ON/OFF");
+                "1", "1", "2", "200", "Optic PC 1초 ON/OFF");
             yield return Row("OPTIC_EQ_RUN_ABLE", "OPTIC", "EQ RUN ABLE", 0, "W400A", "DWORD", "IN", "R",
                 "1", "1", "2", "200", "Alive 확인 후 원시값 0 Run Unable / 101 Run Able");
             for (var camera = 0; camera <= 4; camera++)

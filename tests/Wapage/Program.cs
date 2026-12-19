@@ -31,7 +31,7 @@ try
     foreach (var id in added)
     {
         var item = rows[id];
-        var factor = id == "OPTIC_EQ_RUN_ABLE" ? 1d : 10000d;
+        var factor = id is "OPTIC_ALIVE" or "OPTIC_EQ_RUN_ABLE" ? 1d : 10000d;
         Check(item.Length == 2 && item.ReadScale == 1d / factor && item.WriteScale == factor && item.DeviceNo == 0, id);
         CMelsec.ValidateMapData(item);
     }

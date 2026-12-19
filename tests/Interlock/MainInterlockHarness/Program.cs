@@ -1,9 +1,11 @@
+using Drilling.Common.Alarm;
 using Drilling.Common.InterLock;
+using Drilling.File.JHMI;
 using Drilling.UI.Menu.Menus;
 
 static class Program
 {
-    static void Main()
+    static async Task Main(string[] args)
     {
         var items = Enumerable.Range(1, 8).SelectMany(head => new[]
         {
@@ -48,6 +50,7 @@ static class Program
         {
             (EN_INTERLOCK_LEVEL.Ok, "RUN ABLE", "W400A = 101", true),
             (EN_INTERLOCK_LEVEL.Error, "RUN UNABLE", "W400A = 0", false),
+            (EN_INTERLOCK_LEVEL.Error, "ALIVE ALARM", "W4000 ALIVE 10초 이상 동일값 수신", false),
             (EN_INTERLOCK_LEVEL.Warn, "INVALID", "W400A = 1", false),
             (EN_INTERLOCK_LEVEL.Warn, "INVALID", "W4000 STALE / W400A = 101", false),
             (EN_INTERLOCK_LEVEL.Warn, "OFFLINE", "MELSEC OFFLINE", false),
@@ -63,6 +66,49 @@ static class Program
             Require(displayed.Single(group => group.Item == "HEAD").State == "OK" && common.State == "NOT OK", "OPTIC isolation");
         }
         Console.WriteLine("PASS Main interlock groups");
+        await VerifyOpticAlarm(args.SingleOrDefault());
+    }
+
+    // Optional argument: path to the matching Config folder. Tests never update that folder.
+    static async Task VerifyOpticAlarm(string? config)
+    {
+        const string id = "OPTIC_ALIVE_TIMEOUT";
+        var temp = System.IO.Directory.CreateTempSubdirectory("optic-alarm-");
+        try
+        {
+            var catalog = new CAlarmListFile(temp.FullName);
+            System.IO.File.WriteAllText(catalog.FilePath,
+                "CODE,GROUP,ID,LEVEL,CAUSE,SOLUTION,CIM_ADRESS\n1,TEST,TEST,LIGHT,test,test,\n");
+            var fallback = catalog.Load().Single(r => r.Id == id);
+            if (config != null)
+            {
+                catalog = new CAlarmListFile(config);
+                Require(System.IO.File.ReadLines(catalog.FilePath).Count(line => line.StartsWith($"1319,OPTIC,{id},LIGHT,")) == 1,
+                    "Config alarm entry");
+                Require(catalog.Load().Single(r => r.Id == id) == fallback, "Config and legacy defaults differ");
+            }
+            var history = new History();
+            var alarms = new CAlarmManager(history);
+            alarms.InitializeDefinitions(catalog);
+            Require(alarms.SetAlarm(id) && !alarms.SetAlarm(id), "Suppress duplicate ALIVE alarms");
+            Require(alarms.CurAlarm.Single() is { Code: 1319, Severity: EN_ALARM_LEVEL.Warning }, "ALIVE level");
+            await alarms.FlushHistoryAsync();
+            Require(history.Count == 1, "Duplicate ALIVE history");
+            alarms.Reset();
+            Require(alarms.CurAlarm.Count == 0 && alarms.SetAlarm(id), "Re-arm on RESET");
+            await alarms.FlushHistoryAsync();
+            Require(history.Count == 2, "Record recurrence");
+            Console.WriteLine("PASS OPTIC_ALIVE_TIMEOUT 1319 LIGHT, catalog, deduplication, history and RESET");
+        }
+        finally { temp.Delete(true); }
+    }
+
+    private sealed class History : IAlarmHistoryStore
+    {
+        public int Count { get; private set; }
+        public void Append(ST_ALARM_DATA alarm) => Count++;
+        public ST_ALARM_HISTORY_RESULT Read(DateTime from, DateTime through, CancellationToken token = default)
+            => throw new NotSupportedException();
     }
 
     static ST_INTERLOCK_ITEM Check(int head, string name) => new(name, EN_INTERLOCK_LEVEL.Ok, "READY", "") { HeadNo = head };

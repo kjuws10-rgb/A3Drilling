@@ -5,6 +5,7 @@ public sealed partial class CMelsec
     private const int OpticDeviceNo = 0;
     private readonly COpticAliveMonitor _opticAlive = new();
     private readonly HashSet<string> _opticRunAbleIds = new(StringComparer.OrdinalIgnoreCase);
+    private bool _opticAlarmPending;
     private string? _opticAliveId;
     private string? _opticRunAbleId;
 
@@ -22,10 +23,11 @@ public sealed partial class CMelsec
                   PollMs: > 0 and < COpticAliveMonitor.ToggleIntervalMs })
                 return null;
 
-            // @통신 [MELSEC] 배율 검증 - W4000은 0/10000을 0/1로 환산하고 W400A는 DWORD 원시값 0/101을 유지한다.
+            // @통신 [MELSEC] 배율 검증 - W4000은 현재 원시 0/1과 기존 0/10000 맵을 지원한다. W400A는 원시 0/101만 사용한다.
             var row = rows[0].Data;
             var valid = rows[0].Address.Number == 0x4000
-                ? row is { DataType: EN_MELSEC_DATA_TYPE.DWord or EN_MELSEC_DATA_TYPE.Double, ReadScale: 0.0001 }
+                ? row is { DataType: EN_MELSEC_DATA_TYPE.DWord, ReadScale: 1, WriteScale: 1 }
+                    or { DataType: EN_MELSEC_DATA_TYPE.DWord or EN_MELSEC_DATA_TYPE.Double, ReadScale: 0.0001, WriteScale: 10000 }
                 : row is { DataType: EN_MELSEC_DATA_TYPE.DWord, ReadScale: 1, WriteScale: 1 };
             return valid ? NormalizeId(row.Id) : null;
         }
@@ -45,6 +47,50 @@ public sealed partial class CMelsec
         if (deviceNo == OpticDeviceNo)
             lock (_pollLock)
                 _opticAlive.Reset();
+    }
+
+    // @통신 [OPTIC] W400A의 조회 여부와 무관하게 W4000을 감시한다. 미주입 시뮬레이션의 기본 0은 수신값이 아니다.
+    private void ObserveOpticAlive(PollItem item, object? value, long cycle, long receivedMs, bool simulation)
+    {
+        if (simulation)
+        {
+            lock (_simulationLock)
+                if (!_simulationWords.ContainsKey(CreateSimulationKey(item.Data.DeviceNo, item.Address, 0)))
+                {
+                    _opticAlive.Reset();
+                    return;
+                }
+        }
+
+        var wasTimedOut = _opticAlive.IsTimedOut(receivedMs);
+        _opticAlive.Observe(value, cycle, receivedMs);
+        if (!wasTimedOut && _opticAlive.IsTimedOut(receivedMs))
+            _opticAlarmPending = true;
+    }
+
+    private bool IsOpticAlarmActive() =>
+        _opticAlive.IsTimedOut(Environment.TickCount64) && _acceptRequests &&
+        ThreadState == Drilling.Common.Threading.EN_CTRL_THREAD_STATE.Running &&
+        _interfaceManager.IsConnect(EN_EQP_MODULE.Melsec, OpticDeviceNo);
+
+    internal bool HasOpticAliveAlarm
+    {
+        get
+        {
+            lock (_pollLock)
+                return IsOpticAlarmActive();
+        }
+    }
+
+    // @알람 [OPTIC] 알람 감시 주기 사이에 점멸이 복구되더라도 이미 발생한 알람을 한 번 전달한다.
+    internal bool ConsumeOpticAliveAlarm()
+    {
+        lock (_pollLock)
+        {
+            var pending = _opticAlarmPending;
+            _opticAlarmPending = false;
+            return pending || IsOpticAlarmActive();
+        }
     }
 
     internal ST_MELSEC_CACHED_VALUE? GetOpticRunAble()
@@ -70,7 +116,7 @@ public sealed partial class CMelsec
         alive = WithPollingFreshness(_opticAliveId, alive, now);
         if (!alive.IsValid)
             return current with { Value = null, State = alive.State, ErrorMessage = "W4000 ALIVE " + alive.ErrorMessage };
-        if (alive.Value is not (0d or 1d))
+        if (!COpticAliveMonitor.IsLevel(alive.Value))
             return current with { Value = null, State = EN_MELSEC_CACHE_STATE.Error, ErrorMessage = "W4000 ALIVE 값 오류 (0/1)" };
         var reason = _opticAlive.GetInvalidReason(current.Value, current.ReadCycleNo, Environment.TickCount64);
         return reason is null ? current : current with { Value = null, State = EN_MELSEC_CACHE_STATE.Stale, ErrorMessage = reason };

@@ -268,7 +268,8 @@ public sealed class CManager
         _stationManager.StartProtectWindowCompletionMonitoring(() => _settingManager.GetValue(EN_SETTING_TAB.Option, "SELECT_RECIPE", "DRILL_A01"));
         _alarmManager.EnsureDefinitionsRequested();
         _alarmMotorSnapshots.Start();
-        _alarmManager.StartMonitoring(_settingManager, _automationManager, ReadAlarmDeviceSnapshot, _interLockManager, exception => CProgramOpenLog.Write("ALARM_MONITOR_FAILED", exception));
+        _alarmManager.StartMonitoring(_settingManager, _automationManager, ReadAlarmDeviceSnapshot, _interLockManager,
+            exception => CProgramOpenLog.Write("ALARM_MONITOR_FAILED", exception), _interfaceManager.Melsec.ConsumeOpticAliveAlarm);
     }
 
     public async Task StopBackgroundMonitoring()

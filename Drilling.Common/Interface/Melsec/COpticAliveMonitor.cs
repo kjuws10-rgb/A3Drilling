@@ -4,7 +4,8 @@ namespace Drilling.Common.Interface;
 internal sealed class COpticAliveMonitor
 {
     internal const int ToggleIntervalMs = 1000;
-    private const int TimeoutMs = 3 * ToggleIntervalMs;
+    private const int TimeoutMs = 10_000;
+    internal const string AlarmReason = "W4000 ALIVE 10초 이상 동일값 수신";
     private bool? _level;
     private long _lastReadMs;
     private long _lastChangeMs;
@@ -18,9 +19,16 @@ internal sealed class COpticAliveMonitor
         _qualifiedCycle = 0;
     }
 
+    // @통신 [MELSEC] DWORD 무배율 수신은 int, 기존 배율로 환산한 값은 double이다.
+    internal static bool IsLevel(object? value) => value is 0 or 1 or 0d or 1d;
+
+    // @알람 [OPTIC] 화면 조회나 판독 공백으로 고정 시간을 늘리지 않고 마지막 정상 표본까지의 시간만 센다.
+    internal bool IsTimedOut(long nowMs) => _level.HasValue && nowMs - _lastReadMs <= ToggleIntervalMs
+        && _lastReadMs - _lastChangeMs >= TimeoutMs;
+
     public void Observe(object? value, long readCycle, long nowMs)
     {
-        if (value is not (0d or 1d))
+        if (!IsLevel(value))
         {
             Reset();
             return;
@@ -30,7 +38,7 @@ internal sealed class COpticAliveMonitor
         if (_level.HasValue && nowMs - _lastReadMs > ToggleIntervalMs)
             Reset();
 
-        var on = value is 1d;
+        var on = value is 1 or 1d;
         _lastReadMs = nowMs;
         if (_level == on)
             return;
@@ -54,8 +62,8 @@ internal sealed class COpticAliveMonitor
             return "W4000 ALIVE 0/1 수신 대기";
         if (nowMs - _lastReadMs > ToggleIntervalMs)
             return "W4000 ALIVE 수신 지연";
-        if (nowMs - _lastChangeMs >= TimeoutMs)
-            return "W4000 ALIVE 3초 이상 변화 없음";
+        if (IsTimedOut(nowMs))
+            return AlarmReason;
         if (_changes < 2)
             return "W4000 ALIVE ON/OFF 양방향 전환 확인 중";
         if (runAbleCycle < _qualifiedCycle)

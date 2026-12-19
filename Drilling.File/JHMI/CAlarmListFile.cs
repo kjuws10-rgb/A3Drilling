@@ -28,6 +28,11 @@ public sealed class CAlarmListFile(string configRoot) : CAlarmListFileBase
             result.Add(new(code, CCsvParser.Get(row, "GROUP"), id, level,
                 CCsvParser.Get(row, "CAUSE"), CCsvParser.Get(row, "SOLUTION"), CCsvParser.Get(row, "CIM_ADRESS")));
         }
+        // @파일 [OPTIC] 기존 알람 목록에서 미사용 번호만 보완한다. 현장 정의를 덮어쓰지 않는다.
+        if (result.Count > 0 && !codes.Contains(1319) && !ids.Contains("OPTIC_ALIVE_TIMEOUT"))
+            result.Add(new(1319, "OPTIC", "OPTIC_ALIVE_TIMEOUT", "LIGHT",
+                "OPTIC ALIVE ALARM - W4000 동일값 10초 이상 수신",
+                "Optic PC 통신과 W4000의 1초 ON/OFF 전환을 확인한 후 ALARM RESET 하십시오.", ""));
         return result.OrderBy(row => row.Code).ToArray();
     }
 }

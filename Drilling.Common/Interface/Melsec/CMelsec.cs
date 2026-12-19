@@ -3114,7 +3114,7 @@ namespace Drilling.Common.Interface
                         _cachedValues[id] = new(id, pair.Value, EN_MELSEC_CACHE_STATE.Valid, updatedAt, cycle, "");
                         // @통신 [MELSEC] OPTIC 수신 - 새 폴링 응답만 ALIVE 표본으로 사용한다. 화면 조회는 제외한다.
                         if (id == _opticAliveId)
-                            _opticAlive.Observe(pair.Value, cycle, receivedMs);
+                            ObserveOpticAlive(pair.Item, pair.Value, cycle, receivedMs, IsSimulation(connection));
                         if (!selected.MonitorOnly)
                             SaveReadSnapshot(id, pair.Value);
                     }

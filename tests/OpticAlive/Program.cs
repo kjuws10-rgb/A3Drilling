@@ -9,41 +9,62 @@ static void Check(bool condition, string message)
     if (!condition) throw new InvalidOperationException(message);
 }
 
-foreach (var initial in new[] { 0d, 1d })
+// @시뮬 [MELSEC] 경계 검증 - DWORD 원시값과 기존 배율 환산값을 실제 캐시의 자료형으로 각각 검증한다.
+foreach (var (initial, opposite) in new (object, object)[] { (0, 1), (1, 0), (0d, 1d), (1d, 0d) })
 {
     var monitor = new COpticAliveMonitor();
-    bool Valid(long ms, long cycle = 20) => monitor.GetInvalidReason(101, cycle, ms) is null;
-    Check(!Valid(0), "Missing heartbeat");
-    monitor.Observe(initial, 1, 0);
-    monitor.Observe(initial, 2, 200);
-    Check(!Valid(200), "Static at startup");
-    monitor.Observe(1 - initial, 3, 1000);
-    Check(!Valid(1000), "One edge");
-    monitor.Observe(initial, 4, 2000);
-    Check(!Valid(2000, 3) && Valid(2000, 4), "Only W400A read after qualification");
-    Check(monitor.GetInvalidReason(0, 4, 2000) is null, "Zero is a valid Run Unable indication");
-    foreach (var invalid in new object?[] { null, -1, 1, 10000, 1010000, 101d })
-        Check(monitor.GetInvalidReason(invalid, 4, 2000) is not null, "Require raw DWORD 0 or 101");
-    for (int ms = 2200; ms <= 5000; ms += 200)
+    long cycle = 0;
+    void Sample(object level, long ms) => monitor.Observe(level, ++cycle, ms);
+    string? Reason(long ms) => monitor.GetInvalidReason(101, cycle, ms);
+    void Hold(object level, long start, bool qualified)
     {
-        monitor.Observe(initial, ms / 200, ms);
-        Check(Valid(ms, ms / 200) == (ms < 5000), "Three-second timeout with repeated fresh samples");
+        Sample(level, start);
+        for (int offset = 200; offset < 10000; offset += 200)
+        {
+            Sample(level, start + offset);
+            var reason = Reason(start + offset);
+            Check(reason != COpticAliveMonitor.AlarmReason && (reason is null) == qualified, "Early timeout");
+        }
+        Sample(level, start + 9999);
+        var last = Reason(start + 9999);
+        Check(last != COpticAliveMonitor.AlarmReason && (last is null) == qualified, "No alarm at 9,999 ms");
+        Check(!monitor.IsTimedOut(start + 10000), "Clock alone cannot extend the last reading");
+        Sample(level, start + 10000);
+        Check(monitor.IsTimedOut(start + 10000) && Reason(start + 10000) == COpticAliveMonitor.AlarmReason, "Alarm at 10,000 ms");
+        Sample(level, start + 10200);
+        Check(monitor.GetInvalidReason(0, cycle, start + 10200) == COpticAliveMonitor.AlarmReason, "Run Unable cannot mask ALIVE alarm");
     }
-    monitor.Observe(1 - initial, 26, 5200);
-    monitor.Observe(initial, 27, 6200);
-    Check(!Valid(6200, 28), "No pre-timeout edge reuse");
-    monitor.Observe(1 - initial, 28, 7200);
-    Check(Valid(7200, 29), "Recovered");
-    Check(!Valid(8201, 29), "Lost polling");
-    monitor.Observe(initial, 30, 8201);
-    Check(!Valid(8201, 31), "No pre-gap edge reuse");
-    monitor.Observe(1 - initial, 32, 9201);
-    monitor.Observe(initial, 33, 10201);
-    Check(Valid(10201, 34), "Recovered after polling gap");
-    monitor.Observe(0.0001d, 35, 10401);
-    Check(!Valid(10401, 36), "Malformed W4000");
+
+    Check(Reason(0) is not null, "Missing heartbeat");
+    Hold(initial, 0, false);
+    monitor.Reset();
+    Check(!monitor.IsTimedOut(11000), "Reset cancels live timeout");
+    Sample(initial, 11000);
+    Sample(opposite, 12000);
+    Check(Reason(12000) is not null, "One edge");
+    Sample(initial, 13000);
+    Check(monitor.GetInvalidReason(101, cycle - 1, 13000) is not null && Reason(13000) is null, "Only W400A read after qualification");
+    Check(monitor.GetInvalidReason(0, cycle, 13000) is null, "Zero is a valid Run Unable indication");
+    foreach (var invalid in new object?[] { null, -1, 1, 10000, 1010000, 101d })
+        Check(monitor.GetInvalidReason(invalid, cycle, 13000) is not null, "Require raw DWORD 0 or 101");
+    for (int ms = 13200; ms < 23000; ms += 200) Sample(initial, ms);
+    Hold(opposite, 22999, true); // Changing just before 10 s restarts the full timer.
+    Sample(initial, 33500);
+    Sample(opposite, 34500);
+    Check(Reason(34500) is { } waiting && waiting != COpticAliveMonitor.AlarmReason, "No pre-timeout edge reuse");
+    Sample(initial, 35500);
+    Check(Reason(35500) is null, "Recovered");
+    Check(Reason(36501) is not null, "Lost polling");
+    Check(Reason(45500) is { } lost && lost != COpticAliveMonitor.AlarmReason, "Missing samples are not a frozen signal");
+    Sample(opposite, 45500);
+    Check(Reason(45500) is not null, "No pre-gap edge reuse");
+    Sample(initial, 46500);
+    Sample(opposite, 47500);
+    Check(Reason(47500) is null, "Recovered after polling gap");
+    Sample(0.0001d, 47700);
+    Check(Reason(47700) is not null, "Malformed W4000");
 }
-Console.WriteLine("PASS: startup, both directions, Run Able cycle, timeout, polling gap, recovery, malformed values");
+Console.WriteLine("PASS: W4000 OFF/ON at startup and after qualification, 9999/10000 ms, timer reset, polling gap, recovery");
 
 static ST_MELSEC_MAP_DATA Row(string id, string address) => new(id, true, "OPTIC", id, 0, address,
     EN_MELSEC_DATA_TYPE.DWord, EN_MELSEC_DIRECTION.In, EN_MELSEC_ACCESS.Read, 0.0001, 10000, 2, 200, "");
@@ -53,11 +74,13 @@ var api = new MemoryApi { RunAble = 101 };
 var devices = new CInterfaceManager();
 using var plc = new CMelsec(devices, map: [alive, runAble], melsecNetApi: api);
 bool Qualified() => plc.GetOpticRunAble() is { IsValid: true };
-void Wait(Func<bool> success, string message) => Check(SpinWait.SpinUntil(success, 4000), message + " " + plc.GetOpticRunAble());
+void Wait(Func<bool> success, string message, int timeoutMs = 6000) =>
+    Check(SpinWait.SpinUntil(success, timeoutMs), message + " " + plc.GetOpticRunAble());
 void Pulse(short raw)
 {
     api.Alive = raw;
-    Wait(() => plc.GetCachedValue(alive.Id) is { IsValid: true, Value: double level } && level == raw * 0.0001, "Read W4000");
+    object expected = alive.ReadScale == 1 ? (object)(int)raw : raw * alive.ReadScale;
+    Wait(() => plc.GetCachedValue(alive.Id) is { IsValid: true } sample && Equals(sample.Value, expected), "Read W4000");
 }
 
 Check(!Qualified(), "Not running");
@@ -106,6 +129,33 @@ Pulse(0);
 Pulse(10000);
 Pulse(0);
 Wait(Qualified, "Alias by address");
+alive = alive with { ReadScale = 1, WriteScale = 1 };
+plc.ReloadMap([alive, runAble]);
+Pulse(0);
+Pulse(1);
+Pulse(0);
+Wait(Qualified, "Raw DWORD 0/1");
+Check(!plc.HasOpticAliveAlarm && !plc.ConsumeOpticAliveAlarm(), "No false alarm after startup, link failure or map reload");
+Wait(() => plc.GetOpticRunAble() is { IsValid: false, Value: null } sample && sample.ErrorMessage == COpticAliveMonitor.AlarmReason,
+    "Repeated fresh W4000=0 must suppress W400A=101", 16000);
+Wait(() => plc.HasOpticAliveAlarm, "Alarm is visible even before the alarm worker consumes it");
+Check(plc.GetCachedSnapshot()[runAble.Id].ErrorMessage == COpticAliveMonitor.AlarmReason, "Monitor and Main agree");
+Pulse(1);
+Pulse(0);
+Check(!Qualified(), "Require fresh qualification after alarm");
+Pulse(1);
+Wait(Qualified, "Recovered from ALIVE alarm");
+Check(!plc.HasOpticAliveAlarm, "Recovery clears the live alarm");
+Check(plc.ConsumeOpticAliveAlarm() && !plc.ConsumeOpticAliveAlarm(), "A recovered alarm must reach a delayed alarm worker exactly once");
+plc.ReloadMap([alive]);
+Pulse(1);
+Wait(() => plc.HasOpticAliveAlarm, "Frozen W4000=1 must raise ALIVE without a W400A map or screen", 16000);
+Check(plc.GetOpticRunAble() is null && plc.ConsumeOpticAliveAlarm() && plc.ConsumeOpticAliveAlarm(), "Active alarm persists across worker checks");
+var consumedAt = plc.GetCachedValue(alive.Id)!.ReadCycleNo;
+Wait(() => plc.GetCachedValue(alive.Id) is { IsValid: true, Value: 1 } sample && sample.ReadCycleNo > consumedAt,
+    "One more frozen sample after the alarm worker consumed this incident");
+Pulse(0);
+Check(!plc.HasOpticAliveAlarm && !plc.ConsumeOpticAliveAlarm(), "Recovered W4000 must not requeue the same incident");
 foreach (var wrong in new[] { runAble with { Address = "W4008" }, runAble with { DeviceNo = 1 }, runAble with { Length = 1 },
     runAble with { Direction = EN_MELSEC_DIRECTION.Out }, runAble with { ReadScale = 0.0001 }, runAble with { WriteScale = 10000 },
     runAble with { PollMs = 1000 }, runAble with { DataType = EN_MELSEC_DATA_TYPE.Double } })
@@ -115,4 +165,4 @@ foreach (var wrong in new[] { runAble with { Address = "W4008" }, runAble with {
 }
 plc.DeInitialize();
 Check(!Qualified(), "Stopped");
-Console.WriteLine("PASS: real polling code with a fake API, W4000 scaled 0/10000, W400A raw 0/101, failures, reopen and map changes");
+Console.WriteLine("PASS: fake API with real polling, W4000 raw 0/1 and scaled 0/10000, 10 s ALIVE alarm, W400A raw 0/101, failures, reopen and map changes");

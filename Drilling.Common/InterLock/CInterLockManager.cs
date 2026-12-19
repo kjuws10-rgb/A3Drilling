@@ -28,6 +28,10 @@
         // @알람 [MELSEC] OPTIC 표시 - Main의 상태 확인용으로만 평가하고 기존 가공 허가 조건은 유지한다.
         public static ST_INTERLOCK_ITEM EvaluateOptic(CMelsec? melsec)
         {
+            if (melsec?.HasOpticAliveAlarm == true)
+                return new ST_INTERLOCK_ITEM("OPTIC", EN_INTERLOCK_LEVEL.Error, "ALIVE ALARM", COpticAliveMonitor.AlarmReason)
+                    { Group = "OPTIC", BlocksAutoRun = false };
+
             var runAble = melsec?.GetOpticRunAble();
             var (level, state, detail) = runAble switch
             {
