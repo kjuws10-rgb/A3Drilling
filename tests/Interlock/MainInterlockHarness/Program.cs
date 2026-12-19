@@ -45,7 +45,7 @@ static class Program
         Require(!common.IsOk && common.Details.Count == 9 && common.Details[8].OpensHead is null &&
             common.Heads.All(head => head.IsOk), "common scanner signal only once");
 
-        // @보호 [MELSEC] 검증 - 운전 불가와 통신 무효는 모두 비정상이지만 Main의 상태 문구로 서로 구분한다.
+        // @보호 [MELSEC] 검증 - Main에는 종합 판정만 표시하고 상세 화면에는 OPTIC 원인을 유지한다.
         foreach (var (level, condition, detail, ok) in new[]
         {
             (EN_INTERLOCK_LEVEL.Ok, "RUN ABLE", "W400A = 101", true),
@@ -60,12 +60,18 @@ static class Program
             var optic = new ST_INTERLOCK_ITEM("OPTIC", level, condition, detail) { Group = "OPTIC" };
             var displayed = CMainInterlockGroups.Build([.. items, optic]);
             var summary = displayed.Single(group => group.Item == "OPTIC");
-            Require(summary.IsOk == ok && summary.State == condition, detail);
+            Require(summary.IsOk == ok && summary.State == (ok ? "OK" : "NOT OK"), $"OPTIC summary {condition}: {summary.State}");
             var row = summary.Details.Single();
-            Require(row.IsOk == ok && row.Condition == condition && row.Detail == detail, $"OPTIC detail {detail}");
+            Require(row.IsOk == ok && row.State == summary.State && row.Condition == condition && row.Detail == detail,
+                $"OPTIC detail {detail}");
             Require(displayed.Single(group => group.Item == "HEAD").State == "OK" && common.State == "NOT OK", "OPTIC isolation");
         }
-        Console.WriteLine("PASS Main interlock groups");
+        var offline = CInterLockManager.EvaluateOptic(null);
+        var offlineGroup = CMainInterlockGroups.Build([offline]).Single(group => group.Item == "OPTIC");
+        var mapGroup = CMainInterlockGroups.Build([offline with { State = "MAP" }]).Single(group => group.Item == "OPTIC");
+        Require(offlineGroup.State == "NOT OK" && offlineGroup.Details.Single().Condition == "OFFLINE", "OPTIC offline");
+        Require(mapGroup.State == "NOT OK" && !offlineGroup.SameContent(mapGroup), "OPTIC cause change must refresh details");
+        Console.WriteLine("PASS Main interlock groups and OPTIC OK/NOT OK with diagnostic details");
         await VerifyOpticAlarm(args.SingleOrDefault());
     }
 

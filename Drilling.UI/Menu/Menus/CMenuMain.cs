@@ -2724,8 +2724,7 @@
             Heads.Zip(other.Heads).All(pair => pair.First.SameContent(pair.Second));
 
         public bool IsOk => Details.Count > 0 && Details.All(detail => detail.IsOk);
-        // @상태 [MELSEC] 표시 - OPTIC은 통신 무효와 운전 불가를 구분하고 색상은 동일한 인터록 판정을 따른다.
-        public string State => Item == "OPTIC" && Details.Count == 1 ? Details[0].Condition : IsOk ? "OK" : "NOT OK";
+        public string State => IsOk ? "OK" : "NOT OK";
         public Brush StateBrush => CStatusBrush.ForDisplayState(IsOk ? "OK" : "NG");
     }
 
