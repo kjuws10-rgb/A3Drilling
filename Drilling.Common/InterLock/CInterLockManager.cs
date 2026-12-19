@@ -25,6 +25,22 @@
             Rule("Panel In Position", "PANEL_IN_POSITION", true, "OK", "Panel is not in position", EN_INTERLOCK_LEVEL.Warn, EN_INTERLOCK_TARGET.AutoRun), 
             Rule("Vacuum Check", "VACUUM_CHECK", true, "OK", "Vacuum check is off", EN_INTERLOCK_LEVEL.Warn, EN_INTERLOCK_TARGET.AutoRun)
         ];
+        // @알람 [MELSEC] OPTIC 표시 - Main의 상태 확인용으로만 평가하고 기존 가공 허가 조건은 유지한다.
+        public static ST_INTERLOCK_ITEM EvaluateOptic(CMelsec? melsec)
+        {
+            var runAble = melsec?.GetOpticRunAble();
+            var (level, state, detail) = runAble switch
+            {
+                null when melsec is null => (EN_INTERLOCK_LEVEL.Warn, "OFFLINE", "MELSEC 연결 대기"),
+                null => (EN_INTERLOCK_LEVEL.Warn, "MAP", "W4000 / W400A OPTIC 맵 확인 필요"),
+                { IsValid: false } => (EN_INTERLOCK_LEVEL.Warn, "INVALID", runAble.ErrorMessage),
+                { Value: 101 } => (EN_INTERLOCK_LEVEL.Ok, "RUN ABLE", "W4000 ALIVE 정상 · W400A EQ RUN ABLE = 101"),
+                { Value: 0 } => (EN_INTERLOCK_LEVEL.Error, "RUN UNABLE", "W4000 ALIVE 정상 · W400A EQ RUN ABLE = 0"),
+                _ => (EN_INTERLOCK_LEVEL.Warn, "INVALID", "W400A EQ RUN ABLE 값 오류 (0/101)")
+            };
+            return new ST_INTERLOCK_ITEM("OPTIC", level, state, detail) { Group = "OPTIC", BlocksAutoRun = false };
+        }
+
         public ST_INTERLOCK_SUMMARY Evaluate(ST_DEVICE_STATUS status)
             => Evaluate(status, null);
 

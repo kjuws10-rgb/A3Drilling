@@ -211,7 +211,10 @@
         }
     }
 
-    public sealed record ST_WAPAGE_ALIGNBASE_POINT(string Label, string VisionId, string BaseId, string RangeId);
+    public sealed record ST_WAPAGE_ALIGNBASE_POINT(string Label, string VisionId, string BaseId, string RangeId)
+    {
+        public int Camera { get; init; }
+    }
 
     // A complete published frame. The UI never reads the PLC or an editable recipe to display a run.
     public sealed record ST_DISTORTION_MEASUREMENT_SNAPSHOT(Guid RunId, ST_RECIPE_DEFINITION Recipe, string GlassId,
@@ -286,11 +289,11 @@
             _groups = CRunOptionSettings.Read(option).DistortionGroups.ToArray();
             var op = option.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
             _tolerance = CAlignOffsetTolerance.Parse(op.GetValueOrDefault(CAlignOffsetTolerance.SettingKey, "0.5"));
-            var resolution = Read(op, CSettingManager.AlignCameraResolutionKey);
-            var rangeMm = Read(op, CSettingManager.WapageAlignBaseToleranceKey);
-            if (resolution <= 0 || rangeMm < 0) throw new InvalidOperationException("Align 분해능은 양수, Wapage 허용범위는 0 이상이어야 합니다.");
-            var pixels = rangeMm / resolution;
-            if (!double.IsFinite(pixels)) throw new InvalidOperationException("Wapage pixel 범위를 계산할 수 없습니다.");
+            var selection = ST_WAPAGE_SELECTION.Read(option);
+            selection.Validate();
+            var pixels = selection.Used
+                ? CAlignWapageService.ToPixels(Read(op, CSettingManager.WapageAlignBaseToleranceKey), Read(op, CSettingManager.AlignCameraResolutionKey))
+                : 0;
             _ = new CAlignInterpolation(Keys(), Names(_groups).Where(name => name.StartsWith("DK", StringComparison.Ordinal)).ToArray());
             var rp = _recipe.Parameters.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
             foreach (var key in ParameterKeys(_groups)) _ = Read(rp, key);
@@ -307,17 +310,13 @@
             var control = new List<(string Id, double Value)> { ("PROCESS_DISTORTION_COUNT", _groups.Length) };
             for (var index = 0; index < 3; index++) control.Add(($"PROCESS_DISTORTION_INDEX_{index}", _groups.Contains(index) ? 1 : 0));
             for (var index = 0; index < 3; index++) control.Add(($"PROCESS_DISTORTION_INDEX_{index}_POSITION", _stageYPositions[index]));
-            var visionIds = Enumerable.Range(1, 4).SelectMany(camera => new[] { $"SVID_FINEALN_CAM{camera}_GLS_RESULT_X", $"SVID_FINEALN_CAM{camera}_GLS_RESULT_Y" }).ToArray();
-            // Validate every required route before the first PLC write. Source/result data are never fabricated.
-            _io.Validate(visionIds, false);
+            // @흐름 [Wapage] 조건분리 - 선택 CAM의 Vision/Base/Range만 사용한다. 일반 Distortion의 AK 4개와 선택 DK는 유지한다.
             _io.Validate(ParameterKeys(_groups).Select(ResultId).ToArray(), false);
-            _io.Validate(CAlignWapageService.Points.SelectMany(point => new[] { point.BaseId, point.RangeId }).Concat(control.Select(item => item.Id)).ToArray(), true);
-            Log($"측정 조건 동결 · Recipe={_recipe.Name}; Groups={string.Join(",", _groups)}; Count={_groups.Length}; Range={pixels:0.####} pixel; " + string.Join(",", control.Where(item => item.Id.EndsWith("_POSITION")).Select(item => $"{item.Id}={item.Value:0.####} mm")));
-            var vision = await _io.ReadValues(visionIds, token).ConfigureAwait(false);
-            await _io.SetBase(vision, token).ConfigureAwait(false);
-            await _io.SetRange(pixels, token).ConfigureAwait(false);
-            await _io.WriteValues(control.ToArray(), token).ConfigureAwait(false);
-            Log("Wapage Base/Range · Distortion Count/Index/Stage Y 기록 및 읽기 확인 완료");
+            var cameras = string.Join(",", Enumerable.Range(1, 4).Where(selection.Enabled));
+            var wapage = selection.Used ? $"CAM={cameras}; Range={pixels:0.####} pixel" : "OFF";
+            Log($"측정 조건 동결 · Recipe={_recipe.Name}; Groups={string.Join(",", _groups)}; Count={_groups.Length}; Wapage={wapage}; " + string.Join(",", control.Where(item => item.Id.EndsWith("_POSITION")).Select(item => $"{item.Id}={item.Value:0.####} mm")));
+            await _io.PrepareDistortion(selection, pixels, control, token).ConfigureAwait(false);
+            Log($"Wapage {wapage} · Distortion Count/Index/Stage Y 기록 및 읽기 확인 완료");
         }
         public async Task LoadResults(CancellationToken token)
         {
@@ -379,7 +378,7 @@
         private void Log(string text) { try { log?.Invoke(text); } catch (Exception error) { System.Diagnostics.Trace.TraceError("Distortion log failed: " + error); } }
     }
 
-    // Button-driven one-shot operations. No polling or automatic publication is added here.
+    // @통신 [Wapage] 공통전송 - 자동 시퀀스와 수동 설정은 같은 카메라 선택과 읽기 대조를 사용한다.
     public sealed class CAlignWapageService
     {
         // Vision source addresses stay unchanged. The user-confirmed destination order is
@@ -389,8 +388,39 @@
             var axis = index < 4 ? "X" : "Y";
             var camera = index % 4 + 1;
             return new ST_WAPAGE_ALIGNBASE_POINT($"CAM{camera} {axis} → {axis}{camera}", $"SVID_FINEALN_CAM{camera}_GLS_RESULT_{axis}",
-                $"PROCESS_WAPAGE_ALIGNBASE_{axis}{camera}", $"PROCESS_WAPAGE_ALIGNBASE_RAGNE_{axis}{camera}");
+                $"PROCESS_WAPAGE_ALIGNBASE_{axis}{camera}", $"PROCESS_WAPAGE_ALIGNBASE_RAGNE_{axis}{camera}") { Camera = camera };
         }).ToArray();
+
+        // @보호 [Wapage] 요청직렬화 - 화면별 서비스 인스턴스가 달라도 같은 PLC 조건을 동시에 변경할 수 없다.
+        private static readonly SemaphoreSlim Gate = new(1, 1);
+        private sealed class Guard : IDisposable
+        {
+            private int _released;
+            public void Dispose() { if (Interlocked.Exchange(ref _released, 1) == 0) Gate.Release(); }
+        }
+        public static IDisposable Enter() => Gate.Wait(0) ? new Guard()
+            : throw new InvalidOperationException("Distortion 측정 또는 Wapage 작업 중입니다. 완료 후 다시 시도하세요.");
+        internal static async Task<IDisposable> EnterAuto(CancellationToken token)
+        {
+            await Gate.WaitAsync(token).ConfigureAwait(false);
+            return new Guard();
+        }
+
+        public static double ToPixels(double toleranceMm, double resolution)
+        {
+            if (!(resolution > 0) || !double.IsFinite(resolution) || toleranceMm < 0 || !double.IsFinite(toleranceMm / resolution))
+                throw new InvalidOperationException("Align 분해능은 양수, Wapage 허용범위는 0 이상의 유한한 값이어야 합니다.");
+            return toleranceMm / resolution;
+        }
+        public static ST_WAPAGE_ALIGNBASE_POINT[] SelectedPoints(ST_WAPAGE_SELECTION selection) =>
+            Points.Where(point => selection.Enabled(point.Camera)).ToArray();
+        private static ST_WAPAGE_ALIGNBASE_POINT[] RequiredPoints(ST_WAPAGE_SELECTION selection)
+        {
+            selection.Validate();
+            if (!selection.Used) throw new InvalidOperationException("Setting > COMMON > ALIGN에서 Wapage Use를 ON으로 설정하세요.");
+            return SelectedPoints(selection);
+        }
+
         private readonly Func<IReadOnlyList<ST_MELSEC_MAP_DATA>> _map;
         private readonly Func<IReadOnlyList<ST_INTERFACE_COMM_STATUS>> _connections;
         private readonly Func<string, CancellationToken, double> _read;
@@ -423,19 +453,16 @@
             return map;
         }
 
-        public Task<IReadOnlyDictionary<string, double>> Load(CancellationToken token = default)
+        public Task<IReadOnlyDictionary<string, double>> Load(ST_WAPAGE_SELECTION selection, CancellationToken token = default)
         {
-            var visionOrder = Enumerable.Range(1, 4).SelectMany(camera => new[] { $"SVID_FINEALN_CAM{camera}_GLS_RESULT_X", $"SVID_FINEALN_CAM{camera}_GLS_RESULT_Y" });
-            var ids = visionOrder.Concat(Points.Select(point => point.BaseId)).Concat(Points.Select(point => point.RangeId)).ToArray();
-            Validate(ids, false);
-            return Task.Run<IReadOnlyDictionary<string, double>>(() => Read(ids, token), token);
+            var points = RequiredPoints(selection);
+            return ReadValues(points.SelectMany(point => new[] { point.VisionId, point.BaseId, point.RangeId }).ToArray(), token);
         }
         internal Task<IReadOnlyDictionary<string, double>> ReadValues(string[] ids, CancellationToken token)
         {
             Validate(ids, false);
             return Task.Run<IReadOnlyDictionary<string, double>>(() => Read(ids, token), token);
         }
-        internal Task<IReadOnlyDictionary<string, double>> WriteValues((string Id, double Value)[] values, CancellationToken token) => Write(values, token);
         private Dictionary<string, double> Read(IEnumerable<string> ids, CancellationToken token)
         {
             var values = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
@@ -448,16 +475,74 @@
             }
             return values;
         }
-        public Task<IReadOnlyDictionary<string, double>> SetBase(IReadOnlyDictionary<string, double> vision, CancellationToken token = default)
+        private static (string Id, double Value)[] BaseValues(ST_WAPAGE_ALIGNBASE_POINT[] points, IReadOnlyDictionary<string, double> vision)
         {
-            if (vision.Count != 8 || Points.Any(point => !vision.TryGetValue(point.VisionId, out var value) || !double.IsFinite(value)))
-                throw new InvalidOperationException("Vision X/Y 8개 값을 먼저 정상적으로 Load해 주세요.");
-            return Write(Points.Select(point => (point.BaseId, vision[point.VisionId])).ToArray(), token);
+            if (vision.Count != points.Length || points.Any(point => !vision.TryGetValue(point.VisionId, out var value) || !double.IsFinite(value)))
+                throw new InvalidOperationException("선택한 CAM의 Vision X/Y 값을 먼저 Load해 주세요.");
+            return points.Select(point => (point.BaseId, vision[point.VisionId])).ToArray();
         }
-        public Task<IReadOnlyDictionary<string, double>> SetRange(double pixels, CancellationToken token = default)
+        private static (string Id, double Value)[] RangeValues(ST_WAPAGE_ALIGNBASE_POINT[] points, double pixels)
         {
             if (!double.IsFinite(pixels) || pixels < 0) throw new InvalidOperationException("Wapage Range는 0 이상의 유한한 pixel 값이어야 합니다.");
-            return Write(Points.Select(point => (point.RangeId, pixels)).ToArray(), token);
+            return points.Select(point => (point.RangeId, pixels)).ToArray();
+        }
+        public Task<IReadOnlyDictionary<string, double>> SetBase(ST_WAPAGE_SELECTION selection, IReadOnlyDictionary<string, double> vision, CancellationToken token = default)
+            => Commit(selection, BaseValues(RequiredPoints(selection), vision), token);
+        public Task<IReadOnlyDictionary<string, double>> SetRange(ST_WAPAGE_SELECTION selection, double pixels, CancellationToken token = default)
+            => Commit(selection, RangeValues(RequiredPoints(selection), pixels), token);
+        public Task Publish(ST_WAPAGE_SELECTION selection, CancellationToken token = default) => Commit(selection, [], token);
+
+        internal async Task PrepareDistortion(ST_WAPAGE_SELECTION selection, double pixels, List<(string Id, double Value)> control, CancellationToken token)
+        {
+            selection.Validate();
+            if (selection.Used)
+            {
+                var points = RequiredPoints(selection);
+                var vision = await ReadValues(points.Select(point => point.VisionId).ToArray(), token).ConfigureAwait(false);
+                control.AddRange(BaseValues(points, vision));
+                control.AddRange(RangeValues(points, pixels));
+            }
+            await Commit(selection, control.ToArray(), token).ConfigureAwait(false);
+        }
+
+        // @통신 [Wapage] 활성화순서 - 전역 OFF를 확인한 뒤 CAM 4개와 측정 조건을 쓰고 대조한다. 최종 ON은 모든 확인이 끝난 경우에만 쓴다.
+        private async Task<IReadOnlyDictionary<string, double>> Commit(ST_WAPAGE_SELECTION selection, (string Id, double Value)[] data, CancellationToken token)
+        {
+            selection.Validate();
+            const string global = ST_WAPAGE_SELECTION.UseKey;
+            var cameras = Enumerable.Range(1, 4).Select(n => (Id: ST_WAPAGE_SELECTION.CameraKey(n), Value: selection.Enabled(n) ? 1d : 0d)).ToArray();
+            var ids = cameras.Select(item => item.Id).Prepend(global).ToArray();
+            var map = Validate(ids.Concat(data.Select(item => item.Id)).ToArray(), true);
+            for (var index = 0; index < ids.Length; index++)
+            {
+                var row = map[ids[index]];
+                var address = $"W{0x8070 + index * 2:X}";
+                if (!row.Address.Equals(address, StringComparison.OrdinalIgnoreCase) || row.DeviceNo != map[global].DeviceNo ||
+                    row.Length != 2 || row.ReadScale != 0.0001 || row.WriteScale != 10000)
+                    throw new InvalidOperationException($"{row.Id}의 MELSEC 매핑을 확인하세요. {address} / 2 Word / Read 0.0001 / Write 10000");
+                var alias = map.Values.FirstOrDefault(other => other.Use && other != row && CMelsec.OverlapsWords(row, other));
+                if (alias is not null)
+                    throw new InvalidOperationException($"{row.Id}({address})와 {alias.Id}({alias.Address})의 MELSEC 영역이 겹칩니다.");
+            }
+
+            await Write([(global, 0)], token).ConfigureAwait(false);
+            var result = await Write([.. cameras, .. data], token).ConfigureAwait(false);
+            if (selection.Used)
+            {
+                try { await Write([(global, 1)], token).ConfigureAwait(false); }
+                catch (Exception enableError)
+                {
+                    // @보호 [Wapage] 전역복구 - ON 요청 이후 읽기 실패나 취소 시 독립 제한 시간으로 OFF 복구를 확인한다.
+                    using var recovery = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    try { await Write([(global, 0)], recovery.Token).ConfigureAwait(false); }
+                    catch (Exception recoveryError)
+                    {
+                        throw new InvalidOperationException($"Wapage ON 확인과 OFF 복구에 실패했습니다. MELSEC을 확인하세요.\n{enableError.Message}\n{recoveryError.Message}", enableError);
+                    }
+                    throw;
+                }
+            }
+            return result;
         }
         private Task<IReadOnlyDictionary<string, double>> Write((string Id, double Value)[] values, CancellationToken token)
         {

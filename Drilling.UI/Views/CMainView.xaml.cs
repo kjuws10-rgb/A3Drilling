@@ -14,7 +14,7 @@ public partial class CMainView : UserControl
     private void OpenInterlockDetailsDialog(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { DataContext: ST_INTERLOCK_GROUP group }) return;
-        var dialog = new CInterlockDetailsDialog(group) { Owner = Window.GetWindow(this) };
+        var dialog = new CInterlockDetailsDialog(group, InterlockGrid) { Owner = Window.GetWindow(this) };
         dialog.ShowDialog();
     }
 

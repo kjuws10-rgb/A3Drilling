@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Run the polling code with an in-memory test API only. No application or SDK references. -->
+    <Compile Include="../../Drilling.Common/Threading/CtrlThread.cs" />
+    <Compile Include="../../Drilling.Common/Interface/Melsec/CMelsec.cs" />
+    <Compile Include="../../Drilling.Common/Interface/Melsec/CMelsec.InterfaceLog.cs" />
+    <Compile Include="../../Drilling.Common/Interface/Melsec/CMelsec.Optic.cs" />
+    <Compile Include="../../Drilling.Common/Interface/Melsec/COpticAliveMonitor.cs" />
+    <Compile Include="../../Drilling.Common/Interface/Melsec/CStageGlassDataMap.cs" />
+  </ItemGroup>
+</Project>

@@ -5842,6 +5842,8 @@
         private static readonly string[] TpmOutputs = [PrcTpmComplete, PrcTpmAble];
         private async Task RunDistortion(CancellationToken token)
         {
+            // @보호 [Wapage] 조건고정 - 자동 측정 준비부터 완료 신호 해제까지 수동 설정 전송을 차단한다.
+            using var wapage = await Drilling.Common.Correction.CAlignWapageService.EnterAuto(token).ConfigureAwait(false);
             _scenario = "DISTORTION";
             var work = _distortionActions ?? throw new InvalidOperationException("Distortion actions are not configured.");
             BeginLogCycle("DISTORTION");

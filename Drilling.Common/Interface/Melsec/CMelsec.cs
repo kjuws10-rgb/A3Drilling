@@ -244,6 +244,17 @@ namespace Drilling.Common.Interface
             get => Volatile.Read(ref _mapSnapshot);
         }
 
+        // @통신 [MELSEC] 기본 맵 보완 - 같은 장치의 별칭과 두 번째 word까지 확인한다.
+        public static bool OverlapsWords(ST_MELSEC_MAP_DATA left, ST_MELSEC_MAP_DATA right)
+        {
+            if (left.DeviceNo != right.DeviceNo || left.Address == "UNASSIGNED" || right.Address == "UNASSIGNED")
+                return false;
+            var a = ParseAddress(left.Address);
+            var b = ParseAddress(right.Address);
+            return a.Device == b.Device && a.Number < (long)b.Number + right.Length
+                && b.Number < (long)a.Number + left.Length;
+        }
+
         public static void ValidateMapData(ST_MELSEC_MAP_DATA data)
         {
             if (!double.IsFinite(data.ReadScale) || data.ReadScale == 0 || !double.IsFinite(data.WriteScale) || data.WriteScale == 0)
@@ -830,6 +841,7 @@ namespace Drilling.Common.Interface
                 _melsecNetPaths.Remove(deviceNo);
             }
 
+            ResetOpticConnection(deviceNo);
             int returnCode;
             try
             {
@@ -1234,7 +1246,7 @@ namespace Drilling.Common.Interface
             {
                 if (GetSimulationReadbackMode() == EN_MELSEC_SIMULATION_READBACK.CommunicationError && command.WriteData != null && IsSimulation(GetInterfaceData(command.WriteData)))
                 {
-                    RegisterReadFailure(-1);
+                    RegisterReadFailure(-1, command.WriteData.DeviceNo);
                     throw new IOException("[SIMULATION] MELSEC readback communication error.");
                 }
 
@@ -1625,8 +1637,10 @@ namespace Drilling.Common.Interface
             }
         }
 
-        private void RegisterReadFailure(int returnCode)
+        private void RegisterReadFailure(int returnCode, int deviceNo)
         {
+            // @보호 [MELSEC] 수신 오류 - 별도 로그를 생략하는 직접 읽기 실패도 이전 ALIVE 판정을 무효화한다.
+            ResetOpticConnection(deviceNo);
             lock (_readStateLock)
             {
                 _lastReadReturnCode = returnCode;
@@ -1702,7 +1716,7 @@ namespace Drilling.Common.Interface
             }
             catch (Exception exception)when (IsMelsecNetRuntimeException(exception))
             {
-                RegisterReadFailure(-1);
+                RegisterReadFailure(-1, data.DeviceNo);
                 if (suppressLog)
                 {
                     _interfaceManager.UpdateMelsecCommunicationState(interfaceData.Number, false, "mdReceiveEx", "", exception.Message);
@@ -1717,7 +1731,7 @@ namespace Drilling.Common.Interface
 
             if (returnCode != 0)
             {
-                RegisterReadFailure(returnCode);
+                RegisterReadFailure(returnCode, data.DeviceNo);
                 IOException exception = CreateMelsecNetReturnCodeException("mdReceiveEx", returnCode, interfaceData, option, path, requestedSize);
                 if (suppressLog)
                 {
@@ -1733,7 +1747,7 @@ namespace Drilling.Common.Interface
 
             if (actualSize != requestedSize)
             {
-                RegisterReadFailure(-5);
+                RegisterReadFailure(-5, data.DeviceNo);
                 string message = "mdReceiveEx size mismatch. RequestedSize=" + requestedSize.ToString(CultureInfo.InvariantCulture) + ", ActualSize=" + actualSize.ToString(CultureInfo.InvariantCulture);
                 if (suppressLog)
                 {
@@ -1890,6 +1904,7 @@ namespace Drilling.Common.Interface
 
         private void RegisterMelsecNetCommunicationError(ST_MELSEC_MAP_DATA data, ST_INTERFACE_DATA interfaceData, ST_MELSEC_NET_OPTION option, int path, int dataSize, string functionName, string detail)
         {
+            ResetOpticConnection(data.DeviceNo);
             RegisterCommunicationFailure();
             string message = "[I/F][COMM_ERROR] " + functionName + " / " + detail + " / " + FormatMelsecNetContext(option, path, dataSize, 0);
             WriteErrorLog(data, interfaceData, functionName, message);
@@ -2459,6 +2474,8 @@ namespace Drilling.Common.Interface
 
         private static bool IsOnDemandValueId(string id) => IsIofPositionId(id)
             || id is "HANDSHAKE_STG_DISTORTION_ABLE" or "HANDSHAKE_STG_DISTORTION_COMPLETE"
+            || id is "PROCESS_WAPAGE_USED" or "PROCESS_WAPAGE_CAM1_USED" or "PROCESS_WAPAGE_CAM2_USED"
+                or "PROCESS_WAPAGE_CAM3_USED" or "PROCESS_WAPAGE_CAM4_USED"
             || id.StartsWith("PROCESS_WAPAGE_ALIGNBASE_", StringComparison.OrdinalIgnoreCase)
             || id.StartsWith("PROCESS_DISTORTION_", StringComparison.OrdinalIgnoreCase)
             || id.StartsWith("DISTORTION_POS", StringComparison.OrdinalIgnoreCase)
@@ -2693,7 +2710,7 @@ namespace Drilling.Common.Interface
             throw new TimeoutException($"MELSEC fresh feedback timed out: {id}.");
         }
 
-        private ST_MELSEC_CACHED_VALUE WithCacheFreshness(string id, ST_MELSEC_CACHED_VALUE sample, DateTimeOffset now)
+        private ST_MELSEC_CACHED_VALUE WithPollingFreshness(string id, ST_MELSEC_CACHED_VALUE sample, DateTimeOffset now)
         {
             if (IsOnDemandValueId(id) && !_pollBlockById.ContainsKey(id))
                 return sample; // Last explicit readback, not live motion/safety feedback.
@@ -2760,6 +2777,7 @@ namespace Drilling.Common.Interface
                     Volatile.Write(ref _mapSnapshot, sortedMap);
                 }
                 _pollGeneration++;
+                BindOpticInputs(items);
                 _pollBlocks = blocks;
                 _monitorBlocks = monitorBlocks;
                 _requestedPollBlocks.Clear();
@@ -2941,6 +2959,8 @@ namespace Drilling.Common.Interface
         private void SetItemState(PollItem item, EN_MELSEC_CACHE_STATE state, string message)
         {
             var id = NormalizeId(item.Data.Id);
+            if (id == _opticAliveId || id == _opticRunAbleId)
+                _opticAlive.Reset();
             if (!_cachedValues.TryGetValue(id, out var previous) ||
                 (previous.State == state && previous.ErrorMessage == message && previous.Value is null))
                 return;
@@ -3077,6 +3097,7 @@ namespace Drilling.Common.Interface
                 }
 
                 var words = ReadWords(first, selected.Address, selected.WordCount, CancellationToken.None, suppressLog: true);
+                var receivedMs = Environment.TickCount64;
                 var updatedAt = DateTimeOffset.UtcNow;
                 var cycle = ReadCycleNo;
                 var values = selected.Items.Select(item => (Item: item, Value: DecodePollingValue(item, words, selected.Start))).ToArray();
@@ -3088,9 +3109,12 @@ namespace Drilling.Common.Interface
                     {
                         var id = NormalizeId(pair.Item.Data.Id);
                         var previousQuality = _cachedValues.TryGetValue(id, out var previous)
-                            ? WithCacheFreshness(id, previous, updatedAt).State : EN_MELSEC_CACHE_STATE.Pending;
+                            ? WithPollingFreshness(id, previous, updatedAt).State : EN_MELSEC_CACHE_STATE.Pending;
                         QueuePollReadLog(pair.Item, words, selected.Start, previousQuality, updatedAt);
                         _cachedValues[id] = new(id, pair.Value, EN_MELSEC_CACHE_STATE.Valid, updatedAt, cycle, "");
+                        // @통신 [MELSEC] OPTIC 수신 - 새 폴링 응답만 ALIVE 표본으로 사용한다. 화면 조회는 제외한다.
+                        if (id == _opticAliveId)
+                            _opticAlive.Observe(pair.Value, cycle, receivedMs);
                         if (!selected.MonitorOnly)
                             SaveReadSnapshot(id, pair.Value);
                     }

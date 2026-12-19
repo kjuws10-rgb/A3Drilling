@@ -352,7 +352,7 @@
 
             private set
             {
-                if (_interlockItems.Count == value.Count && _interlockItems.Zip(value).All(pair => pair.First.Item == pair.Second.Item && pair.First.Details.SequenceEqual(pair.Second.Details)))
+                if (_interlockItems.Count == value.Count && _interlockItems.Zip(value).All(pair => pair.First.SameContent(pair.Second)))
                     return;
                 SetSequenceProperty(ref _interlockItems, value);
             }
@@ -753,7 +753,7 @@
                 inspectionStatus.ModeText, 
                 inspectionStatus.RuleText, 
                 inspectionStatus.RuleVisibility, 
-                CMainInterlockGroups.Build(liveInterlockItems), 
+                BuildDisplayedInterlocks(liveInterlockItems),
                 BuildHeadParameters(previewParameters, activeHeadNos), 
                 BuildParameterTabs(), 
                 BuildOpticStatusTabs(), 
@@ -776,7 +776,7 @@
             var snapshot = stationManager.GetStatus(cancellationToken);
             var parameters = await LoadPreviewParameters(snapshot, cancellationToken);
             var items = LoadLiveInterlockItems(snapshot, parameters, cancellationToken);
-            InterlockItems = CMainInterlockGroups.Build(items);
+            InterlockItems = BuildDisplayedInterlocks(items);
             return items.Where(item => !CMainInterlockGroups.IsOk(item)).ToArray();
         }
 
@@ -807,7 +807,7 @@
             InspectionRuleText = inspectionStatus.RuleText;
             InspectionRuleVisibility = inspectionStatus.RuleVisibility;
             var liveInterlockItems = LoadLiveInterlockItems(snapshot, previewParameters, cancellationToken);
-            InterlockItems = CMainInterlockGroups.Build(liveInterlockItems);
+            InterlockItems = BuildDisplayedInterlocks(liveInterlockItems);
             HeadParameters = BuildHeadParameters(previewParameters, activeHeadNos);
             ScannerStatusHeadTabs = BuildScannerStatusHeadTabs(previewParameters);
             ProcessStep = snapshot.ProcessStep.ToString();
@@ -2077,6 +2077,10 @@
             };
         }
 
+        // @보호 [MELSEC] 표시 - OPTIC은 화면용 사본에만 추가해 기존 AUTO 진입 판정을 유지한다.
+        private IReadOnlyList<ST_INTERLOCK_GROUP> BuildDisplayedInterlocks(IReadOnlyList<InterlockItem> items) =>
+            CMainInterlockGroups.Build([.. items, CInterLockManager.EvaluateOptic(interfaceManager?.Melsec)]);
+
         private IReadOnlyList<Drilling.Common.InterLock.ST_INTERLOCK_ITEM> LoadLiveInterlockItems(ST_STATION_PROCESS_STATUS snapshot, IReadOnlyDictionary<string, string> previewParameters, CancellationToken cancellationToken)
         {
             return _interlockSnapshot.Read(() => stationManager.GetLiveInterlockItems(previewParameters, cancellationToken), snapshot.InterlockItems);
@@ -2615,6 +2619,7 @@
         public static IReadOnlyList<ST_INTERLOCK_GROUP> Build(IReadOnlyList<InterlockItem> items)
         {
             var groups = new Dictionary<string, List<ST_INTERLOCK_DETAIL>>(StringComparer.OrdinalIgnoreCase);
+            var checks = Enumerable.Range(1, 8).Select(_ => new List<ST_INTERLOCK_DETAIL>()).ToArray();
             void Add(string name, ST_INTERLOCK_DETAIL detail)
             {
                 if (!groups.TryGetValue(name, out var rows))
@@ -2626,15 +2631,41 @@
             {
                 var detail = new ST_INTERLOCK_DETAIL(item.Signal, IsOk(item), item.State, item.Detail);
                 var category = Category(item);
-                if (category is not null)
+                // @상태 [알람] 분류 - BET·ATT 등 장치별 판정과 Head별 판정에 같은 측정 결과를 사용한다.
+                if (item.HeadNo is int head && head >= 1 && head <= checks.Length)
+                    checks[head - 1].Add(detail);
+                else if (item.HeadNo is > 0)
+                    Add("HEAD", detail with { IsOk = false, Condition = "INVALID HEAD" });
+                if (category is not null && !(category == "HEAD" && item.HeadNo is > 0))
                     Add(category, detail);
-                // Device rows summarize that device across heads. HEAD rows summarize all checks
-                // belonging to one head, using the same checks rather than evaluating them again.
-                if (item.HeadNo is> 0)
-                    Add($"HEAD {item.HeadNo}", detail);
             }
 
-            return groups.OrderBy(group => Order(group.Key)).ThenBy(group => group.Key, StringComparer.Ordinal).Select(group => new ST_INTERLOCK_GROUP(group.Key, group.Value.ToArray())).ToArray();
+            // @상태 [알람] 표시 - 1~8번 뒤에 Scanner Ready 등 공통 신호를 한 번만 표시한다.
+            groups.Remove("HEAD", out var common);
+            var heads = new ST_INTERLOCK_GROUP[checks.Length];
+            for (var index = 0; index < checks.Length; index++)
+            {
+                var number = index + 1;
+                var rows = checks[index];
+                // @보호 [알람] 검증 - Main은 8개 USE 판정을 항상 요청하므로 누락 시 나머지 항목만으로 OK를 표시하지 않는다.
+                var use = $"H{number:00} USE";
+                if (!rows.Any(row => row.Item.Equals(use, StringComparison.OrdinalIgnoreCase)))
+                    rows.Add(new(use, false, "NO DATA", "Head 사용 상태를 확인할 수 없습니다."));
+
+                var group = new ST_INTERLOCK_GROUP($"HEAD {number}", rows.ToArray());
+                heads[index] = group;
+                var failed = rows.Where(row => !row.IsOk).Select(row => row.Item).ToArray();
+                Add("HEAD", new(group.Item, group.IsOk, $"{rows.Count - failed.Length} / {rows.Count} OK",
+                    string.Join(", ", failed)) { OpensHead = number });
+            }
+            if (common is not null)
+                groups["HEAD"].AddRange(common);
+
+            return groups.OrderBy(group => Order(group.Key)).ThenBy(group => group.Key, StringComparer.Ordinal)
+                .Select(group => new ST_INTERLOCK_GROUP(group.Key, group.Value.ToArray())
+                {
+                    Heads = group.Key == "HEAD" ? heads : []
+                }).ToArray();
         }
 
         private static string? Category(InterlockItem item)
@@ -2669,26 +2700,38 @@
         {
             "TILT" => 0,
             "MELSEC" => 1,
-            "BET" => 2,
-            "ATT" => 3,
+            "OPTIC" => 2,
+            "BET" => 3,
+            "ATT" => 4,
+            "HEAD" => 5,
             "LASER" => 20,
             "VISION" => 21,
             "MOTION" => 22,
             "SAFETY" => 23,
-            _ when name.StartsWith("HEAD", StringComparison.Ordinal) => int.TryParse(name.AsSpan(4).Trim(), out var head) ? 4 + head : 4,
             _ => 24
         };
     }
 
     public sealed record ST_INTERLOCK_GROUP(string Item, IReadOnlyList<ST_INTERLOCK_DETAIL> Details)
     {
+        public IReadOnlyList<ST_INTERLOCK_GROUP> Heads { get; init; } = [];
+        public ST_INTERLOCK_GROUP ForHead(int? number) =>
+            number is int head && head >= 1 && head <= Heads.Count ? Heads[head - 1] : this;
+
+        // @성능 [알람] 갱신 - 종합 판정이 같아도 상세 항목이나 원인이 바뀌면 열린 창에 전달한다.
+        public bool SameContent(ST_INTERLOCK_GROUP other) =>
+            Item == other.Item && Details.SequenceEqual(other.Details) && Heads.Count == other.Heads.Count &&
+            Heads.Zip(other.Heads).All(pair => pair.First.SameContent(pair.Second));
+
         public bool IsOk => Details.Count > 0 && Details.All(detail => detail.IsOk);
-        public string State => IsOk ? "OK" : "NOT OK";
+        // @상태 [MELSEC] 표시 - OPTIC은 통신 무효와 운전 불가를 구분하고 색상은 동일한 인터록 판정을 따른다.
+        public string State => Item == "OPTIC" && Details.Count == 1 ? Details[0].Condition : IsOk ? "OK" : "NOT OK";
         public Brush StateBrush => CStatusBrush.ForDisplayState(IsOk ? "OK" : "NG");
     }
 
     public sealed record ST_INTERLOCK_DETAIL(string Item, bool IsOk, string Condition, string Detail)
     {
+        public int? OpensHead { get; init; }
         public string State => IsOk ? "OK" : "NOT OK";
         public Brush StateBrush => CStatusBrush.ForDisplayState(IsOk ? "OK" : "NG");
         public string Description => string.IsNullOrWhiteSpace(Detail) ? Condition : $"{Condition}\n{Detail}";

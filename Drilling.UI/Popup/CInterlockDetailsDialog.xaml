@@ -13,7 +13,31 @@
                 <RowDefinition Height="*" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
-            <TextBlock Text="{Binding Item}" FontSize="24" FontWeight="SemiBold" Margin="0,0,0,18" />
+            <StackPanel Margin="0,0,0,18">
+                <DockPanel>
+                    <Button x:Name="BackButton" Content="‹  HEAD" Click="OnBackClicked"
+                            Cursor="Hand" Margin="0,0,14,0" Padding="14,5" FontWeight="SemiBold"
+                            Background="{DynamicResource ButtonSecondaryBrush}"
+                            Foreground="{DynamicResource TextPrimaryBrush}"
+                            BorderBrush="{DynamicResource ButtonSecondaryBorderBrush}" />
+                    <TextBlock DockPanel.Dock="Right" Text="{Binding State}" Foreground="{Binding StateBrush}"
+                               FontWeight="Bold" FontSize="18" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding Item}" FontSize="24" FontWeight="SemiBold" />
+                </DockPanel>
+                <TextBlock TextWrapping="Wrap" Margin="0,10,0,0" FontSize="14">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Visibility" Value="Collapsed" />
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Item}" Value="OPTIC">
+                                    <Setter Property="Visibility" Value="Visible" />
+                                    <Setter Property="Text" Value="{Binding Details[0].Detail}" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
+            </StackPanel>
             <DataGrid x:Name="DetailGrid" Grid.Row="1" ItemsSource="{Binding Details}"
                       Style="{StaticResource PlainDataGrid}" IsReadOnly="True"
                       AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False"
@@ -33,7 +57,29 @@
                     </Style>
                 </DataGrid.Resources>
                 <DataGrid.Columns>
-                    <DataGridTextColumn Header="Item" Binding="{Binding Item}" Width="*"
+                    <DataGridTemplateColumn Header="Item" Width="3*">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <Grid>
+                                    <Button x:Name="HeadButton" Content="{Binding Item}"
+                                            ContentStringFormat="{}{0}   ›" Click="OnHeadClicked" Cursor="Hand"
+                                            HorizontalContentAlignment="Left" Padding="10,4" FontWeight="SemiBold"
+                                            Background="{DynamicResource ButtonSecondaryBrush}"
+                                            Foreground="{DynamicResource TextPrimaryBrush}"
+                                            BorderBrush="{DynamicResource ButtonSecondaryBorderBrush}" />
+                                    <TextBlock x:Name="Label" Visibility="Collapsed"
+                                               Text="{Binding Item}" Style="{StaticResource DetailText}" />
+                                </Grid>
+                                <DataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding OpensHead}" Value="{x:Null}">
+                                        <Setter TargetName="HeadButton" Property="Visibility" Value="Collapsed" />
+                                        <Setter TargetName="Label" Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </DataTemplate.Triggers>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                    <DataGridTextColumn Header="Condition" Binding="{Binding Condition}" Width="2*"
                                         ElementStyle="{StaticResource DetailText}" />
                     <DataGridTemplateColumn Header="State" Width="130">
                         <DataGridTemplateColumn.CellTemplate>

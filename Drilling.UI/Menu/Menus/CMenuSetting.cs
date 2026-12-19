@@ -452,9 +452,24 @@ public sealed class CMenuSetting : CMenuBase
         }
 
         var parameters = AllParameterRows.Select(BuildSystem).ToArray();
+        string? wapageWarning = null;
+        var publishWapage = false;
         try
         {
-            _settingManager.SaveSection(section, parameters);
+            // @통신 [Wapage] 저장전송 - 다른 그룹에서 전역값을 변경해 저장하는 경우와 ALIGN에서 다시 전송하는 경우를 모두 처리한다.
+            if (section == EN_SETTING_TAB.Option && parameters.Any(p => p.Key.Equals(ST_WAPAGE_SELECTION.UseKey, StringComparison.OrdinalIgnoreCase)))
+                publishWapage = SelectedGroup.Equals("ALIGN", StringComparison.OrdinalIgnoreCase) ||
+                    ST_WAPAGE_SELECTION.Read(parameters).Used != ST_WAPAGE_SELECTION.Read(_settingManager.LoadSection(section)).Used;
+            if (publishWapage)
+                wapageWarning = await _settingManager.SaveWapageOptions(parameters);
+            else
+                _settingManager.SaveSection(section, parameters);
+        }
+        catch (InvalidOperationException exception)
+        {
+            _setStatusMessage(exception.Message);
+            CRecipeConfirmDialog.ShowWarning("설정 저장 불가", exception.Message);
+            return;
         }
         catch (InvalidDataException exception)
         {
@@ -474,7 +489,13 @@ public sealed class CMenuSetting : CMenuBase
         _showLoadingScreen(EN_MENU.Setting, "SETTING");
         _refreshShellStatus();
         await _refreshCurrentScreen();
-        CRecipeConfirmDialog.ShowCompletion("설정 저장 완료", $"{SelectedTab} 설정을 저장하였습니다.");
+        if (wapageWarning is not null)
+        {
+            _setStatusMessage(wapageWarning);
+            CRecipeConfirmDialog.ShowWarning("Wapage 전송 확인", wapageWarning);
+            return;
+        }
+        CRecipeConfirmDialog.ShowCompletion("설정 저장 완료", publishWapage ? "COMMON 설정을 저장하고 Wapage 전송값을 확인했습니다." : $"{SelectedTab} 설정을 저장하였습니다.");
     }
 
     private async Task Cancel()

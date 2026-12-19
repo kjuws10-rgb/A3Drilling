@@ -2884,39 +2884,82 @@ namespace Drilling.UI.Menu.Menus
         private async Task ExecuteWapageAction(string action)
         {
             var panel = AlignDistortion.Wapage;
-            panel.UpdateSettings(_settingManager.LoadSection(EN_SETTING_TAB.Option));
+            var option = _settingManager.LoadSection(EN_SETTING_TAB.Option);
+            var requested = panel.Selection;
+            panel.UpdateSettings(option);
+            if (requested != panel.Selection)
+                throw new InvalidOperationException("Wapage 설정이 변경되었습니다. 표시된 카메라를 다시 확인하세요.");
+            requested.Validate();
+            if (action == "WAPAGE_SAVE")
+            {
+                // @파일 [Wapage] 부분저장 - 전역값과 다른 OPTION은 건드리지 않고 숨긴 CAM 4개만 저장한다.
+                var edits = Enumerable.Range(1, 4).Select(camera =>
+                {
+                    var key = ST_WAPAGE_SELECTION.CameraKey(camera);
+                    var row = option.FirstOrDefault(p => p.Use && p.Key.Equals(key, StringComparison.OrdinalIgnoreCase))
+                        ?? throw new InvalidOperationException($"{key} 설정 항목을 확인하세요.");
+                    return row with { Value = requested.Selected(camera) ? "ON" : "OFF" };
+                }).ToArray();
+                panel.SetStatus("카메라 선택 저장 및 MELSEC 전송 확인 중...");
+                var warning = await _settingManager.SaveWapageOptions(edits);
+                panel.UpdateSettings(_settingManager.LoadSection(EN_SETTING_TAB.Option));
+                var message = warning ?? $"CAM 선택 저장 · MELSEC 읽기 확인 완료 ({panel.UseText})";
+                panel.SetStatus(message);
+                _statusReporter(message);
+                if (warning is not null) CRecipeConfirmDialog.ShowWarning("Wapage 전송 확인", warning);
+                return;
+            }
+
+            if (!panel.CanMeasure) throw new InvalidOperationException("Wapage Use와 카메라 선택 저장 상태를 확인하세요.");
+            var recipe = NormalizeRecipeId(_selectedRecipeIdProvider());
+            void CheckSource()
+            {
+                if (!recipe.Equals(NormalizeRecipeId(_selectedRecipeIdProvider()), StringComparison.OrdinalIgnoreCase) ||
+                    requested != ST_WAPAGE_SELECTION.Read(_settingManager.LoadSection(EN_SETTING_TAB.Option)) || requested != panel.Selection)
+                {
+                    panel.ResetVision();
+                    throw new InvalidOperationException("레시피 또는 Wapage 설정이 변경되었습니다. 다시 Load하세요.");
+                }
+            }
+
+            var points = CAlignWapageService.SelectedPoints(requested);
             if (action == "WAPAGE_LOAD")
             {
+                using var guard = CAlignWapageService.Enter();
+                panel.ResetVision();
                 panel.SetStatus("MELSEC 값을 읽는 중...");
                 using var loadTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                var values = await _wapage.Load(loadTimeout.Token);
+                var values = await _wapage.Load(requested, loadTimeout.Token);
+                CheckSource();
                 panel.ApplyLoad(values, DateTimeOffset.Now);
-                _statusReporter("Wapage: Vision 원본 / AlignBase / Range 24개 값을 한 번 읽었습니다.");
-                AlignDistortion.BaseActionCommand.NotifyCanExecuteChanged();
+                _statusReporter($"Wapage: 선택 CAM {points.Length / 2}대의 Vision / AlignBase / Range를 읽었습니다.");
                 return;
             }
             if (action == "WAPAGE_SET_BASE")
             {
-                var vision = panel.LoadedVisionValues;
-                if (vision is null)
-                    throw new InvalidOperationException("Vision 값을 먼저 Load해 주세요.");
-                if (!CRecipeConfirmDialog.ShowConfirmation("Vision → Wapage Set", $"마지막 Load: {panel.LastLoadTime}\n화면의 Vision X/Y 8개 값을 Wapage AlignBase에 그대로 기록하시겠습니까?\n\n" + string.Join("\n", CAlignWapageService.Points.Select(point => $"{point.Label}: {vision[point.VisionId]:0.####} pixel → {point.BaseId}")), "Set"))
+                var vision = panel.LoadedVisionValues ?? throw new InvalidOperationException("Vision 값을 먼저 Load해 주세요.");
+                if (!CRecipeConfirmDialog.ShowConfirmation("Vision → Wapage Set", $"마지막 Load: {panel.LastLoadTime}\n선택한 CAM의 Vision X/Y 값을 Wapage AlignBase에 기록하시겠습니까?\n\n" + string.Join("\n", points.Select(point => $"{point.Label}: {vision[point.VisionId]:0.####} pixel → {point.BaseId}")), "Set"))
                     return;
+                using var guard = CAlignWapageService.Enter();
+                CheckSource();
+                if (!ReferenceEquals(vision, panel.LoadedVisionValues)) throw new InvalidOperationException("Vision 값을 다시 Load하세요.");
                 panel.SetStatus("Vision → Wapage 값을 기록하고 확인하는 중...");
                 using var baseTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                panel.ApplyBase(await _wapage.SetBase(vision, baseTimeout.Token));
-                _statusReporter("Wapage AlignBase 8개 값 기록 및 읽기 확인 완료.");
+                panel.ApplyBase(await _wapage.SetBase(requested, vision, baseTimeout.Token));
+                _statusReporter($"Wapage AlignBase {points.Length}개 값 기록 및 읽기 확인 완료.");
                 return;
             }
             if (action == "WAPAGE_SET_RANGE")
             {
                 var pixels = panel.CalculatedPixels ?? throw new InvalidOperationException("Align Camera Resolution과 Wapage AlignBase Tolerance 설정을 확인하세요.");
-                if (!CRecipeConfirmDialog.ShowConfirmation("Wapage Range Set", $"{panel.CalculationText}\n\n계산된 {pixels:0.####} pixel을 Wapage AlignBase Range X1~X4 / Y1~Y4에 기록하시겠습니까?", "Set"))
+                if (!CRecipeConfirmDialog.ShowConfirmation("Wapage Range Set", $"{panel.CalculationText}\n\n계산된 {pixels:0.####} pixel을 {string.Join(", ", points.Select(p => p.Label))}에 기록하시겠습니까?", "Set"))
                     return;
+                using var guard = CAlignWapageService.Enter();
+                CheckSource();
                 panel.SetStatus("Wapage Range를 기록하고 확인하는 중...");
                 using var rangeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                panel.ApplyRange(await _wapage.SetRange(pixels, rangeTimeout.Token));
-                _statusReporter("Wapage AlignBase Range 8개 값 기록 및 읽기 확인 완료.");
+                panel.ApplyRange(await _wapage.SetRange(requested, pixels, rangeTimeout.Token));
+                _statusReporter($"Wapage AlignBase Range {points.Length}개 값 기록 및 읽기 확인 완료.");
             }
         }
 
@@ -5230,8 +5273,16 @@ namespace Drilling.UI.Menu.Menus
         {
             _executeBaseAction = executeBaseAction;
             BaseActionCommand = new CButtonCommand(RunBaseAction, action => executeBaseAction is not null && !_baseActionRunning &&
-                (action?.ToString() is "REFRESH" or "LOAD" or "WAPAGE_LOAD" or "WAPAGE_SET_RANGE" ||
-                 (action?.ToString() == "WAPAGE_SET_BASE" ? Wapage.LoadedVisionValues is not null : Keys.Count == 10 && !string.IsNullOrEmpty(RecipeId))));
+                (action?.ToString() switch
+                {
+                    "REFRESH" or "LOAD" => true,
+                    "WAPAGE_SAVE" => Wapage.CanEdit && (!Wapage.Selection.Used || Wapage.Selection.CameraMask != 0),
+                    "WAPAGE_LOAD" => Wapage.CanMeasure,
+                    "WAPAGE_SET_RANGE" => Wapage.CanMeasure && Wapage.CalculatedPixels is not null,
+                    "WAPAGE_SET_BASE" => Wapage.CanMeasure && Wapage.LoadedVisionValues is not null,
+                    _ => Keys.Count == 10 && !string.IsNullOrEmpty(RecipeId)
+                }));
+            Wapage.PropertyChanged += (_, _) => BaseActionCommand.NotifyCanExecuteChanged();
             LoadCommand = new CButtonCommand(_ => RunBaseAction("LOAD"));
         }
 
@@ -5242,7 +5293,7 @@ namespace Drilling.UI.Menu.Menus
             if (!BaseActionCommand.CanExecute(parameter))
                 return;
             _baseActionRunning = true;
-            BaseActionCommand.NotifyCanExecuteChanged();
+            Wapage.SetBusy(true);
             try
             {
                 await _executeBaseAction!(parameter?.ToString() ?? "");
@@ -5250,7 +5301,7 @@ namespace Drilling.UI.Menu.Menus
             finally
             {
                 _baseActionRunning = false;
-                BaseActionCommand.NotifyCanExecuteChanged();
+                Wapage.SetBusy(false);
             }
         }
 
@@ -5320,6 +5371,7 @@ namespace Drilling.UI.Menu.Menus
             var previousLoads = RecipeId.Equals(recipe.Id, StringComparison.OrdinalIgnoreCase) ? Keys.ToDictionary(key => key.Name, key => (key.LastLoadX, key.LastLoadY, key.LastLoadRawX, key.LastLoadRawY), StringComparer.OrdinalIgnoreCase) : new Dictionary<string, (string LastLoadX, string LastLoadY, double? LastLoadRawX, double? LastLoadRawY)>(StringComparer.OrdinalIgnoreCase);
             if (!RecipeId.Equals(recipe.Id, StringComparison.OrdinalIgnoreCase))
             {
+                Wapage.ResetVision();
                 LastLoadedAt = null;
                 LastLoadIsSimulation = false;
                 _lastLoadedPositions = new Dictionary<string, (double, double)>();
@@ -5516,6 +5568,7 @@ namespace Drilling.UI.Menu.Menus
         public void Clear(string message, ST_RECIPE_DEFINITION? recipe = null)
         {
             _signature = "";
+            Wapage.ResetVision();
             PreviewImage = null;
             _glassFrame = Rect.Empty;
             Keys = [];
@@ -5730,13 +5783,45 @@ namespace Drilling.UI.Menu.Menus
     public sealed class CAlignWapagePanel : INotifyPropertyChanged
     {
         public event PropertyChangedEventHandler? PropertyChanged;
-        public IReadOnlyList<ST_WAPAGE_ALIGNBASE_ROW> Rows { get; private set; } = CAlignWapageService.Points.Select(point => new ST_WAPAGE_ALIGNBASE_ROW(point)).ToArray();
+        private ST_WAPAGE_SELECTION? _saved;
+        private bool _busy;
+        public ST_WAPAGE_SELECTION Selection { get; private set; }
+        public bool CanEdit => !_busy && _saved.HasValue;
+        public bool CanMeasure => Selection.Used && Selection.CameraMask != 0 && Selection == _saved;
+        public string UseText => !_saved.HasValue ? "Use —" : Selection.Used ? "Use ON" : "Use OFF";
+        public bool Camera1 { get => Selection.Selected(1); set => Select(1, value); }
+        public bool Camera2 { get => Selection.Selected(2); set => Select(2, value); }
+        public bool Camera3 { get => Selection.Selected(3); set => Select(3, value); }
+        public bool Camera4 { get => Selection.Selected(4); set => Select(4, value); }
+        public IReadOnlyList<ST_WAPAGE_ALIGNBASE_ROW> Rows { get; private set; } = [];
         public IReadOnlyDictionary<string, double>? LoadedVisionValues { get; private set; }
         public DateTimeOffset? LastLoadedAt { get; private set; }
         public string LastLoadTime => LastLoadedAt?.ToString("yyMMdd-HH:mm:ss", CultureInfo.InvariantCulture) ?? "-";
         public double? CalculatedPixels { get; private set; }
-        public string CalculationText { get; private set; } = "Align Camera Resolution / Tolerance 설정을 확인하세요.";
-        public string Status { get; private set; } = "Load를 누르면 Vision / Wapage Base / Range를 읽습니다. (pixel)";
+        public string CalculationText { get; private set; } = "";
+        public string Status { get; private set; } = "Setting > COMMON > ALIGN에서 Wapage Use를 확인하세요.";
+
+        public void SetBusy(bool value) { _busy = value; Changed(); }
+        private void Select(int camera, bool selected)
+        {
+            if (!CanEdit || selected == Selection.Selected(camera)) return;
+            var bit = 1 << (camera - 1);
+            Selection = Selection with { CameraMask = selected ? Selection.CameraMask | bit : Selection.CameraMask & ~bit };
+            ResetVision();
+        }
+
+        // @상태 [Wapage] 이전값무효화 - 카메라 선택이나 레시피가 바뀌면 이전 Vision으로 다른 조건의 Base를 덮어쓸 수 없다.
+        public void ResetVision()
+        {
+            LoadedVisionValues = null;
+            LastLoadedAt = null;
+            Rows = CAlignWapageService.SelectedPoints(Selection).Select(point => new ST_WAPAGE_ALIGNBASE_ROW(point, Calculated: CalculatedPixels)).ToArray();
+            Status = Selection.Used && Selection.CameraMask == 0 ? "CAM을 한 대 이상 선택하세요."
+                : Selection != _saved ? "Save CAM으로 선택을 저장하세요."
+                : Selection.Used ? "Load로 선택한 CAM의 Vision / Wapage Base / Range를 읽습니다."
+                : "측정 OFF · 카메라 선택은 저장됩니다. 사용 설정은 Setting > COMMON > ALIGN에서 변경하세요.";
+            Changed();
+        }
 
         public void UpdateSettings(IReadOnlyList<ST_SYSTEM_PARAMETER> settings)
         {
@@ -5747,24 +5832,30 @@ namespace Drilling.UI.Menu.Menus
             }
             var resolution = Read(CSettingManager.AlignCameraResolutionKey);
             var tolerance = Read(CSettingManager.WapageAlignBaseToleranceKey);
-            var pixels = resolution is > 0 && tolerance is >= 0 ? tolerance.Value / resolution.Value : double.NaN;
-            CalculatedPixels = double.IsFinite(pixels) ? pixels : null;
-            var text = CalculatedPixels is null ? "Align Camera Resolution / Tolerance 설정을 확인하세요."
+            var pixels = resolution is > 0 && tolerance is >= 0 && double.IsFinite(tolerance.Value / resolution.Value)
+                ? CAlignWapageService.ToPixels(tolerance.Value, resolution.Value) : double.NaN;
+            var text = !double.IsFinite(pixels) ? "Align Camera Resolution / Tolerance 설정을 확인하세요."
                 : FormattableString.Invariant($"Setting: {tolerance:0.####} mm / {resolution:0.########} mm/pixel = {pixels:0.####} pixel");
-            if (text == CalculationText && Rows.All(row => row.Calculated == CalculatedPixels))
-                return;
+            var saved = ST_WAPAGE_SELECTION.Read(settings);
+            if (_saved == saved && text == CalculationText && (CalculatedPixels ?? double.NaN).Equals(pixels)) return;
+            if (_saved != saved)
+            {
+                _saved = saved;
+                Selection = saved;
+            }
+            CalculatedPixels = double.IsFinite(pixels) ? pixels : null;
             CalculationText = text;
-            Rows = Rows.Select(row => row with { Calculated = CalculatedPixels }).ToArray();
-            Changed();
+            ResetVision();
         }
 
         public void ApplyLoad(IReadOnlyDictionary<string, double> values, DateTimeOffset loadedAt)
         {
-            var ids = CAlignWapageService.Points.SelectMany(point => new[] { point.VisionId, point.BaseId, point.RangeId }).ToArray();
-            if (ids.Any(id => !values.TryGetValue(id, out var value) || !double.IsFinite(value)))
-                throw new InvalidOperationException("Wapage Load 값을 모두 읽지 못했습니다. 이전 표시값을 유지합니다.");
-            Rows = CAlignWapageService.Points.Select(point => new ST_WAPAGE_ALIGNBASE_ROW(point, values[point.VisionId], values[point.BaseId], values[point.RangeId], CalculatedPixels)).ToArray();
-            LoadedVisionValues = CAlignWapageService.Points.ToDictionary(point => point.VisionId, point => values[point.VisionId], StringComparer.OrdinalIgnoreCase);
+            var points = CAlignWapageService.SelectedPoints(Selection);
+            var ids = points.SelectMany(point => new[] { point.VisionId, point.BaseId, point.RangeId });
+            if (!CanMeasure || ids.Any(id => !values.TryGetValue(id, out var value) || !double.IsFinite(value)))
+                throw new InvalidOperationException("선택한 CAM의 Wapage 값을 모두 읽지 못했습니다. 다시 Load하세요.");
+            Rows = points.Select(point => new ST_WAPAGE_ALIGNBASE_ROW(point, values[point.VisionId], values[point.BaseId], values[point.RangeId], CalculatedPixels)).ToArray();
+            LoadedVisionValues = points.ToDictionary(point => point.VisionId, point => values[point.VisionId], StringComparer.OrdinalIgnoreCase);
             LastLoadedAt = loadedAt;
             Status = "Vision / Wapage Base / Range Load 완료";
             Changed();

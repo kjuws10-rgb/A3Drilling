@@ -112,6 +112,14 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
 
         // @보호 [Setting] 형식검증 - Form 정의로 입력을 정규화하고 자료형과 범위를 통과한 값만 저장한다.
         var normalizedParameters = formItems.Where(ShouldIncludeSetting).Select(BuildSystem).ToArray();
+        // @파일 [Wapage] 부분저장 - 미설정된 다른 옵션의 기본값을 만들거나 변경하지 않는다.
+        var wapageOnly = section == EN_SETTING_TAB.Option && editedValues.Keys.Any(IsWapageFlag) &&
+            normalizedParameters.All(p => IsWapageFlag(p.Key) || oldValues[p.Key] == p.Value);
+        if (wapageOnly)
+        {
+            ST_WAPAGE_SELECTION.Read(normalizedParameters).Validate();
+            normalizedParameters = normalizedParameters.Where(p => IsWapageFlag(p.Key) && editedValues.ContainsKey(p.Key)).ToArray();
+        }
         ValidateSectionParameters(sectionTab, normalizedParameters, formItems);
         foreach (var parameter in normalizedParameters)
         {
@@ -119,14 +127,17 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
         }
 
         // @파일 [Setting] 저장확인 - 전체 values.csv를 쓴 뒤 대상 Section을 다시 읽어 일치해야 변경 이력을 남긴다.
-        WriteSettingValues(formItems, values);
+        if (wapageOnly)
+            WriteWapageFlags(normalizedParameters);
+        else
+            WriteSettingValues(formItems, values);
         ValidateSavedSection(section, normalizedParameters);
         foreach (var parameter in normalizedParameters)
         {
             var oldValue = oldValues.TryGetValue(GetParameterKey(parameter), out var value) ? value : "";
             if (!oldValue.Equals(parameter.Value, StringComparison.Ordinal))
             {
-                if (CTiltOperationPassword.IsPasswordKey(GetParameterKey(parameter)))
+                if (GetParameterKey(parameter).Contains("PASSWORD", StringComparison.OrdinalIgnoreCase))
                     _logManager.WriteSettingModify(section, parameter.Name, "****", "****");
                 else
                     _logManager.WriteSettingModify(section, parameter.Name, oldValue, parameter.Value);
@@ -328,7 +339,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
         yield return new("OPTION", "ALIGN", CSettingManager.WapageAlignBaseToleranceKey, CSettingManager.WapageAlignBaseToleranceKey,
             EN_RECIPE_DATA_TYPE.Double, "mm", true, true,
             CSettingManager.DefaultWapageAlignBaseTolerance.ToString("R", CultureInfo.InvariantCulture), 0, 0,
-            "Wapage Align Base 허용범위(mm); 0 이상; MELSEC 기록 시 Align_Camera_Resolution(mm/pixel)으로 나누어 pixel로 환산; 실제 신호 연결은 추후 작업", 41);
+            "Wapage Align Base 허용범위(mm); 0 이상; MELSEC 기록 시 Align_Camera_Resolution(mm/pixel)으로 나누어 pixel로 환산", 41);
         yield return new("OPTION", "ALIGN", CAlignKeyMarginSettings.MarginXKey, "AK Margin X",
             EN_RECIPE_DATA_TYPE.Double, "mm", true, true,
             CAlignKeyMarginSettings.DefaultMarginX.ToString("R", CultureInfo.InvariantCulture), 0, 3000,
@@ -337,6 +348,13 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             EN_RECIPE_DATA_TYPE.Double, "mm", true, true,
             CAlignKeyMarginSettings.DefaultMarginY.ToString("R", CultureInfo.InvariantCulture), 0, 3000,
             "Glass Y edge에서 Align Key 중심까지의 공통 설계 거리; 모든 Recipe에 동일 적용", 43);
+        // @파일 [Wapage] 기본값 - 기존 설정에는 전역 OFF와 CAM 4개 ON을 보완하고 CAM 선택은 Correction에서만 편집한다.
+        yield return new("OPTION", "ALIGN", ST_WAPAGE_SELECTION.UseKey, "Wapage Use",
+            EN_RECIPE_DATA_TYPE.Bool, "", true, true, "OFF", 0, 1,
+            "Wapage 측정 사용 여부. 카메라 선택은 Correction의 Wapage Set에서 저장합니다.", 44);
+        for (var camera = 1; camera <= 4; camera++)
+            yield return new("OPTION", "ALIGN", ST_WAPAGE_SELECTION.CameraKey(camera), $"Wapage CAM{camera} Use",
+                EN_RECIPE_DATA_TYPE.Bool, "", false, true, "ON", 0, 1, $"Wapage CAM{camera} 측정 선택", 44 + camera);
         for (var index = 0; index < 3; index++)
             yield return new("MOTOR", "ALIGN", $"DK{index}_STAGE_Y_POSITION", $"DK{index} Stage Y Position",
                 EN_RECIPE_DATA_TYPE.Double, "mm", true, true, (2000 - index * 500).ToString(CultureInfo.InvariantCulture), -10000, 10000,
@@ -418,6 +436,26 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
         }
 
         return CCsvParser.Read(GetValuePath()).Where(HasSettingValueKey).GroupBy(SelectGroupKey, StringComparer.OrdinalIgnoreCase).ToDictionary(SelectKey, SelectValue, StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static bool IsWapageFlag(string key) => key.ToUpperInvariant() is
+        ST_WAPAGE_SELECTION.UseKey or "PROCESS_WAPAGE_CAM1_USED" or "PROCESS_WAPAGE_CAM2_USED"
+        or "PROCESS_WAPAGE_CAM3_USED" or "PROCESS_WAPAGE_CAM4_USED";
+
+    private void WriteWapageFlags(IReadOnlyList<ST_SYSTEM_PARAMETER> edits)
+    {
+        var path = GetValuePath();
+        var rows = CCsvParser.Read(path).ToList();
+        foreach (var edit in edits)
+        {
+            var index = rows.FindLastIndex(row => CCsvParser.Get(row, "TAB").Equals("OPTION", StringComparison.OrdinalIgnoreCase) &&
+                CCsvParser.Get(row, "NAME").Equals(edit.Key, StringComparison.OrdinalIgnoreCase));
+            if (index < 0)
+                rows.Add(new Dictionary<string, string> { ["TAB"] = "OPTION", ["NAME"] = edit.Key, ["VALUE"] = edit.Value });
+            else
+                rows[index] = new Dictionary<string, string>(rows[index], StringComparer.OrdinalIgnoreCase) { ["VALUE"] = edit.Value };
+        }
+        CCsvParser.Write(path, ValueHeaders, rows);
     }
 
     private void WriteSettingValues(IReadOnlyList<ST_SETTING_FORM_ITEM> formItems, IReadOnlyDictionary<string, string> values)

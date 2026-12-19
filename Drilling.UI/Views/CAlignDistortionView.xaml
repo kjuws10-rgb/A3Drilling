@@ -141,11 +141,34 @@
                                 BorderThickness="0,1,0,0" Margin="0,8,0,0" Padding="0,6,0,0">
                             <StackPanel>
                                 <DockPanel Margin="0,0,0,6">
-                                    <TextBlock DockPanel.Dock="Left" Text="Wapage" FontSize="16" FontWeight="SemiBold"
+                                    <TextBlock DockPanel.Dock="Left" Text="Wapage Set" FontSize="16" FontWeight="SemiBold"
                                                Foreground="{DynamicResource TextPrimaryBrush}" />
+                                    <TextBlock DockPanel.Dock="Left" Text="{Binding UseText}" Margin="10,0,4,0" FontSize="13" FontWeight="SemiBold"
+                                               ToolTip="Setting &gt; COMMON &gt; ALIGN &gt; Wapage Use" VerticalAlignment="Center"
+                                               Foreground="{DynamicResource TextSecondaryBrush}" />
                                     <TextBlock DockPanel.Dock="Right" Text="{Binding LastLoadTime, StringFormat='Last Load : {0}'}"
                                                HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="11"
                                                Foreground="{DynamicResource TextSecondaryBrush}" />
+                                </DockPanel>
+                                <DockPanel Height="30" Margin="0,0,0,6">
+                                    <Button DockPanel.Dock="Right" Content="Save CAM" ToolTip="카메라 선택을 저장하고 MELSEC 전송값을 확인합니다."
+                                            Command="{Binding DataContext.BaseActionCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                            CommandParameter="WAPAGE_SAVE" Style="{StaticResource SecondaryButton}" FontSize="12" MinWidth="0" Padding="9,0" />
+                                    <UniformGrid Columns="4" IsEnabled="{Binding CanEdit}">
+                                        <UniformGrid.Resources>
+                                            <Style TargetType="CheckBox">
+                                                <Setter Property="Cursor" Value="Hand" />
+                                                <Setter Property="FontSize" Value="12" />
+                                                <Setter Property="FontWeight" Value="SemiBold" />
+                                                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+                                                <Setter Property="VerticalContentAlignment" Value="Center" />
+                                            </Style>
+                                        </UniformGrid.Resources>
+                                        <CheckBox Content="CAM 1" IsChecked="{Binding Camera1, Mode=TwoWay}" />
+                                        <CheckBox Content="CAM 2" IsChecked="{Binding Camera2, Mode=TwoWay}" />
+                                        <CheckBox Content="CAM 3" IsChecked="{Binding Camera3, Mode=TwoWay}" />
+                                        <CheckBox Content="CAM 4" IsChecked="{Binding Camera4, Mode=TwoWay}" />
+                                    </UniformGrid>
                                 </DockPanel>
                                 <Grid Height="32" Margin="0,0,0,6">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="0.7*" /><ColumnDefinition Width="1.7*" /><ColumnDefinition Width="1*" /></Grid.ColumnDefinitions>

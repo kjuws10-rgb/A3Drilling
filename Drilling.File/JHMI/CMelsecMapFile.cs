@@ -57,7 +57,18 @@
                 return data.Id;
             }
 
-            var rows = CCsvParser.Read(GetMapPath()).Select(SelectValue).Where(HasId).OrderBy(SelectGroup, StringComparer.OrdinalIgnoreCase).ThenBy(SelectDeviceNo).ThenBy(SelectId, StringComparer.OrdinalIgnoreCase).ToArray();
+            var configured = CCsvParser.Read(GetMapPath()).Select(SelectValue).Where(HasId).ToList();
+            // @파일 [MELSEC] 구버전 호환 - 사용자 맵과 USE=0 예약을 보존하며 비어 있는 영역만 메모리에 보완한다.
+            foreach (var entry in CreateOpticAndWapageRows())
+            {
+                var candidate = Parse(entry, 0);
+                if (configured.Any(row => row.Id == candidate.Id ||
+                    row.Address.StartsWith('W') && CMelsec.OverlapsWords(row, candidate)))
+                    continue;
+                configured.Add(candidate);
+            }
+
+            var rows = configured.OrderBy(SelectGroup, StringComparer.OrdinalIgnoreCase).ThenBy(SelectDeviceNo).ThenBy(SelectId, StringComparer.OrdinalIgnoreCase).ToArray();
             Validate(rows);
             return rows;
         }
@@ -107,7 +118,7 @@
                 return;
             }
 
-            CCsvParser.Write(path, Headers, CreateHandshakeRows().Concat(CreateMotorStatusRows()).Concat(CreateLatestScenarioRows()).Concat(CreateStageGlassDataRows()).Concat(CreateVisionSpecRows()).Concat(CreateAlignDistortionRows()).Concat(CreateUnassignedLegacyRows()).ToArray());
+            CCsvParser.Write(path, Headers, CreateHandshakeRows().Concat(CreateMotorStatusRows()).Concat(CreateLatestScenarioRows()).Concat(CreateStageGlassDataRows()).Concat(CreateVisionSpecRows()).Concat(CreateOpticAndWapageRows()).Concat(CreateAlignDistortionRows()).Concat(CreateUnassignedLegacyRows()).ToArray());
         }
 
         private string GetMapPath()
@@ -1666,6 +1677,22 @@
             Row("IOF_POS_ARRAY_X_1", "IF_IOF_DATA", "IOF X Array (Unused)", 0, "W8900", "DOUBLE", "OUT", "RW", "0.0001", "10000", "1000", "0", "Spec 0.10 가공 D1326:G1825; W8900~W8CE7; 좌표 500개/1000 Word; 문서에서 사용안함으로 명시; USE=0 유지; 일반 X용으로 자동 선택하지 않음", use: false),
         ];
         // Used only to create a missing map. Existing customer CSV addresses are never overwritten.
+        private static IEnumerable<IReadOnlyDictionary<string, string>> CreateOpticAndWapageRows()
+        {
+            // @통신 [MELSEC] OPTIC에서 보내는 1초 점멸을 여러 번 읽고 같은 주기로 운전 가능 신호를 읽는다. W400A는 배율을 적용하지 않는다.
+            yield return Row("OPTIC_ALIVE", "OPTIC", "Optic Alive", 0, "W4000", "DWORD", "IN", "R",
+                "0.0001", "10000", "2", "200", "Optic PC 1초 ON/OFF");
+            yield return Row("OPTIC_EQ_RUN_ABLE", "OPTIC", "EQ RUN ABLE", 0, "W400A", "DWORD", "IN", "R",
+                "1", "1", "2", "200", "Alive 확인 후 원시값 0 Run Unable / 101 Run Able");
+            for (var camera = 0; camera <= 4; camera++)
+            {
+                var id = camera == 0 ? "PROCESS_WAPAGE_USED" : $"PROCESS_WAPAGE_CAM{camera}_USED";
+                var name = camera == 0 ? "Wapage Use" : $"Wapage CAM{camera} Use";
+                yield return Row(id, "WAPAGE", name, 0, $"W{0x8070 + camera * 2:X}", "DOUBLE", "OUT", "RW",
+                    "0.0001", "10000", "2", "0", "OFF 0 / ON 10000");
+            }
+        }
+
         private static IEnumerable<IReadOnlyDictionary<string, string>> CreateAlignDistortionRows()
         {
             IReadOnlyDictionary<string, string> Value(string id, int address, string group, string direction = "OUT", string description = "") =>

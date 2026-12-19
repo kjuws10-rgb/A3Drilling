@@ -2,6 +2,7 @@ namespace Drilling.Common.Managers
 {
     using System.Globalization;
     using Drilling.Common.Review;
+    using Drilling.Common.Correction;
     using Drilling.Common.Interface;
     using Drilling.Common.Alarm;
     using Drilling.Common.InterLock;
@@ -117,6 +118,24 @@ namespace Drilling.Common.Managers
             return value;
         }
 
+        // @파일 [Wapage] 저장분리 - CSV 검증 이후에만 통신한다. 통신 실패 시 저장은 유지하고 동일 설정으로 재시도한다.
+        public async Task<string?> SaveWapageOptions(IReadOnlyList<ST_SYSTEM_PARAMETER> edits)
+        {
+            using var guard = CAlignWapageService.Enter();
+            SaveSection(EN_SETTING_TAB.Option, edits);
+            try
+            {
+                var selection = ST_WAPAGE_SELECTION.Read(LoadSection(EN_SETTING_TAB.Option));
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await new CAlignWapageService(interfaceManager).Publish(selection, timeout.Token).ConfigureAwait(false);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return $"설정 파일 저장 완료. MELSEC 반영을 확인하지 못했습니다. 연결 상태를 확인하고 다시 저장하세요.\n{ex.Message}";
+            }
+        }
+
         public void SaveSection(EN_SETTING_TAB section, IReadOnlyList<ST_SYSTEM_PARAMETER> parameters, CancellationToken cancellationToken = default)
         {
             lock (_saveLock)
@@ -142,6 +161,8 @@ namespace Drilling.Common.Managers
                     var tolerance = merged.FirstOrDefault(p => p.Key.Equals(WapageAlignBaseToleranceKey, StringComparison.OrdinalIgnoreCase));
                     if (tolerance is not null && (!double.TryParse(tolerance.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var toleranceValue) || !double.IsFinite(toleranceValue) || toleranceValue < 0))
                         throw new InvalidDataException("Setting-Align Wapage_AlignBase_Tolerance는 0 이상의 유한한 mm 값이어야 합니다.");
+                    if (edits.ContainsKey(ST_WAPAGE_SELECTION.UseKey) || Enumerable.Range(1, 4).Any(n => edits.ContainsKey(ST_WAPAGE_SELECTION.CameraKey(n))))
+                        ST_WAPAGE_SELECTION.Read(merged).Validate();
                     _ = CAlignKeyMarginSettings.Read(merged);
                     _ = CReviewResultLevelSettings.Read(merged);
                     var edited = CRunOptionSettings.Read(merged);
@@ -264,6 +285,42 @@ namespace Drilling.Common.Managers
         Io,
         Motor,
         Alarm
+    }
+
+    // @상태 [Wapage] 조건동결 - CAM1~4 선택은 전역 OFF 동안에도 보존하고 실제 측정/전송에는 전역 사용 여부를 함께 적용한다.
+    public readonly record struct ST_WAPAGE_SELECTION(bool Used, int CameraMask)
+    {
+        public const string UseKey = "PROCESS_WAPAGE_USED";
+        public static string CameraKey(int camera) => $"PROCESS_WAPAGE_CAM{camera}_USED";
+        public bool Selected(int camera) => camera is >= 1 and <= 4 && (CameraMask & (1 << (camera - 1))) != 0;
+        public bool Enabled(int camera) => Used && Selected(camera);
+        public void Validate()
+        {
+            if (CameraMask is < 0 or > 15 || Used && CameraMask == 0)
+                throw new InvalidDataException("Wapage ON 사용 시 Correction > Wapage Set에서 카메라를 한 대 이상 선택하고 저장하세요.");
+        }
+
+        public static ST_WAPAGE_SELECTION Read(IReadOnlyList<ST_SYSTEM_PARAMETER> option)
+        {
+            bool Flag(string key, bool fallback)
+            {
+                var item = option.FirstOrDefault(p => p.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+                if (item is null) return fallback;
+                if (!item.Use) return false;
+                return item.Value.Trim().ToUpperInvariant() switch
+                {
+                    "1" or "ON" or "YES" or "TRUE" => true,
+                    "0" or "OFF" or "NO" or "FALSE" => false,
+                    _ => throw new InvalidDataException($"{key} 사용 여부는 ON 또는 OFF여야 합니다.")
+                };
+            }
+
+            var used = Flag(UseKey, false);
+            var mask = 0;
+            for (var camera = 1; camera <= 4; camera++)
+                if (Flag(CameraKey(camera), !used)) mask |= 1 << (camera - 1);
+            return new(used, mask);
+        }
     }
 
     public sealed record ST_SYSTEM_PARAMETER(
