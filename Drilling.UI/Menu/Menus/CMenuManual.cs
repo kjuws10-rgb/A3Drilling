@@ -3297,6 +3297,8 @@
         {
             if (!CheckManualStageMoveAllowed())
                 throw new InvalidOperationException("Stage/Review 수동 이동 허용 조건을 확인해 주세요.");
+            if (!CheckManualStagePermit(axis))
+                throw new OperationCanceledException("Stage Permit 조건이 충족되지 않았습니다.");
             var interfaces = _manager.Interface();
             var row = interfaces.Melsec.Map.SingleOrDefault(item => item.Use && item.Id.Equals("MOTOR_STAGE_Y_CUR_POS", StringComparison.OrdinalIgnoreCase))
                 ?? throw new InvalidOperationException("MOTOR_STAGE_Y_CUR_POS 맵이 사용 설정되어 있지 않습니다.");
@@ -3307,6 +3309,21 @@
 
         private int ManualStageDeviceNo() => _manager.Interface().Melsec.Map
             .FirstOrDefault(row => row.Use && row.Id.Equals("MOTOR_STAGE_Y_CUR_POS", StringComparison.OrdinalIgnoreCase))?.DeviceNo ?? 0;
+
+        /// <summary>Stage Y는 IPS_REVIEW_CONTROL_MODE_Y, Review X는 IPS_REVIEW_CONTROL_MODE_X가 1일 때만 수동 이동을 허용한다.</summary>
+        private bool CheckManualStagePermit(EN_MANUAL_STAGE_AXIS axis)
+        {
+            var interfaces = _manager.Interface();
+            var id = axis == EN_MANUAL_STAGE_AXIS.ReviewX ? CStageReviewSequences.PermitX : CStageReviewSequences.PermitY;
+            var row = interfaces.Melsec.Map.FirstOrDefault(item => item.Use && item.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+            var cached = row is not null ? interfaces.Melsec.GetCachedValue(id) : null;
+            var permitted = cached is { IsValid: true, Value: not null } && Math.Abs(Convert.ToDouble(cached.Value, CultureInfo.InvariantCulture) - 1) < 0.5;
+            if (permitted)
+                return true;
+            var title = axis == EN_MANUAL_STAGE_AXIS.ReviewX ? "REVIEW X" : "STAGE Y";
+            CRecipeConfirmDialog.ShowWarning(title, "Move를 진행할 수 없습니다. Stage에서 조건을 확인하세요.\n1. Stage Maint 상태 확인. \n2. Stage RemoteLock 상태 확인 \n3. Axis Home 상태 확인(Stage,Review)");
+            return false;
+        }
 
         private bool CheckManualStageMoveAllowed()
         {
