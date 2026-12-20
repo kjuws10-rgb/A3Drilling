@@ -34,7 +34,8 @@ public sealed partial class CMelsec
             return valid ? NormalizeId(row.Id) : null;
         }
 
-        ResetOpticQualification();
+        _opticAlive.Reset();
+        _opticFaultRevision++;
         _opticAliveId = Match(items.Where(item => At(item, 0x4000)).ToArray());
         var runInputs = items.Where(item => At(item, 0x400A)).ToArray();
         _opticRunAbleId = Match(runInputs);
@@ -46,16 +47,16 @@ public sealed partial class CMelsec
 
     private void ResetOpticConnection(int deviceNo)
     {
-        if (deviceNo == OpticDeviceNo)
-            lock (_pollLock)
-                ResetOpticQualification();
-    }
-
-    // Caller holds _pollLock. A reconnect or a reloaded map needs a fresh qualification.
-    private void ResetOpticQualification()
-    {
-        _opticFaultRevision++;
-        _opticAlive.Reset();
+        if (deviceNo != OpticDeviceNo) return;
+        lock (_pollLock)
+        {
+            _opticAlive.Reset();
+            _opticFaultRevision++;
+            // On link loss discard the previous 101. The next valid W400A read is sufficient.
+            if (_opticRunAbleId is { } id && _cachedValues.TryGetValue(id, out var previous) && previous.IsValid)
+                _cachedValues[id] = previous with { Value = null, State = EN_MELSEC_CACHE_STATE.Error,
+                    ErrorMessage = "MELSEC 통신 오류 · W400A 재수신 필요" };
+        }
     }
 
     internal (bool Able, long FaultRevision) ReadOpticAutoPermit()
@@ -65,22 +66,20 @@ public sealed partial class CMelsec
     }
 
     // @통신 [OPTIC] W400A의 조회 여부와 무관하게 W4000을 감시한다. 미주입 시뮬레이션의 기본 0은 수신값이 아니다.
-    private void ObserveOpticAlive(PollItem item, object? value, long cycle, long receivedMs, bool simulation)
+    private void ObserveOpticAlive(PollItem item, object? value, long receivedMs, bool simulation)
     {
         if (simulation)
         {
             lock (_simulationLock)
                 if (!_simulationWords.ContainsKey(CreateSimulationKey(item.Data.DeviceNo, item.Address, 0)))
                 {
-                    ResetOpticQualification();
+                    _opticAlive.Reset();
                     return;
                 }
         }
 
         var wasTimedOut = _opticAlive.IsTimedOut(receivedMs);
-        _opticAlive.Observe(value, cycle, receivedMs);
-        if (_opticAlive.GetAliveInvalidReason(receivedMs) is not null)
-            _opticFaultRevision++;
+        _opticAlive.Observe(value, receivedMs);
         if (!wasTimedOut && _opticAlive.IsTimedOut(receivedMs))
             _opticAlarmPending = true;
     }
@@ -127,18 +126,16 @@ public sealed partial class CMelsec
             return current;
 
         // @보호 [MELSEC] OPTIC 표시 - Main과 MELSEC DATA가 동일한 검증을 통과한 W400A만 사용한다.
-        if (id != _opticRunAbleId || _opticAliveId is null || !_cachedValues.TryGetValue(_opticAliveId, out var alive))
-            return current with { Value = null, State = EN_MELSEC_CACHE_STATE.Error, ErrorMessage = "W4000 / W400A OPTIC 맵 확인 필요" };
+        if (id != _opticRunAbleId)
+            return current with { Value = null, State = EN_MELSEC_CACHE_STATE.Error, ErrorMessage = "W400A OPTIC 맵 확인 필요" };
         if (!_acceptRequests || ThreadState != Drilling.Common.Threading.EN_CTRL_THREAD_STATE.Running)
             return current with { Value = null, State = EN_MELSEC_CACHE_STATE.Offline, ErrorMessage = "MELSEC 폴링 정지" };
         if (!_interfaceManager.IsConnect(EN_EQP_MODULE.Melsec, OpticDeviceNo))
             return current with { Value = null, State = EN_MELSEC_CACHE_STATE.Offline, ErrorMessage = "MELSEC 연결 끊김" };
-        alive = WithPollingFreshness(_opticAliveId, alive, now);
-        if (!alive.IsValid)
-            return current with { Value = null, State = alive.State, ErrorMessage = "W4000 ALIVE " + alive.ErrorMessage };
-        if (!COpticAliveMonitor.IsLevel(alive.Value))
-            return current with { Value = null, State = EN_MELSEC_CACHE_STATE.Error, ErrorMessage = "W4000 ALIVE 값 오류 (0/1)" };
-        var reason = _opticAlive.GetInvalidReason(current.Value, current.ReadCycleNo, Environment.TickCount64);
-        return reason is null ? current : current with { Value = null, State = EN_MELSEC_CACHE_STATE.Stale, ErrorMessage = reason };
+        // W4000 is independently supervised by alarm 1319. Only W400A determines RUN ABLE.
+        return current.Value is 0 or 101 ? current : current with
+        {
+            Value = null, State = EN_MELSEC_CACHE_STATE.Error, ErrorMessage = "W400A EQ RUN ABLE 값 오류 (0/101)"
+        };
     }
 }

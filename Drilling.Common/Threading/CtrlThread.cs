@@ -5,7 +5,7 @@ public class CtrlThread
 {
     private readonly object _sync = new();
     private readonly ManualResetEventSlim _pauseEvent = new(true);
-    private readonly ManualResetEventSlim _stopEvent = new(false);
+    private readonly ManualResetEventSlim _wakeEvent = new(false);
     private Thread? _thread;
     private volatile bool _stopRequested;
     private int _delayMs = 1;
@@ -71,7 +71,7 @@ public class CtrlThread
             _threadName = string.IsNullOrWhiteSpace(name) ? GetType().Name : name;
             _stopRequested = false;
             _lastError = null;
-            _stopEvent.Reset();
+            _wakeEvent.Reset();
             _pauseEvent.Set();
             _state = EN_CTRL_THREAD_STATE.Running;
             _thread = new Thread(ThreadProcess)
@@ -135,7 +135,7 @@ public class CtrlThread
             _stopRequested = true;
             _state = EN_CTRL_THREAD_STATE.Stopping;
             _pauseEvent.Set();
-            _stopEvent.Set();
+            _wakeEvent.Set();
             target = _thread;
             isCurrentThread = target == Thread.CurrentThread;
         }
@@ -202,13 +202,23 @@ public class CtrlThread
             }
 
             _pauseEvent.Dispose();
-            _stopEvent.Dispose();
+            _wakeEvent.Dispose();
             _disposed = true;
         }
     }
 
     public virtual void Run()
     {
+    }
+
+    // Only drivers with queued work opt in. A work notification must never clear a STOP.
+    protected void WakeWorker()
+    {
+        lock (_sync)
+        {
+            if (!_disposed && !_stopRequested && _thread is { IsAlive: true })
+                _wakeEvent.Set();
+        }
     }
 
     protected bool IsStopRequested()
@@ -262,9 +272,14 @@ public class CtrlThread
                     }
                 }
 
-                if (_delayMs > 0 && _stopEvent.Wait(_delayMs))
+                if (_delayMs > 0 && _wakeEvent.Wait(_delayMs))
                 {
-                    break;
+                    lock (_sync)
+                    {
+                        if (_stopRequested)
+                            break;
+                        _wakeEvent.Reset();
+                    }
                 }
             }
         }

@@ -417,6 +417,7 @@ public sealed partial class CStageReviewSequences(CInterfaceManager interfaces, 
                 while (true)
                 {
                     Check(limit.Token);
+                    var changed = _interfaces.Melsec.ObserveStageChange();
                     await RefreshInputs([id], limit.Token).ConfigureAwait(false);
                     var number = Value(id);
                     if (previous != number)
@@ -440,7 +441,7 @@ public sealed partial class CStageReviewSequences(CInterfaceManager interfaces, 
                         RecordIofSnapshot(iofPhase, $"WAITING; ElapsedMs={clock.ElapsedMilliseconds}");
                         nextDiagnostic = clock.Elapsed + TimeSpan.FromSeconds(5);
                     }
-                    await Task.Delay(20, limit.Token).ConfigureAwait(false);
+                    await CMelsec.WaitForStageChange(changed, 20, limit.Token).ConfigureAwait(false);
                 }
             }
             catch (Exception error)

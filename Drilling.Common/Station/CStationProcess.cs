@@ -4003,12 +4003,12 @@
             () =>
         {
             var melsec = _interfaceManager.Melsec;
-            var cache = melsec.GetCachedSnapshot(melsec.Map.Where(row => row.Id.StartsWith("HANDSHAKE_", StringComparison.OrdinalIgnoreCase)).Select(row => row.Id), out var map);
+            var cache = melsec.GetHandshakeSnapshot(out var map, out var changed);
             var devices = _interfaceManager.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec);
             var connectedIds = map.Where(row => row.Use && row.Id.StartsWith("HANDSHAKE_", StringComparison.OrdinalIgnoreCase)
                 && devices.Any(device => device.Number == row.DeviceNo && (!CMelsec.IsSimulationOnlyRoute(row) || device.IsSimulation) && (device.IsSimulation || device.ConnectionState == EN_COMM_STATE.Online)))
                 .Select(row => row.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            return new(connectedIds.Count > 0, cache) { ConnectedSignalIds = connectedIds };
+            return new(connectedIds.Count > 0, cache) { ConnectedSignalIds = connectedIds, Changed = changed };
         }, 
             (id, value, token) => Task.Run(() => _interfaceManager.Melsec.WriteWord(id, value, token), token), 
             _sequenceActions, 
@@ -5095,6 +5095,7 @@
     public sealed record ST_STAGE_SIGNAL_SNAPSHOT(bool Connected, IReadOnlyDictionary<string, ST_MELSEC_CACHED_VALUE> Values)
     {
         public IReadOnlySet<string>? ConnectedSignalIds { get; init; }
+        internal Task? Changed { get; init; }
     }
     /// <summary>Stage is master. Snapshots and requested fresh reads share the central MELSEC poller.</summary>
     public sealed partial class CStageRequestSequence(
@@ -5306,7 +5307,7 @@
                             processOnly = true;
                             break;
                         }
-                        await Task.Delay(100, token).ConfigureAwait(false);
+                        await CMelsec.WaitForStageChange(sample.Changed, 100, token).ConfigureAwait(false);
                     }
 
                     if (processOnly)
@@ -5404,7 +5405,7 @@
                         }
 
                         // Observer-only callers without Process callbacks stay at prepared readiness.
-                        await Task.Delay(100, token).ConfigureAwait(false);
+                        await CMelsec.WaitForStageChange(sample.Changed, 100, token).ConfigureAwait(false);
                     }
                 }
             }
@@ -5567,7 +5568,7 @@
                     {
                         if (!sample.Values.TryGetValue(id, out var pending) || pending.State == EN_MELSEC_CACHE_STATE.Pending)
                         {
-                            await Task.Delay(50, limit.Token).ConfigureAwait(false);
+                            await CMelsec.WaitForStageChange(sample.Changed, 50, limit.Token).ConfigureAwait(false);
                             continue;
                         }
 
@@ -5580,7 +5581,7 @@
                         return;
                     }
 
-                    await Task.Delay(50, limit.Token).ConfigureAwait(false);
+                    await CMelsec.WaitForStageChange(sample.Changed, 50, limit.Token).ConfigureAwait(false);
                 }
 
                 throw new TimeoutException($"Handshake timeout: {id} = {value}.");
@@ -5757,7 +5758,7 @@
                 CheckActiveWork();
                 if (TrySignal(sample, StgProcessAble, out var able) && able == 1 && TrySignal(sample, StgProcessStart, out var start) && start == 0 && TrySignal(sample, StgProcessComplete, out var complete) && complete == 0)
                     break;
-                await Task.Delay(100, token).ConfigureAwait(false);
+                await CMelsec.WaitForStageChange(sample.Changed, 100, token).ConfigureAwait(false);
             }
 
             _processOutputsOwned = true;

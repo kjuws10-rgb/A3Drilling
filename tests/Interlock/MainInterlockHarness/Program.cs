@@ -50,9 +50,8 @@ static class Program
         {
             (EN_INTERLOCK_LEVEL.Ok, "RUN ABLE", "W400A = 101", true),
             (EN_INTERLOCK_LEVEL.Error, "RUN UNABLE", "W400A = 0", false),
-            (EN_INTERLOCK_LEVEL.Error, "ALIVE ALARM", "W4000 ALIVE 10초 이상 동일값 수신", false),
             (EN_INTERLOCK_LEVEL.Warn, "INVALID", "W400A = 1", false),
-            (EN_INTERLOCK_LEVEL.Warn, "INVALID", "W4000 STALE / W400A = 101", false),
+            (EN_INTERLOCK_LEVEL.Warn, "INVALID", "W400A STALE", false),
             (EN_INTERLOCK_LEVEL.Warn, "OFFLINE", "MELSEC OFFLINE", false),
             (EN_INTERLOCK_LEVEL.Warn, "MAP", "W400A MAP", false)
         })

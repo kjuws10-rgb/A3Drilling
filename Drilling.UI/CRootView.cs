@@ -296,6 +296,8 @@ namespace Drilling.UI
             }
             if (_menus.TryGetValue(EN_MENU.Monitor, out var menu) && menu is CMenuMonitor monitor)
                 monitor.SetPollingActive(false);
+            if (_menus.TryGetValue(EN_MENU.Manual, out var manualMenu) && manualMenu is CMenuManual manual)
+                manual.StopStageDisplayTimer();
             _protectWindowNotice?.Dispose();
             _stageSimulationDialog?.Close();
             _alarmPopup?.Close();

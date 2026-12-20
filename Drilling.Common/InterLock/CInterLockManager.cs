@@ -28,18 +28,14 @@
         // @알람 [MELSEC] OPTIC 표시 - Main 표시와 AUTO 전환에만 사용한다. 수동 동작과 공통 가공 인터락에는 포함하지 않는다.
         public static ST_INTERLOCK_ITEM EvaluateOptic(CMelsec? melsec)
         {
-            if (melsec?.HasOpticAliveAlarm == true)
-                return new ST_INTERLOCK_ITEM("OPTIC", EN_INTERLOCK_LEVEL.Error, "ALIVE ALARM", COpticAliveMonitor.AlarmReason)
-                    { Group = "OPTIC", BlocksAutoRun = false };
-
             var runAble = melsec?.GetOpticRunAble();
             var (level, state, detail) = runAble switch
             {
                 null when melsec is null => (EN_INTERLOCK_LEVEL.Warn, "OFFLINE", "MELSEC 연결 대기"),
-                null => (EN_INTERLOCK_LEVEL.Warn, "MAP", "W4000 / W400A OPTIC 맵 확인 필요"),
+                null => (EN_INTERLOCK_LEVEL.Warn, "MAP", "W400A OPTIC 맵 확인 필요"),
                 { IsValid: false } => (EN_INTERLOCK_LEVEL.Warn, "INVALID", runAble.ErrorMessage),
-                { Value: 101 } => (EN_INTERLOCK_LEVEL.Ok, "RUN ABLE", "W4000 ALIVE 정상 · W400A EQ RUN ABLE = 101"),
-                { Value: 0 } => (EN_INTERLOCK_LEVEL.Error, "RUN UNABLE", "W4000 ALIVE 정상 · W400A EQ RUN ABLE = 0"),
+                { Value: 101 } => (EN_INTERLOCK_LEVEL.Ok, "RUN ABLE", "W400A EQ RUN ABLE = 101"),
+                { Value: 0 } => (EN_INTERLOCK_LEVEL.Error, "RUN UNABLE", "W400A EQ RUN ABLE = 0"),
                 _ => (EN_INTERLOCK_LEVEL.Warn, "INVALID", "W400A EQ RUN ABLE 값 오류 (0/101)")
             };
             return new ST_INTERLOCK_ITEM("OPTIC", level, state, detail) { Group = "OPTIC", BlocksAutoRun = false };

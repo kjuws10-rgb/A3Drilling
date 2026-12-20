@@ -4,6 +4,7 @@ using Drilling.Common.Interface;
 // @시뮬 [MELSEC] 검증 - 가짜 API 외에 Native DLL을 요청하는 경로가 있으면 즉시 실패한다.
 NativeLibrary.SetDllImportResolver(typeof(CMelsec).Assembly, (_, _, _) => throw new DllNotFoundException("Native access forbidden"));
 await MonitorGroupTests.Run();
+await HandshakeTests.Run();
 await ProcessAliveTests.Run();
 
 static void Check(bool condition, string message)
@@ -15,58 +16,34 @@ static void Check(bool condition, string message)
 foreach (var (initial, opposite) in new (object, object)[] { (0, 1), (1, 0), (0d, 1d), (1d, 0d) })
 {
     var monitor = new COpticAliveMonitor();
-    long cycle = 0;
-    void Sample(object level, long ms) => monitor.Observe(level, ++cycle, ms);
-    string? Reason(long ms) => monitor.GetInvalidReason(101, cycle, ms);
-    void Hold(object level, long start, bool qualified)
+    void Hold(object level, long start)
     {
-        Sample(level, start);
-        for (int offset = 200; offset < 10000; offset += 200)
+        for (int offset = 0; offset < 10000; offset += 200)
         {
-            Sample(level, start + offset);
-            var reason = Reason(start + offset);
-            Check(reason != COpticAliveMonitor.AlarmReason && (reason is null) == qualified, "Early timeout");
+            monitor.Observe(level, start + offset);
+            Check(!monitor.IsTimedOut(start + offset), "Early timeout");
         }
-        Sample(level, start + 9999);
-        var last = Reason(start + 9999);
-        Check(last != COpticAliveMonitor.AlarmReason && (last is null) == qualified, "No alarm at 9,999 ms");
+        monitor.Observe(level, start + 9999);
+        Check(!monitor.IsTimedOut(start + 9999), "No alarm at 9,999 ms");
         Check(!monitor.IsTimedOut(start + 10000), "Clock alone cannot extend the last reading");
-        Sample(level, start + 10000);
-        Check(monitor.IsTimedOut(start + 10000) && Reason(start + 10000) == COpticAliveMonitor.AlarmReason, "Alarm at 10,000 ms");
-        Sample(level, start + 10200);
-        Check(monitor.GetInvalidReason(0, cycle, start + 10200) == COpticAliveMonitor.AlarmReason, "Run Unable cannot mask ALIVE alarm");
+        monitor.Observe(level, start + 10000);
+        Check(monitor.IsTimedOut(start + 10000), "Alarm at 10,000 ms");
+        monitor.Observe(level, start + 10200);
+        Check(monitor.IsTimedOut(start + 10200), "Alarm persists");
     }
 
-    Check(Reason(0) is not null, "Missing heartbeat");
-    Hold(initial, 0, false);
+    Hold(initial, 0);
     monitor.Reset();
     Check(!monitor.IsTimedOut(11000), "Reset cancels live timeout");
-    Sample(initial, 11000);
-    Sample(opposite, 12000);
-    Check(Reason(12000) is not null, "One edge");
-    Sample(initial, 13000);
-    Check(monitor.GetInvalidReason(101, cycle - 1, 13000) is not null && Reason(13000) is null, "Only W400A read after qualification");
-    Check(monitor.GetInvalidReason(0, cycle, 13000) is null, "Zero is a valid Run Unable indication");
-    foreach (var invalid in new object?[] { null, -1, 1, 10000, 1010000, 101d })
-        Check(monitor.GetInvalidReason(invalid, cycle, 13000) is not null, "Require raw DWORD 0 or 101");
-    for (int ms = 13200; ms < 23000; ms += 200) Sample(initial, ms);
-    Hold(opposite, 22999, true); // Changing just before 10 s restarts the full timer.
-    Sample(initial, 33500);
-    Sample(opposite, 34500);
-    Check(Reason(34500) is { } waiting && waiting != COpticAliveMonitor.AlarmReason, "No pre-timeout edge reuse");
-    Sample(initial, 35500);
-    Check(Reason(35500) is null, "Recovered");
-    Check(Reason(36501) is not null, "Lost polling");
-    Check(Reason(45500) is { } lost && lost != COpticAliveMonitor.AlarmReason, "Missing samples are not a frozen signal");
-    Sample(opposite, 45500);
-    Check(Reason(45500) is not null, "No pre-gap edge reuse");
-    Sample(initial, 46500);
-    Sample(opposite, 47500);
-    Check(Reason(47500) is null, "Recovered after polling gap");
-    Sample(0.0001d, 47700);
-    Check(Reason(47700) is not null, "Malformed W4000");
+    for (int ms = 11000; ms < 21000; ms += 200) monitor.Observe(initial, ms);
+    Hold(opposite, 20999);
+    monitor.Observe(initial, 31500);
+    Check(!monitor.IsTimedOut(31500), "Recovered");
+    Hold(initial, 41500); // A gap in reads does not count as a frozen level.
+    monitor.Observe(0.0001d, 51800);
+    Check(!monitor.IsTimedOut(51800), "Malformed W4000 resets timer");
 }
-Console.WriteLine("PASS: W4000 OFF/ON at startup and after qualification, 9999/10000 ms, timer reset, polling gap, recovery");
+Console.WriteLine("PASS: independent W4000 9999/10000 ms, timer reset, polling gap and recovery");
 
 static ST_MELSEC_MAP_DATA Row(string id, string address) => new(id, true, "OPTIC", id, 0, address,
     EN_MELSEC_DATA_TYPE.DWord, EN_MELSEC_DIRECTION.In, EN_MELSEC_ACCESS.Read, 0.0001, 10000, 2, 200, "");
@@ -89,15 +66,15 @@ Check(!Qualified(), "Not running");
 plc.Initialize();
 plc.Open();
 Pulse(0);
-Check(!Qualified(), "Static zero");
-Pulse(10000);
-Check(!Qualified(), "One change only");
-Pulse(0);
-Wait(() => plc.GetOpticRunAble() is { IsValid: true, Value: 101 }, "W400A Run Able");
+Wait(() => plc.ReadOpticAutoPermit().Able, "Fresh W400A 101 permits AUTO before any W4000 edge");
 var permit = plc.ReadOpticAutoPermit();
-Check(permit.Able, "Qualified AUTO permit");
+Pulse(10000);
+Pulse(777);
+Pulse(0);
+Check(plc.ReadOpticAutoPermit() == permit, "W4000 edges or malformed level changed the W400A revision");
 api.RunAble = 0;
 Wait(() => plc.GetOpticRunAble() is { IsValid: true, Value: 0 }, "W400A Run Unable");
+Check(!plc.ReadOpticAutoPermit().Able, "Zero must deny AUTO");
 api.RunAble = 101;
 Wait(() => plc.GetOpticRunAble() is { IsValid: true, Value: 101 }, "W400A recovered between AUTO checks");
 var restoredPermit = plc.ReadOpticAutoPermit();
@@ -121,22 +98,21 @@ try
     throw new InvalidOperationException("Direct read fault expected");
 }
 catch (IOException) { }
-Check(!Qualified(), "Direct unlogged read failure invalidates ALIVE");
+Check(!Qualified(), "Direct unlogged device read failure invalidates prior W400A");
 Wait(() => plc.GetOpticRunAble()?.State == EN_MELSEC_CACHE_STATE.Error, "Read failure");
 Check(!plc.GetCachedSnapshot()[runAble.Id].IsValid, "Do not publish old W400A");
 api.Fault = false;
 plc.Open();
 Pulse(0);
-Pulse(10000);
-Check(!Qualified(), "Reconnect requires both edges");
-Pulse(0);
-Wait(Qualified, "Recovered");
+Wait(() => plc.ReadOpticAutoPermit().Able, "New W400A after reconnect without Alive edges");
 plc.ReloadMap([alive, runAble with { Id = "EQ_RUN_ABLE" }]);
-Check(!Qualified(), "No old qualification after map reload");
-Pulse(0);
-Pulse(10000);
-Pulse(0);
-Wait(Qualified, "Alias by address");
+Wait(() => plc.ReadOpticAutoPermit().Able, "Alias by address");
+plc.ReloadMap([runAble]);
+Wait(() => plc.ReadOpticAutoPermit().Able, "W400A is independent of missing W4000 map");
+api.RunAble = 0;
+Wait(() => plc.GetOpticRunAble() is { IsValid: true, Value: 0 }, "W400A zero with no W4000 map");
+Check(!plc.ReadOpticAutoPermit().Able, "Run Unable without Alive map");
+api.RunAble = 101;
 alive = alive with { ReadScale = 1, WriteScale = 1 };
 plc.ReloadMap([alive, runAble]);
 Pulse(0);
@@ -144,15 +120,18 @@ Pulse(1);
 Pulse(0);
 Wait(Qualified, "Raw DWORD 0/1");
 Check(!plc.HasOpticAliveAlarm && !plc.ConsumeOpticAliveAlarm(), "No false alarm after startup, link failure or map reload");
-Wait(() => plc.GetOpticRunAble() is { IsValid: false, Value: null } sample && sample.ErrorMessage == COpticAliveMonitor.AlarmReason,
-    "Repeated fresh W4000=0 must suppress W400A=101", 16000);
-Wait(() => plc.HasOpticAliveAlarm, "Alarm is visible even before the alarm worker consumes it");
-Check(plc.GetCachedSnapshot()[runAble.Id].ErrorMessage == COpticAliveMonitor.AlarmReason, "Monitor and Main agree");
+var running = plc.ReadOpticAutoPermit();
+Check(running.Able, "W400A expected before alarm");
+Wait(() => plc.HasOpticAliveAlarm, "W4000 frozen independently of W400A", 16000);
+Check(plc.GetCachedSnapshot()[runAble.Id] is { IsValid: true, Value: 101 } && plc.ReadOpticAutoPermit() == running,
+    "Frozen W4000 must not mask W400A or latch an AUTO fault");
+api.RunAble = 0;
+Wait(() => plc.GetOpticRunAble() is { IsValid: true, Value: 0 }, "W400A loss while W4000 is frozen");
+Check(!plc.ReadOpticAutoPermit().Able && plc.HasOpticAliveAlarm, "Independent Run Unable and Alive alarm");
+api.RunAble = 101;
+Wait(() => plc.ReadOpticAutoPermit().Able, "101 alone recovers the permit");
+Check(plc.ReadOpticAutoPermit().FaultRevision != running.FaultRevision, "Real W400A loss is still latched");
 Pulse(1);
-Pulse(0);
-Check(!Qualified(), "Require fresh qualification after alarm");
-Pulse(1);
-Wait(Qualified, "Recovered from ALIVE alarm");
 Check(!plc.HasOpticAliveAlarm, "Recovery clears the live alarm");
 Check(plc.ConsumeOpticAliveAlarm() && !plc.ConsumeOpticAliveAlarm(), "A recovered alarm must reach a delayed alarm worker exactly once");
 plc.ReloadMap([alive]);
@@ -173,4 +152,4 @@ foreach (var wrong in new[] { runAble with { Address = "W4008" }, runAble with {
 }
 plc.DeInitialize();
 Check(!Qualified(), "Stopped");
-Console.WriteLine("PASS: fake API with real polling, W4000 raw 0/1 and scaled 0/10000, 10 s ALIVE alarm, W400A raw 0/101, failures, reopen and map changes");
+Console.WriteLine("PASS: fake API with real polling, W400A raw 0/101 independent of absent, malformed or frozen W4000, separate 10 s ALIVE alarm, failures, reopen and map changes");

@@ -1683,7 +1683,7 @@
             yield return Row("OPTIC_ALIVE", "OPTIC", "Optic Alive", 0, "W4000", "DWORD", "IN", "R",
                 "1", "1", "2", "200", "Optic PC 1초 ON/OFF");
             yield return Row("OPTIC_EQ_RUN_ABLE", "OPTIC", "EQ RUN ABLE", 0, "W400A", "DWORD", "IN", "R",
-                "1", "1", "2", "200", "Alive 확인 후 원시값 0 Run Unable / 101 Run Able");
+                "1", "1", "2", "200", "원시값 0 Run Unable / 101 Run Able");
             for (var camera = 0; camera <= 4; camera++)
             {
                 var id = camera == 0 ? "PROCESS_WAPAGE_USED" : $"PROCESS_WAPAGE_CAM{camera}_USED";

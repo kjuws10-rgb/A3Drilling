@@ -36,7 +36,7 @@ public sealed class CAlarmListFile(string configRoot) : CAlarmListFileBase
         if (result.Count > 0 && !codes.Contains(1320) && !ids.Contains("OPTIC_EQ_RUN_UNABLE"))
             result.Add(new(1320, "OPTIC", "OPTIC_EQ_RUN_UNABLE", "LIGHT",
                 "OPTIC EQ RUN ABLE - AUTO 운전 허가 신호(W400A) 이상",
-                "Optic PC의 W4000 ALIVE와 W400A 원시값 101을 확인한 후 ALARM RESET 및 AUTO 전환을 하십시오.", ""));
+                "Optic PC의 W400A 원시값 101을 확인한 후 ALARM RESET 및 AUTO 전환을 하십시오.", ""));
         return result.OrderBy(row => row.Code).ToArray();
     }
 }

@@ -9,7 +9,7 @@
     using Drilling.Common.Station;
     using Drilling.Common.Motion;
     using Drilling.Common.Automation;
-    using Drilling.Common.Threading;
+    using System.Windows.Threading;
     using System.IO;
     using Drilling.UI.Popup;
     using System.Windows;
@@ -55,7 +55,7 @@
         private readonly CManualScanFileBase _scanFile;
         private readonly CAutomationScriptFileBase _scriptFile;
         private readonly CManualScannerSnapshotReader _scannerStatusSnapshotReader;
-        private readonly CManualStageMotionPollingService _stageMotionPollingService;
+        private DispatcherTimer? _stageDisplayTimer;
         private readonly Func<int> _selectedHeadNoProvider;
         private readonly Func<string> _selectedRecipeIdProvider;
         private readonly Func<string> _selectedSettingNameProvider;
@@ -204,7 +204,6 @@
             _scanFile = scanFile;
             _scriptFile = scriptFile;
             _scannerStatusSnapshotReader = new CManualScannerSnapshotReader(_manager.Automation());
-            _stageMotionPollingService = new CManualStageMotionPollingService(_manager.Interface().Melsec);
             _selectedHeadNoProvider = selectedHeadNoProvider;
             _selectedRecipeIdProvider = selectedRecipeIdProvider;
             _selectedSettingNameProvider = selectedSettingNameProvider;
@@ -409,7 +408,6 @@
             ResetVisionProtocolInputs();
             StageAxes = [new("STAGE_Y", "STAGE Y", "mm", "EC_SET_ALIGN_STAGE_Y1_POS_READ", "EC_SET_ALIGN_STAGE_Y1_POS_WRITE"), new("CAMERA_X", "REVIEW X", "mm", "EC_SET_ALIGN_STAGE_X1_POS_READ", "EC_SET_ALIGN_STAGE_X1_POS_WRITE")];
             SelectedStageAxis = StageAxes[0];
-            _stageMotionPollingService.SelectAxes(StageAxes);
             bool CanSendVisionProtocol(object? _)
             {
                 return !IsVisionProtocolBusy;
@@ -462,7 +460,6 @@
             if (_manager.Station().ManualMofStatus.IsRunning != true)
                 _powerMeasurePanel?.StageMotion.Stop();
             _powerMeasurePanel?.StageMotion.SetActive(false);
-            StopStageMotionPolling();
         }
 
         public string TargetGx
@@ -1077,10 +1074,50 @@
                     _menuLifetimeCancellation = new CancellationTokenSource();
                 }
             }
+
+            if (_stageDisplayTimer is null)
+            {
+                _stageDisplayTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(125) };
+                _stageDisplayTimer.Tick += RefreshVisibleStageFeedback;
+            }
+            UpdateStageDisplayTimer();
+        }
+
+        internal void StopStageDisplayTimer()
+        {
+            if (_stageDisplayTimer is null) return;
+            _stageDisplayTimer.Stop();
+            _stageDisplayTimer.Tick -= RefreshVisibleStageFeedback;
+            _stageDisplayTimer = null;
+        }
+
+        private void UpdateStageDisplayTimer()
+        {
+            if (_stageDisplayTimer is null) return;
+            _stageDisplayTimer.IsEnabled = IsScannerWorkspace && IsManualStageReviewTab;
+        }
+
+        // Only refresh the visible Stage/Review fields. Do not poll the PLC or rebuild the scanner panels.
+        private void RefreshVisibleStageFeedback(object? sender, EventArgs e)
+        {
+            if (_stageDisplayTimer?.IsEnabled != true || !IsScannerWorkspace || !IsManualStageReviewTab) return;
+            try
+            {
+                // Simulation already has a dedicated animation timer.
+                if (_powerMeasurePanel?.StageMotion is { IsSimulation: false } panel)
+                    panel.Refresh();
+                if (IsManualMofTab)
+                    RefreshMofSignals();
+            }
+            catch (Exception error)
+            {
+                Debug.WriteLine($"Manual Stage display refresh failed. {error.Message}");
+            }
         }
 
         public override void OnDeactivated()
         {
+            StopStageDisplayTimer();
             lock (_menuLifetimeSync)
             {
                 _menuLifetimeCancellation.Cancel();
@@ -2152,13 +2189,7 @@
             SelectedHead = selectedHead.HeadName;
             ScannerAxes = scannerAxes;
             if (IsStageVisionWorkspace)
-            {
                 RefreshStageMotionSnapshot();
-            }
-            else
-            {
-                StopStageMotionPolling();
-            }
 
             CommandStateRows = BuildCommandStateRows(selectedHead);
             OnPropertyChanged(nameof(HeadCards));
@@ -3303,6 +3334,8 @@
             var row = interfaces.Melsec.Map.SingleOrDefault(item => item.Use && item.Id.Equals("MOTOR_STAGE_Y_CUR_POS", StringComparison.OrdinalIgnoreCase))
                 ?? throw new InvalidOperationException("MOTOR_STAGE_Y_CUR_POS 맵이 사용 설정되어 있지 않습니다.");
             await interfaces.StageReviewSequences.MoveManualAxis(row.DeviceNo, axis, value, relative, speed, token);
+            if (IsManualMofTab)
+                RefreshVisibleStageFeedback(this, EventArgs.Empty);
         },
             stopSharedMove: () => _manager.Interface().StageReviewSequences.RequestMoveStop(ManualStageDeviceNo()),
             sharedMoveRunning: () => _manager.Interface().StageReviewSequences.HasActiveMove(ManualStageDeviceNo()));
@@ -3359,11 +3392,23 @@
             return device?.IsSimulation == true ? EN_COMM_STATE.Simulation : device?.ConnectionState ?? EN_COMM_STATE.Offline;
         }
 
-        private void RefreshMofStageSnapshot()
+        private static readonly string[] MofSignalIds =
+        [
+            "MOTOR_STAGE_Y_CUR_POS", "MOTOR_STAGE_Y_CUR_FPOS", "MOTOR_STAGE_Y_CUR_SPEED", "MOTOR_STAGE_Y_BUSY",
+            "MOTOR_STAGE_Y_SERVO_ALARM_CODE", "MOTOR_STAGE_Y_SERVO_WARNING_CODE",
+            CManualMofAlignPanel.RequestId, CManualMofAlignPanel.AvailableId, CManualMofAlignPanel.CompleteId
+        ];
+
+        private void RefreshMofSignals()
         {
-            var snapshot = _manager.Interface().Melsec.GetCachedSnapshot(out var map);
+            var snapshot = _manager.Interface().Melsec.GetCachedSnapshot(MofSignalIds, out var map);
             MofStage.UpdateSnapshot(map, snapshot);
             MofAlign.UpdateSnapshot(map, snapshot);
+        }
+
+        private void RefreshMofStageSnapshot()
+        {
+            RefreshMofSignals();
             MofRun.SetSelectedHeads(SelectedManualHeadNos);
             MofRun.Refresh();
         }
@@ -3891,37 +3936,27 @@
             _manualMotionScriptTask = null;
         }
 
-        private void StopStageMotionPolling()
-        {
-            if (!_stageMotionPollingService.IsRunning)
-            {
-                return;
-            }
-
-            try
-            {
-                _stageMotionPollingService.Stop();
-            }
-            catch (TimeoutException exception)
-            {
-                _setStatusMessage($"Manual stage motion polling stop timeout. {exception.Message}");
-            }
-        }
-
         private void RefreshStageMotionSnapshot()
         {
-            _stageMotionPollingService.SelectAxes(StageAxes);
-            _stageMotionPollingService.Start();
-            var snapshot = _stageMotionPollingService.GetSnapshot();
+            // The shared cache already has a single polling owner. Read it directly on move completion.
+            var values = _manager.Interface().Melsec.GetCachedSnapshot(StageAxes.Select(axis => axis.ReadPositionId), out _);
             foreach (var axis in StageAxes)
             {
-                if (snapshot.TryGetValue(axis.Key, out var value))
+                axis.CurrentSpeed = "-";
+                if (!values.TryGetValue(axis.ReadPositionId, out var cached) || cached.State == EN_MELSEC_CACHE_STATE.Pending)
                 {
-                    axis.CurrentPosition = value.Position;
-                    axis.CurrentSpeed = value.Speed;
-                    axis.Status = value.State;
-                    axis.StatusMessage = value.Message;
+                    axis.CurrentPosition = "-";
+                    axis.Status = "WAIT";
+                    axis.StatusMessage = "Waiting for configured MELSEC feedback.";
+                    continue;
                 }
+
+                var position = CMelsecCachePresentation.NumericValue(cached.Value);
+                var valid = cached.IsValid && double.IsFinite(position);
+                axis.CurrentPosition = valid ? position.ToString("F3", CultureInfo.InvariantCulture) : "ERR";
+                axis.Status = !cached.IsValid ? cached.State.ToString().ToUpperInvariant() : valid ? "OK" : "ERROR";
+                axis.StatusMessage = cached.IsValid && !valid
+                    ? $"{axis.ReadPositionId} has invalid numeric feedback." : CMelsecCachePresentation.Describe(cached);
             }
         }
 
@@ -6313,6 +6348,7 @@
             if (tab is not ("CONTROLLER" or "MOTION" or "SCAN" or "POWERMEASURE" or "MOF") || tab == _manualControlTab)
                 return;
             _manualControlTab = tab;
+            UpdateStageDisplayTimer();
             RefreshMotionAux();
             if (tab != "MOTION")
                 _ = StopMotionJog();
@@ -6511,10 +6547,7 @@
             if (!IsScannerWorkspace)
                 _powerMeasurePanel?.StageMotion.SetActive(false);
             _homeSpeedPanel?.SetActive(_homeSpeedController.HasValue && IsManualControllerTab && IsScannerWorkspace);
-            if (IsScannerWorkspace)
-            {
-                StopStageMotionPolling();
-            }
+            UpdateStageDisplayTimer();
 
             _ = _refreshCurrentScreen();
         }
@@ -7111,7 +7144,7 @@
 
         private void RefreshSnapshot()
         {
-            var snapshot = _melsec.GetCachedSnapshot(out var map);
+            var snapshot = _melsec.GetCachedSnapshot([RequestId, AvailableId, CompleteId], out var map);
             UpdateSnapshot(map, snapshot);
         }
     }
@@ -7920,80 +7953,6 @@
         }
     }
 
-    internal sealed class CManualStageMotionPollingService(CMelsec melsec) : CtrlThread
-    {
-        private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(1);
-        private readonly object _snapshotLock = new();
-        private IReadOnlyDictionary<string, ST_MANUAL_STAGE_MOTION_VALUE> _snapshot = new Dictionary<string, ST_MANUAL_STAGE_MOTION_VALUE>(StringComparer.OrdinalIgnoreCase);
-        private IReadOnlyList<ST_MANUAL_STAGE_AXIS> _axes = [];
-        public void SelectAxes(IReadOnlyList<ST_MANUAL_STAGE_AXIS> axes)
-        {
-            lock (_snapshotLock)
-            {
-                _axes = axes.ToArray();
-            }
-        }
-
-        public void Start()
-        {
-            base.Start((int)PollInterval.TotalMilliseconds, "ManualStageMotionPolling");
-        }
-
-        public IReadOnlyDictionary<string, ST_MANUAL_STAGE_MOTION_VALUE> GetSnapshot()
-        {
-            lock (_snapshotLock)
-            {
-                return _snapshot;
-            }
-        }
-
-        public override void Run()
-        {
-            IReadOnlyList<ST_MANUAL_STAGE_AXIS> axes;
-            lock (_snapshotLock)
-            {
-                axes = _axes;
-            }
-
-            var cachedValues = melsec.GetCachedSnapshot(axes.Select(axis => axis.ReadPositionId).Where(id => !string.IsNullOrWhiteSpace(id)), out _);
-            var values = new Dictionary<string, ST_MANUAL_STAGE_MOTION_VALUE>(StringComparer.OrdinalIgnoreCase);
-            foreach (var axis in axes)
-            {
-                if (string.IsNullOrWhiteSpace(axis.ReadPositionId))
-                {
-                    continue;
-                }
-
-                if (!cachedValues.TryGetValue(axis.ReadPositionId, out var cached) || cached.State == EN_MELSEC_CACHE_STATE.Pending)
-                {
-                    values[axis.Key] = new ST_MANUAL_STAGE_MOTION_VALUE("-", "-", "WAIT", "Waiting for configured MELSEC feedback.");
-                    continue;
-                }
-
-                // Every numeric cache type already includes READ_SCALE from the common collector.
-                var position = CMelsecCachePresentation.NumericValue(cached.Value);
-                if (!cached.IsValid || !double.IsFinite(position))
-                {
-                    values[axis.Key] = new ST_MANUAL_STAGE_MOTION_VALUE("ERR", "-", cached.IsValid ? "ERROR" : cached.State.ToString().ToUpperInvariant(), cached.IsValid ? $"{axis.ReadPositionId} has invalid numeric feedback." : CMelsecCachePresentation.Describe(cached));
-                    continue;
-                }
-
-                values[axis.Key] = new ST_MANUAL_STAGE_MOTION_VALUE(FormatDouble(position), "-", "OK", CMelsecCachePresentation.Describe(cached));
-            }
-
-            lock (_snapshotLock)
-            {
-                _snapshot = values;
-            }
-        }
-
-        private static string FormatDouble(double value)
-        {
-            return double.IsFinite(value) ? value.ToString("F3", CultureInfo.InvariantCulture) : "-";
-        }
-    }
-
-    internal sealed record ST_MANUAL_STAGE_MOTION_VALUE(string Position, string Speed, string State, string Message);
     public sealed class ST_MANUAL_CONTROLLER_HEAD : INotifyPropertyChanged
     {
         public event PropertyChangedEventHandler? PropertyChanged;

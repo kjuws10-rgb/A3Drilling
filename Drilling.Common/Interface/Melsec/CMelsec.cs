@@ -56,6 +56,8 @@ namespace Drilling.Common.Interface
         private readonly Queue<PollBlock> _requestedPollBlocks = new();
         private readonly HashSet<PollBlock> _requestedPollBlockSet = new();
         private bool _serveRequestedPoll = true;
+        private IReadOnlyList<ST_MELSEC_MAP_DATA> _handshakeRows = [];
+        private TaskCompletionSource? _stageChanged;
         private int _controlPollStreak;
         private const int MonitorServiceIntervalMs = 100;
         private long _lastMonitorPoll;
@@ -161,6 +163,24 @@ namespace Drilling.Common.Interface
             Start(MelsecThreadDelayMs, "MELSEC_CONTROL");
         }
 
+        // An already queued request must not re-enable a driver shutting down.
+        private void WakeForRequest()
+        {
+            if (!IsRunning)
+            {
+                lock (_requestLock)
+                {
+                    if (!_acceptRequests) return;
+                    if (!IsRunning)
+                    {
+                        RestartPollingSchedule();
+                        Start(MelsecThreadDelayMs, "MELSEC_CONTROL");
+                    }
+                }
+            }
+            WakeWorker();
+        }
+
         public void DeInitialize()
         {
             lock (_requestLock)
@@ -209,9 +229,19 @@ namespace Drilling.Common.Interface
                 if (GetActiveWriteCommand() is { } activeCommand)
                     ProcessWriteCommand(activeCommand);
                 else if (GetThreadRequest() is { } request)
+                {
                     ProcessThreadRequest(request);
+                    // Signals coalesce. Keep the next queued request moving, with one poll
+                    // and the existing Alive service between serialized native requests.
+                    lock (_requestLock)
+                        if (_requestQueue.Count != 0)
+                            WakeWorker();
+                }
                 else if (GetQueuedWriteCommand() is { } writeCommand)
+                {
                     ActivateWriteCommand(writeCommand);
+                    WakeWorker();
+                }
 
                 PollNextCacheBlock();
                 SendProcessAliveIfDue();
@@ -696,7 +726,7 @@ namespace Drilling.Common.Interface
                 _requestQueue.Enqueue(request);
             }
 
-            Initialize();
+            WakeForRequest();
             while (!request.Completed.Wait(20))
             {
                 request.CancellationToken.ThrowIfCancellationRequested();
@@ -851,6 +881,7 @@ namespace Drilling.Common.Interface
                 _requestQueue.Enqueue(request);
             }
 
+            WakeWorker();
             if (!request.Completed.Wait(3000))
             {
                 _logManager?.WriteInterfaceError(EN_EQP_MODULE.Melsec, "MELSEC_CONTROL", "[I/F][COMM_ERROR] mdClose", "MELSECNET close request did not complete within 3000 ms.");
@@ -1017,6 +1048,13 @@ namespace Drilling.Common.Interface
 
             lock (_writeLock)
             {
+                if (!_acceptRequests)
+                {
+                    command.Result = EN_MELSEC_WRITE_RESULT.Cancelled;
+                    command.ErrorMessage = "MELSEC control is not accepting requests.";
+                    _writeStatus[requestNo] = command;
+                    return requestNo;
+                }
                 int duplicateRequestNo = FindPendingDuplicateRequest(command);
                 if (duplicateRequestNo > 0)
                 {
@@ -1037,7 +1075,7 @@ namespace Drilling.Common.Interface
                 _writeQueue.Enqueue(command);
             }
 
-            Initialize();
+            WakeForRequest();
             WriteHandshakeLog(command, "[I/F][SEND]", "Write request queued.");
             return requestNo;
         }
@@ -1207,9 +1245,11 @@ namespace Drilling.Common.Interface
             {
                 case EN_MELSEC_PROCESS.PrepareWrite:
                     PrepareActiveWrite(command);
+                    WakeWorker();
                     break;
                 case EN_MELSEC_PROCESS.Write:
                     ExecuteActiveWrite(command);
+                    WakeWorker();
                     break;
                 case EN_MELSEC_PROCESS.WaitReadback:
                     CheckActiveWriteReadback(command);
@@ -1696,7 +1736,7 @@ namespace Drilling.Common.Interface
 
         private void RegisterReadFailure(int returnCode, int deviceNo)
         {
-            // @보호 [MELSEC] 수신 오류 - 별도 로그를 생략하는 직접 읽기 실패도 이전 ALIVE 판정을 무효화한다.
+            // @보호 [MELSEC] 수신 오류 - 장치 통신 오류 시 이전 수신값을 운전 허가로 재사용하지 않는다.
             ResetOpticConnection(deviceNo);
             lock (_readStateLock)
             {
@@ -2692,6 +2732,41 @@ namespace Drilling.Common.Interface
                 return _cachedValues.TryGetValue(key, out var sample) ? WithCacheFreshness(key, sample, DateTimeOffset.UtcNow) : null;
         }
 
+        // Take the snapshot and subscribe together. The notification only wakes the
+        // observer. It is never an acknowledgement or a substitute for a fresh read.
+        internal IReadOnlyDictionary<string, ST_MELSEC_CACHED_VALUE> GetHandshakeSnapshot(
+            out IReadOnlyList<ST_MELSEC_MAP_DATA> rows, out Task changed)
+        {
+            lock (_pollLock)
+            {
+                rows = _handshakeRows;
+                changed = ObserveStageChange();
+                return GetCachedSnapshot(rows.Select(row => row.Id), out _);
+            }
+        }
+
+        internal Task ObserveStageChange()
+        {
+            lock (_pollLock)
+                return (_stageChanged ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        }
+
+        private void NotifyStageChange()
+        {
+            _stageChanged?.TrySetResult();
+            _stageChanged = null;
+        }
+
+        internal static async Task WaitForStageChange(Task? changed, int fallbackMs, CancellationToken token)
+        {
+            var timer = Task.Delay(fallbackMs, token);
+            if (changed is null)
+                await timer.ConfigureAwait(false);
+            else
+                await Task.WhenAny(changed, timer).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+        }
+
         // Control operations such as REL target calculation can require a new sample.
         // Concurrent requests share the central block read instead of reading individually.
         public async Task<ST_MELSEC_CACHED_VALUE> RefreshCachedValueAsync(string id, CancellationToken cancellationToken = default)
@@ -2721,6 +2796,7 @@ namespace Drilling.Common.Interface
             }
             PollBlock block;
             long previousAttempt;
+            long previousFailure;
             int generation;
             lock (_pollLock)
             {
@@ -2731,6 +2807,7 @@ namespace Drilling.Common.Interface
                 }
 
                 generation = _pollGeneration;
+                previousFailure = block.DeviceFailureNo;
                 previousAttempt = block.AttemptNo;
                 RequestPollingBlock(block);
                 _pollDeviceBackoff.Remove(block.DeviceNo);
@@ -2742,10 +2819,15 @@ namespace Drilling.Common.Interface
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!_acceptRequests || !IsRunning)
                     throw new InvalidOperationException("MELSEC communication is not running.");
+                Task completed;
                 lock (_pollLock)
                 {
+                    if (!_acceptRequests)
+                        throw new InvalidOperationException("MELSEC communication is not running.");
                     if (generation != _pollGeneration)
                         throw new InvalidOperationException("MELSEC map changed while waiting for feedback.");
+                    if (block.DeviceFailureNo != previousFailure)
+                        throw new IOException($"MELSEC feedback is unavailable: {id}. {block.DeviceFailureReason}");
                     if (block.AttemptNo > previousAttempt && _cachedValues.TryGetValue(key, out var sample))
                     {
                         sample = WithCacheFreshness(key, sample, DateTimeOffset.UtcNow);
@@ -2761,9 +2843,18 @@ namespace Drilling.Common.Interface
                         else
                             throw new IOException($"MELSEC feedback is unavailable: {id}. {sample.ErrorMessage}");
                     }
+                    // Check the attempt and subscribe under the same lock. Cancellation
+                    // belongs to this caller, never to the shared physical read.
+                    completed = block.NextAttempt;
                 }
 
-                await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+                var remaining = DefaultWriteTimeoutMs - elapsed.ElapsedMilliseconds;
+                if (remaining <= 0) break;
+                try
+                {
+                    await completed.WaitAsync(TimeSpan.FromMilliseconds(remaining), cancellationToken).ConfigureAwait(false);
+                }
+                catch (TimeoutException) { break; }
             }
 
             throw new TimeoutException($"MELSEC fresh feedback timed out: {id}.");
@@ -2838,6 +2929,11 @@ namespace Drilling.Common.Interface
                     Volatile.Write(ref _mapSnapshot, sortedMap);
                 }
                 _pollGeneration++;
+                _handshakeRows = Array.AsReadOnly(sortedMap.Where(row =>
+                    row.Id.StartsWith("HANDSHAKE_", StringComparison.OrdinalIgnoreCase)).ToArray());
+                NotifyStageChange();
+                foreach (var old in _pollBlocks)
+                    old.NotifyWaiters();
                 BindOpticInputs(items);
                 _pollBlocks = blocks;
                 _monitorBlocks = monitorBlocks;
@@ -3019,8 +3115,13 @@ namespace Drilling.Common.Interface
         {
             lock (_pollLock)
             {
+                _pollGeneration++;
+                NotifyStageChange();
                 foreach (var block in _pollBlocks.Concat(_monitorBlocks))
+                {
                     SetBlockState(block, state, message);
+                    block.NotifyWaiters();
+                }
             }
         }
 
@@ -3050,12 +3151,16 @@ namespace Drilling.Common.Interface
         private void SetItemState(PollItem item, EN_MELSEC_CACHE_STATE state, string message)
         {
             var id = NormalizeId(item.Data.Id);
-            if (id == _opticAliveId || id == _opticRunAbleId)
-                ResetOpticQualification();
+            if (id == _opticAliveId)
+                _opticAlive.Reset();
+            if (id == _opticRunAbleId)
+                _opticFaultRevision++;
             if (!_cachedValues.TryGetValue(id, out var previous) ||
                 (previous.State == state && previous.ErrorMessage == message && previous.Value is null))
                 return;
             QueuePollQualityLog(item, state, message);
+            if (_stageChanged is not null && id.StartsWith("HANDSHAKE_STG_", StringComparison.OrdinalIgnoreCase))
+                NotifyStageChange();
             _cachedValues[id] = previous with { Value = null, State = state, ErrorMessage = message };
         }
 
@@ -3066,7 +3171,10 @@ namespace Drilling.Common.Interface
                 return;
             block.NextReadAt = DateTimeOffset.MinValue;
             if (_requestedPollBlockSet.Add(block))
+            {
                 _requestedPollBlocks.Enqueue(block);
+                WakeWorker();
+            }
         }
 
         // @성능 [MELSEC] 주기 조회가 밀렸을 때만 최대 두 묶음을 이어서 처리한다.
@@ -3235,17 +3343,20 @@ namespace Drilling.Common.Interface
                         var previousQuality = _cachedValues.TryGetValue(id, out var previous)
                             ? WithPollingFreshness(id, previous, updatedAt).State : EN_MELSEC_CACHE_STATE.Pending;
                         QueuePollReadLog(pair.Item, words, selected.Start, previousQuality, updatedAt);
+                        if (_stageChanged is not null && id.StartsWith("HANDSHAKE_STG_", StringComparison.OrdinalIgnoreCase)
+                            && (previousQuality != EN_MELSEC_CACHE_STATE.Valid || !Equals(previous?.Value, pair.Value)))
+                            NotifyStageChange();
                         _cachedValues[id] = new(id, pair.Value, EN_MELSEC_CACHE_STATE.Valid, updatedAt, cycle, "");
                         // @통신 [MELSEC] OPTIC 수신 - 새 폴링 응답만 ALIVE 표본으로 사용한다. 화면 조회는 제외한다.
                         if (id == _opticAliveId)
-                            ObserveOpticAlive(pair.Item, pair.Value, cycle, receivedMs, IsSimulation(connection));
+                            ObserveOpticAlive(pair.Item, pair.Value, receivedMs, IsSimulation(connection));
                         if (id == _opticRunAbleId && (pair.Value is not 101 || previousQuality == EN_MELSEC_CACHE_STATE.Stale))
                             _opticFaultRevision++;
                         if (!selected.MonitorOnly)
                             SaveReadSnapshot(id, pair.Value);
                     }
 
-                    selected.AttemptNo++;
+                    selected.CompleteAttempt();
                     selected.LastAttemptFailed = false;
                     selected.LastReadAt = updatedAt;
                     selected.NextReadAt = selected.MonitorOnly ? DateTimeOffset.MinValue : updatedAt.AddMilliseconds(selected.IntervalMs);
@@ -3271,7 +3382,7 @@ namespace Drilling.Common.Interface
             {
                 if (generation != _pollGeneration || !_acceptRequests)
                     return;
-                block.AttemptNo++;
+                block.CompleteAttempt();
                 block.LastAttemptFailed = true;
                 if (block.MonitorOnly)
                 {
@@ -3283,7 +3394,12 @@ namespace Drilling.Common.Interface
                 block.NextReadAt = retryAt;
                 _pollDeviceBackoff[block.DeviceNo] = retryAt;
                 foreach (var affected in _pollBlocks.Concat(_monitorBlocks).Where(candidate => candidate.DeviceNo == block.DeviceNo))
+                {
                     SetBlockState(affected, state, message);
+                    // The device failure already invalidated these samples. Do not leave
+                    // sibling requests waiting through backoff or count a read that did not run.
+                    affected.FailDeviceRead(message);
+                }
             }
         }
 
@@ -3354,7 +3470,31 @@ namespace Drilling.Common.Interface
             public int WordCount => End - Start + 1;
             public int IntervalMs { get; set; } = first.IntervalMs;
             public DateTimeOffset NextReadAt { get; set; } = DateTimeOffset.MinValue;
-            public long AttemptNo { get; set; }
+            // All access under _pollLock. The MELSEC worker never runs a caller's continuation.
+            public long AttemptNo { get; private set; }
+            public long DeviceFailureNo { get; private set; }
+            public string DeviceFailureReason { get; private set; } = "";
+            public void FailDeviceRead(string message)
+            {
+                DeviceFailureNo++;
+                DeviceFailureReason = message;
+                NotifyWaiters();
+            }
+
+            private TaskCompletionSource? _nextAttempt;
+            public Task NextAttempt => (_nextAttempt ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            public void NotifyWaiters()
+            {
+                _nextAttempt?.TrySetResult();
+                _nextAttempt = null;
+            }
+
+            public void CompleteAttempt()
+            {
+                AttemptNo++;
+                IsReading = false;
+                NotifyWaiters();
+            }
             public bool IsReading { get; set; }
             public DateTimeOffset? LastReadAt { get; set; }
             public long LastTimedReceive { get; set; }
