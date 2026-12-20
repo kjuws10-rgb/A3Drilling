@@ -40,7 +40,12 @@ internal static class ScriptReviewTests
         {
             builds++;
             if (uploadFailure) throw new IOException("upload failed");
-            throw new CMofPreflightException("review", "H01", "DoReady") { ReviewDirectory = "MOF_REVIEW" };
+            var generated = new ST_SCRIPT_BUILD_RESULT("PROCESS_H01.ascript", "run/PROCESS_H01.ascript", 1, DateTimeOffset.UtcNow, [])
+            {
+                UploadHold = new("run", "H01", "review", "DoReady")
+            };
+            generated.RequireUploadable();
+            return Motion(token);
         }
         Task Motion(CancellationToken _) { motion++; return Task.CompletedTask; }
         static Task Done(CancellationToken _) => Task.CompletedTask;

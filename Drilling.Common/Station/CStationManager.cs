@@ -217,6 +217,11 @@
                 await action().ConfigureAwait(false);
                 Finish(resetToWaitingOnSuccess ? EN_SEQUENCE_ACTION_STATE.Waiting : EN_SEQUENCE_ACTION_STATE.Completed, "");
             }
+            catch (CMofPreflightException exception)
+            {
+                Finish(EN_SEQUENCE_ACTION_STATE.Stopped, exception.Message);
+                throw;
+            }
             catch (OperationCanceledException exception)
             {
                 Finish(EN_SEQUENCE_ACTION_STATE.Stopped, exception.Message);
@@ -339,7 +344,19 @@
     public sealed record ST_SCRIPT_BUILD_RESULT(string FileName, string FilePath, int TotalShots, DateTimeOffset CreatedAt, IReadOnlyList<ST_HEAD_SCRIPT_RESULT> HeadScripts)
     {
         public long MofReadyRunId { get; init; }
+        public ST_MOF_UPLOAD_HOLD? UploadHold { get; init; }
+
+        // A complete local set can still be ineligible for controller transfer.
+        public void RequireUploadable()
+        {
+            if (UploadHold is not { } hold) return;
+            throw new CMofPreflightException(
+                $"스크립트 저장 완료 · {hold.Directory}{Environment.NewLine}{hold.Summary}{Environment.NewLine}{hold.Details}{Environment.NewLine}{hold.ActionText}",
+                hold.Summary, hold.ActionText) { ReviewDirectory = hold.Directory };
+        }
     }
+
+    public sealed record ST_MOF_UPLOAD_HOLD(string Directory, string Summary, string Details, string ActionText);
 
     public sealed record ST_HEAD_SCRIPT_RESULT(int HeadNo, int AutomationNo, int TaskNo, string FileName, string FilePath, int TotalShots, int TotalLines, DateTimeOffset CreatedAt);
     public enum EN_AEROTECH_PSO_MODE

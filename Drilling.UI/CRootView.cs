@@ -2228,7 +2228,8 @@ namespace Drilling.UI
 
                 if (finalStatus.State == EN_STATION_STATE.Stopped || finalStatus.SequenceState == EN_STATION_SEQUENCE.Stop)
                 {
-                    StatusMessage = "Semi Auto Run stopped.";
+                    StatusMessage = finalStatus.ScriptStatus == EN_SCRIPT_STATUS.Created
+                        ? finalStatus.LastMessage : "Semi Auto Run stopped.";
                     return;
                 }
 

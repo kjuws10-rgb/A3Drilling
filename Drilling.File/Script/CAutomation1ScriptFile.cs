@@ -87,9 +87,6 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return activeHeads;
     }
 
-    private const string ReviewFolder = CMofScriptPath.ReviewFolder;
-    private const string ReviewReport = "MOF_CHECK.txt";
-
     public static CMofPreflight PreviewMof(ST_PROCESS_MODEL model, bool buffered, CancellationToken token)
         => InspectHeads(model, buffered, null, token);
 
@@ -99,7 +96,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
     {
         token.ThrowIfCancellationRequested();
         ArgumentException.ThrowIfNullOrWhiteSpace(parent);
-        var path = Path.Combine(Path.GetFullPath(parent), $"{ReviewFolder}_{DateTime.Now:yyyyMMdd_HHmmss_fff}_{Guid.NewGuid():N}");
+        var path = Path.Combine(Path.GetFullPath(parent), $"SCRIPT_{DateTime.Now:yyyyMMdd_HHmmss_fff}_{Guid.NewGuid():N}");
         var report = InspectHeads(model, buffered, path, token);
         return (path, report);
     }
@@ -117,39 +114,30 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             token.ThrowIfCancellationRequested();
             var lines = BuildHeadLines(model, head, createdAt, buffered, 1L, IsMofLaserEnabled(model), out _);
             if (!simulation) checks.Add(CheckMofTiming(lines, model.Parameters, head.HeadNo, token, head.Shots));
-            if (review is not null) SaveReviewHead(review, head.ScriptFileName, lines, token);
+            if (review is not null) SaveHeldScript(review, head.ScriptFileName, lines, token);
         }
-        var report = new CMofPreflight(checks);
-        if (review is not null) SaveReviewReport(review, model, buffered, heads.Length, report, token);
-        return report;
+        return new CMofPreflight(checks);
     }
 
-    // Keep line numbers aligned with the generated script. Even if copied or renamed, the
-    // review file contains comments only, including embedded newlines in identifiers.
-    private static void SaveReviewHead(string directory, string name, IEnumerable<string> lines, CancellationToken token)
+    // Mark only the existing file header. Preserve executable syntax and all original line
+    // numbers for offline inspection, without making the set eligible for equipment transfer.
+    private static void SaveHeldScript(string directory, string name, IEnumerable<string> lines, CancellationToken token)
     {
         Directory.CreateDirectory(directory);
-        using var writer = new StreamWriter(Path.Combine(directory, Path.GetFileName(name) + ".txt"), false, Encoding.UTF8);
-        int i = 0;
-        foreach (var line in lines)
+        var path = Path.Combine(directory, Path.GetFileName(name));
+        var pending = path + ".local" + CMofScriptPath.PendingSuffix;
+        using (var writer = new StreamWriter(pending, false, Encoding.UTF8))
         {
-            if ((i++ & 1023) == 0) token.ThrowIfCancellationRequested();
-            writer.Write("// ");
-            writer.WriteLine(line.ReplaceLineEndings(" "));
+            int i = 0;
+            foreach (var line in lines)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                if (i++ == 0) writer.Write(CMofScriptPath.UploadHoldMarker + " ");
+                writer.WriteLine(line);
+            }
         }
-    }
-
-    private static void SaveReviewReport(string directory, ST_PROCESS_MODEL model, bool buffered, int count,
-        CMofPreflight report, CancellationToken token)
-    {
         token.ThrowIfCancellationRequested();
-        var summary = report.Heads.Count == 0 ? "시뮬레이터 · 실기 MOF 검사 제외" : report.Summary;
-        System.IO.File.WriteAllLines(Path.Combine(directory, ReviewReport), new[]
-        {
-            "검토용 스크립트 · 업로드 및 가공 불가",
-            $"Recipe {model.RecipeId} · {count} Head · {(buffered ? "Buffered" : "Standard")}",
-            summary, report.Details, report.Failed ? report.ActionText : ""
-        }, Encoding.UTF8);
+        System.IO.File.Move(pending, path);
     }
 
     public override ST_SCRIPT_BUILD_RESULT Build(ST_PROCESS_MODEL processModel, string subDirectoryName, CancellationToken cancellationToken = default)
@@ -183,22 +171,26 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         }
 
         var report = new CMofPreflight(checks);
-        var review = Path.Combine(targetDirectory, ReviewFolder);
         foreach (var head in headScripts)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var pending = head.FilePath + CMofScriptPath.PendingSuffix;
             if (report.Failed)
             {
-                SaveReviewHead(review, head.FileName, System.IO.File.ReadLines(pending), cancellationToken);
+                SaveHeldScript(targetDirectory, head.FileName, System.IO.File.ReadLines(pending), cancellationToken);
                 System.IO.File.Delete(pending);
             }
             else System.IO.File.Move(pending, head.FilePath);
         }
         if (report.Failed)
         {
-            SaveReviewReport(review, processModel, isBufferedRun, headScripts.Count, report, cancellationToken);
-            report.RequireValid(review);
+            // Keep the normal run folder and exactly one .ascript per head. No sidecar
+            // report, controller manifest or approved run ID is issued for this set.
+            var first = headScripts[0];
+            return new ST_SCRIPT_BUILD_RESULT(first.FileName, first.FilePath, headScripts.Sum(SelectTotalShots), createdAt, headScripts)
+            {
+                UploadHold = new(targetDirectory, report.Summary, report.Details, report.ActionText)
+            };
         }
         var shotCoordinateCsvLines = BuildShotCoordinateCsvLines(processModel, createdAt, activeHeads);
         var shotCoordinateCsvPath = Path.Combine(targetDirectory, ProcessShotCoordinateCsvFileName);
@@ -232,14 +224,16 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             .OrderByDescending(info => info.Name[..15], StringComparer.Ordinal).ThenByDescending(info => info.CreationTimeUtc)
             .ThenByDescending(info => info.Name, StringComparer.Ordinal).FirstOrDefault()?.FullName
             ?? throw new FileNotFoundException("실행할 AUTO 스크립트 생성 회차가 없습니다.", root);
-        var review = Path.Combine(directory, ReviewFolder);
-        if (System.IO.File.Exists(Path.Combine(review, ReviewReport)))
-        {
-            const string reason = "최근 회차는 검토본입니다. 조건 확인 후 DoReady를 다시 진행하세요.";
-            throw new CMofPreflightException($"{reason} · {review}", reason, reason) { ReviewDirectory = review };
-        }
         var manifest = Path.Combine(directory, ProcessCoordinateListFileName);
-        if (!System.IO.File.Exists(manifest))
+        // Older marked sets stay ineligible even if a manifest was copied beside them.
+        var legacy = Path.Combine(directory, CMofScriptPath.ReviewFolder, "MOF_CHECK.txt");
+        var hasManifest = System.IO.File.Exists(manifest);
+        if (System.IO.File.Exists(legacy) || (!hasManifest && Directory.EnumerateFiles(directory, "*.ascript").Any(CMofScriptPath.IsHeld)))
+        {
+            const string reason = "최근 회차는 업로드 보류 상태입니다. 조건 확인 후 DoReady를 다시 진행하세요.";
+            throw new CMofPreflightException($"{reason} · {directory}", reason, reason) { ReviewDirectory = directory };
+        }
+        if (!hasManifest)
             throw new InvalidDataException("마지막 스크립트 생성이 완료되지 않았습니다. 생성 오류를 확인하고 DoReady를 다시 진행해 주세요.");
         var lines = System.IO.File.ReadAllLines(manifest);
         string Header(string key) => lines.FirstOrDefault(line => line.StartsWith(key + "=", StringComparison.Ordinal))?[(key.Length + 1)..]
@@ -277,6 +271,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             var newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
             var script = text.Split(newline, StringSplitOptions.None);
             var lineCount = script.Length - (script[^1].Length == 0 ? 1 : 0);
+            using (var header = new StringReader(text)) CMofScriptPath.CheckHeader(header);
             if (script.Take(16).Contains(SimulatorHeader) != simulatorMode)
                 throw new InvalidDataException($"HEAD {headNo:00}의 저장 스크립트와 Automation1 시뮬레이터 설정이 다릅니다. DoReady를 다시 진행해 주세요.");
             if (!simulatorMode)
@@ -596,9 +591,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             encoderAxis = ValidateAeroScriptAxisName("ENCODER_AXIS", encoderAxis);
         }
 
-        var encoderScaleKeys = CreateEncoderScaleKeys(head.HeadNo);
-        var encoderScaleName = ResolveParameterName(common, encoderScaleKeys, $"H{head.HeadNo:00}_ENCODER_SCALE");
-        var encoderScale = ReadDouble(common, 16000.0, encoderScaleKeys);
+        var (encoderScaleName, encoderScale) = CScanEncoderScale.Resolve(common, head.HeadNo);
         if (!simulatorMode)
         {
             ValidateEncoderScale(encoderScaleName, encoderScale);
@@ -1167,7 +1160,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         var speed = ReadDouble(common, double.NaN, "STAGE_SPEED");
         var height = ReadDouble(common, 0, CreateHeadKeys(headNo, "SCAN_FIELD_HEIGHT_Y"));
         var axis = ReadEncoderAxis(common, headNo, ReadText(common, "GX", CreateHeadKeys(headNo, "X_AXIS")));
-        var scale = ReadDouble(common, 16000, CreateEncoderScaleKeys(headNo));
+        var (scaleKey, scale) = CScanEncoderScale.Resolve(common, headNo);
+        ValidateEncoderScale(scaleKey, scale);
         var width = ReadDouble(common, 110, CreateHeadKeys(headNo, "SCAN_FIELD_WIDTH_X", "HEAD_FIELD_WIDTH_X"));
         var xyFlip = CScannerAxisTransform.Read(common, headNo).XyFlip;
         var check = CMofTrackingBudget.Check(script, headNo, speed, height, width, xyFlip, axis, Format(scale), token);
@@ -1356,31 +1350,11 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return names.Select(SelectItem).ToArray();
     }
 
-    private static IReadOnlyList<string> CreateEncoderScaleKeys(int headNo)
-    {
-        return CreateHeadKeys(headNo, "ENCODER_SCALE")
-            .Concat(["SCAN_ENCODER_SCALE"])
-            .ToArray();
-    }
-
     private static IReadOnlyList<string> CreateEncoderFeedbackFlipKeys(int headNo)
     {
         return CreateHeadKeys(headNo, "ENCODER_FEEDBACK_FLIP")
             .Concat(["SCAN_ENCODER_FEEDBACK_FLIP"])
             .ToArray();
-    }
-
-    private static string ResolveParameterName(IReadOnlyDictionary<string, string> parameters, IEnumerable<string> keys, string defaultName)
-    {
-        foreach (var key in keys)
-        {
-            if (!string.IsNullOrWhiteSpace(key) && parameters.ContainsKey(key))
-            {
-                return key;
-            }
-        }
-
-        return defaultName;
     }
 
     private static string ReadText(IReadOnlyDictionary<string, string> parameters, string defaultValue, IEnumerable<string> keys)

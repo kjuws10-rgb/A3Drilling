@@ -119,8 +119,10 @@ internal static partial class Program
                 var actual = CManualInspectionCoordinateBridge.EvaluateField(shot, value, value, p, new(100, 1000, width));
                 var flags = (IsOn(p, $"H{shot.HeadNo:00}_SCANNER_X_FLIP") ? 1 : 0)
                     | (IsOn(p, $"H{shot.HeadNo:00}_SCANNER_Y_FLIP") ? 2 : 0) | (IsOn(p, $"H{shot.HeadNo:00}_SCANNER_XY_FLIP") ? 4 : 0);
-                var headScale = p.TryGetValue($"H{shot.HeadNo:00}_ENCODER_SCALE", out var hs)
-                    ? double.Parse(hs, CultureInfo.InvariantCulture) : plan.EncoderScale;
+                var headScale = p.TryGetValue("SCAN_ENCODER_SCALE", out var shared)
+                    ? double.Parse(shared, CultureInfo.InvariantCulture)
+                    : p.TryGetValue($"H{shot.HeadNo:00}_ENCODER_SCALE", out var hs)
+                        ? double.Parse(hs, CultureInfo.InvariantCulture) : plan.EncoderScale;
                 var following = Flip(0, -shot.EncoderWaitPosition / Math.Abs(headScale), flags);
                 var expectedX = shot.ScannerGx - following.X; var expectedY = shot.ScannerGy - following.Y;
                 Near(actual.ScannerXMm!.Value, expectedX); Near(actual.ScannerYMm!.Value, expectedY);

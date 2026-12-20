@@ -37,11 +37,9 @@ public sealed class CMofPreflight(IReadOnlyList<CMofHeadCheck> heads)
 
     public string Details => string.Join(Environment.NewLine, Heads.Where(h => h.Failed).Select(h => h.Detail));
 
-    internal void RequireValid(string? reviewDirectory = null)
+    internal void RequireValid()
     {
         if (!Failed) return;
-        var saved = reviewDirectory is null ? "" : $"검토본 저장 완료 · {reviewDirectory}{Environment.NewLine}";
-        throw new CMofPreflightException($"{saved}{Summary}{Environment.NewLine}{Details}{Environment.NewLine}{ActionText}", Summary, ActionText)
-            { ReviewDirectory = reviewDirectory };
+        throw new CMofPreflightException($"{Summary}{Environment.NewLine}{Details}{Environment.NewLine}{ActionText}", Summary, ActionText);
     }
 }

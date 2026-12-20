@@ -1192,11 +1192,11 @@
                     var output = await Task.Run(() => CAutomation1ScriptFile.ExportMofReview(
                         model, buffered, exportParent, CancellationToken.None));
                     var status = output.Report.Heads.Count == 0 ? "시뮬레이터" : output.Report.Summary;
-                    var saved = $"스크립트 검토본 저장 완료 · {output.Directory}";
+                    var saved = $".ascript 저장 완료 · {output.Directory}";
                     if (!ReferenceEquals(_editScreenProvider(), this) || !CanEditViewRecipe()) return;
                     _setStatusMessage(saved);
                     CRecipeConfirmDialog.ShowCompletion($"SCRIPT 저장 · {id}",
-                            $"{saved}\n\n{status}\n저장 요청 시점의 편집값 · AUTO 기준 · Shift 0\n장비로 전송하지 않았습니다.");
+                            $"{saved}\n\n{status}\n저장 요청 시점의 편집값 · AUTO 기준 · Shift 0\n검토용 파일입니다. 장비에서 실행하지 마세요.");
                     return;
                 }
                 var result = await Task.Run(() => CAutomation1ScriptFile.PreviewMof(model, buffered, CancellationToken.None));

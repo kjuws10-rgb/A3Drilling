@@ -1,4 +1,13 @@
+// Only the fields read by the production shift validator are needed by this offline harness.
+namespace Drilling.Common.Recipe {
+    public sealed record ST_MANUAL_SHIFT_OFFSET_RUN(double InputX, double InputY, double TotalX, double TotalY);
+}
 namespace Drilling.Common.Managers {
+    public static class CSettingManager
+    {
+        public const string ManualMofShiftOffsetRangeKey = "MANUAL_MOF_SHIFT_OFFSET_RANGE";
+    }
+
     public enum EN_RECIPE_DATA_TYPE
     {
         String,
@@ -143,6 +152,8 @@ namespace Drilling.Common.Review {
         public abstract string RootPath { get; }
 
         public abstract Task<ST_REVIEW_OFFSET_FILE_DATA> LoadLatest(string recipeId, CancellationToken cancellationToken = default);
+        public virtual Task<ST_REVIEW_OFFSET_FILE_DATA> LoadLatestForDisplay(string recipeId, CancellationToken cancellationToken = default)
+            => LoadLatest(recipeId, cancellationToken);
         public abstract Task<ST_REVIEW_OFFSET_FILE_DATA> SaveNew(string recipeId, IReadOnlyList<ST_REVIEW_OFFSET_ROW> rows, CancellationToken cancellationToken = default);
         public virtual Task<ST_REVIEW_OFFSET_FILE_DATA> SaveNewIfLatestUnchanged(string recipeId,ST_REVIEW_OFFSET_FILE_DATA expected,IReadOnlyList<ST_REVIEW_OFFSET_ROW> rows,CancellationToken token=default)
             => throw new NotSupportedException();

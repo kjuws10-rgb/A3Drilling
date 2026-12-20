@@ -17,14 +17,23 @@ public sealed class CBufferedCommandFeed : IDisposable
     public CBufferedCommandFeed(byte[] utf8, int linesPerCommand)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(linesPerCommand, 1);
+        // Inspect every task before BeginCommandQueue, even on controller-file replay.
+        CheckSource(utf8);
         _reader = new StreamReader(new MemoryStream(utf8, writable: false), new UTF8Encoding(false, true));
         _linesPerCommand = linesPerCommand;
         Complete = _reader.EndOfStream;
     }
 
+    private static void CheckSource(byte[] utf8)
+    {
+        using var reader = new StreamReader(new MemoryStream(utf8, writable: false));
+        CMofScriptPath.CheckHeader(reader);
+    }
+
     public static void ValidateStageHeader(byte[] utf8, int task, long runId)
     {
         if (runId <= 0) throw new InvalidDataException("Missing MOF run ID.");
+        CheckSource(utf8);
         var slot = CMofReadiness.VariableIndex(task);
         var taskTag = FormattableString.Invariant($"// Task={task}");
         var marker = FormattableString.Invariant($"// MOF Ready: GlobalInteger[{slot}], RunId={runId}");

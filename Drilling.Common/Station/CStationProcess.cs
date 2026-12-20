@@ -368,6 +368,10 @@
             {
                 SetSequenceState(EN_STATION_SEQUENCE.Stop);
             }
+            catch (CMofPreflightException) when (_lastScript?.UploadHold is not null)
+            {
+                SetSequenceState(EN_STATION_SEQUENCE.Stop);
+            }
             catch (Exception exception)when (exception is InvalidOperationException or TimeoutException or IOException or KeyNotFoundException)
             {
                 _sequenceError = exception.Message;
@@ -485,6 +489,11 @@
                 SetAutoStepState(stepKey, stepKey == AutoStepComplete ? AutoStepDone : AutoStepOk);
                 AddProcessLog("INFO", "STEP", $"{stepName} completed.");
                 RefreshSnapshot();
+            }
+            catch (CMofPreflightException) when (_lastScript?.UploadHold is not null)
+            {
+                SetAutoStepState(stepKey, AutoStepStop);
+                throw;
             }
             catch (Exception exception)
             {
@@ -672,6 +681,7 @@
             {
                 throw new InvalidOperationException("Automation script is not built.");
             }
+            _lastScript.RequireUploadable();
 
             bool ShouldIncludeItem(global::Drilling.Common.Station.ST_HEAD_SCRIPT_RESULT script)
             {
@@ -702,6 +712,7 @@
             {
                 throw new InvalidOperationException("Automation script is not built.");
             }
+            _lastScript.RequireUploadable();
 
             bool ShouldIncludeItem(global::Drilling.Common.Station.ST_HEAD_SCRIPT_RESULT script)
             {
@@ -1232,20 +1243,24 @@
                 return _snapshot;
             }
 
-            AddProcessLog("WARN", "OPERATOR", "Station PROCESS stopped by operator.");
+            var review = _lastScript?.UploadHold;
+            var status = review is null ? EN_SCRIPT_STATUS.NotCreated : EN_SCRIPT_STATUS.Created;
+            var message = review is null ? "Station PROCESS stopped by operator."
+                : $"스크립트 저장 완료 · 업로드·가공 보류 · {review.Summary} · {review.Directory}";
+            AddProcessLog("WARN", review is null ? "OPERATOR" : "SCRIPT", message);
             if (_lastScript is not null && _snapshot.ScriptStatus == EN_SCRIPT_STATUS.Running)
             {
                 StopAutomationScriptTasks(_lastScript.HeadScripts, "operator stop requested");
             }
 
             _statistics = BuildStatistics(_snapshot.ProcessModel, _statistics.ProgressPercent, _statistics.ElapsedTime);
-            var result = new ST_PROCESS_RESULT(false, "Station PROCESS stopped by operator.", DateTimeOffset.Now);
+            var result = new ST_PROCESS_RESULT(false, message, DateTimeOffset.Now);
             TryStopProduct(result.Message, cancellationToken);
             TryReportProcessResult(result, "STOP", cancellationToken, EN_STATION_STATE.Stopped);
-            _snapshot = CreateSnapshot(_snapshot.ProcessModel, SetHeadStatus(_snapshot.HeadPreviews, EN_PROCESS_STEP.Stopped), EN_SCRIPT_STATUS.NotCreated, EN_PROCESS_STEP.Stopped, result);
+            _snapshot = CreateSnapshot(_snapshot.ProcessModel, SetHeadStatus(_snapshot.HeadPreviews, EN_PROCESS_STEP.Stopped), status, EN_PROCESS_STEP.Stopped, result);
             MarkRunningAutoSteps(AutoStepStop);
             RefreshSnapshot();
-            SetStationState(EN_STATION_STATE.Stopped, EN_PROCESS_STEP.Stopped, EN_SCRIPT_STATUS.NotCreated, "Station stopped by operator.");
+            SetStationState(EN_STATION_STATE.Stopped, EN_PROCESS_STEP.Stopped, status, review is null ? "Station stopped by operator." : message);
             return _snapshot;
         }
 
@@ -3534,6 +3549,7 @@
             CStageReviewSequences.Session? stage = null;
             var success = false;
             var cancelled = false;
+            var held = false;
             var message = "";
             try
             {
@@ -3619,11 +3635,18 @@
                 var warning = StoreManualShiftCompletion(completion, "MANUAL_MOF");
                 if (warning is not null) message += $" / {warning}";
             }
+            catch (CMofPreflightException ex) when (_lastScript?.UploadHold is not null
+                && _stageOwnedTasks.IsEmpty && _stageBufferedRuns.IsEmpty)
+            {
+                held = true;
+                message = $"스크립트 저장 완료 · 업로드·가공 보류 · {ex.AlarmSummary} · {ex.ReviewDirectory}";
+                AddProcessLog("WARN", "MANUAL_MOF", message);
+                // Keep the caller on its non-success path. Do not accumulate a manual Shift.
+                throw;
+            }
             catch (Exception exception)
             {
                 cancelled = exception is OperationCanceledException && token.IsCancellationRequested;
-                if (exception is CMofPreflightException { ReviewDirectory: { } path })
-                    lock (_sequenceLock) _manualMofDirectory = path;
                 message = cancelled ? "MOF 정지" : exception is CMofPreflightException
                     ? $"업로드·가공 보류 · {exception.Message}" : $"MOF 실패: {exception.Message}";
                 // MOF cancellation/failure stops only our Tasks/queues. An accepted Stage
@@ -3647,14 +3670,12 @@
             {
                 stage?.Dispose();
                 var result = new ST_PROCESS_RESULT(success, message, DateTimeOffset.Now);
-                _snapshot = CreateSnapshot(
-                    _processModel, 
-                    SetHeadStatus(_snapshot.HeadPreviews, success ? EN_PROCESS_STEP.Completed : cancelled ? EN_PROCESS_STEP.Stopped : EN_PROCESS_STEP.Error), 
-                    success ? EN_SCRIPT_STATUS.Completed : EN_SCRIPT_STATUS.Error, 
-                    success ? EN_PROCESS_STEP.Completed : cancelled ? EN_PROCESS_STEP.Stopped : EN_PROCESS_STEP.Error, 
-                    result
-                );
-                SetStationState(success ? EN_STATION_STATE.Complete : cancelled ? EN_STATION_STATE.Stopped : EN_STATION_STATE.Alarm, _snapshot.ProcessStep, _snapshot.ScriptStatus, message);
+                var stopped = cancelled || held;
+                var step = success ? EN_PROCESS_STEP.Completed : stopped ? EN_PROCESS_STEP.Stopped : EN_PROCESS_STEP.Error;
+                var scriptStatus = success ? EN_SCRIPT_STATUS.Completed : held ? EN_SCRIPT_STATUS.Created : EN_SCRIPT_STATUS.Error;
+                _snapshot = CreateSnapshot(_processModel, SetHeadStatus(_snapshot.HeadPreviews, step), scriptStatus, step, result);
+                SetStationState(success ? EN_STATION_STATE.Complete : stopped ? EN_STATION_STATE.Stopped : EN_STATION_STATE.Alarm,
+                    step, scriptStatus, message);
                 lock (_sequenceLock)
                 {
                     _manualMofRunning = false;
@@ -4143,6 +4164,7 @@
         internal static ST_MOF_ZERO_TARGET[] ProcessMofTargets(ST_PROCESS_MODEL model, ST_SCRIPT_BUILD_RESULT? script)
         {
             if (script == null) throw new InvalidOperationException("MOF 준비 스크립트가 없습니다.");
+            script.RequireUploadable();
             var heads = script.HeadScripts.Where(h => h.TotalShots > 0).ToArray();
             if (heads.Length == 0 || heads.DistinctBy(h => h.HeadNo).Count() != heads.Length ||
                 heads.DistinctBy(h => (h.AutomationNo, h.TaskNo)).Count() != heads.Length)
@@ -4174,6 +4196,7 @@
             _stageMachiningCompleted = false;
             if (_lastScript is null)
                 throw new InvalidOperationException("No prepared scripts.");
+            _lastScript.RequireUploadable();
             var heads = _lastScript.HeadScripts.Where(head => head.TotalShots > 0).ToArray();
             if (heads.Length == 0)
                 throw new InvalidOperationException("No USE head machining scripts.");
@@ -5564,7 +5587,8 @@
                 _requiresFreshDoReady = true;
                 _confirmReviewOutputs = true;
                 var review = (CMofPreflightException)failure.InnerException!;
-                var detail = review.ReviewDirectory is null ? review.AlarmSummary : $"검토본 저장 · {review.ReviewDirectory}";
+                var detail = review.ReviewDirectory is null ? review.AlarmSummary : $"스크립트 저장 완료 · {review.AlarmSummary} · {review.ReviewDirectory}";
+                LogEvent($"SCRIPT_HOLD {review.Message}");
                 Set(ScriptReviewState, $"업로드·가공 보류 · {detail} · 조건 확인 후 DoReady 재실행");
             }
             catch (Exception exception)
