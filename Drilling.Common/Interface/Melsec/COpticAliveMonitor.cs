@@ -56,7 +56,7 @@ internal sealed class COpticAliveMonitor
         _lastChangeMs = nowMs;
     }
 
-    public string? GetInvalidReason(object? runAbleValue, long runAbleCycle, long nowMs)
+    internal string? GetAliveInvalidReason(long nowMs)
     {
         if (!_level.HasValue)
             return "W4000 ALIVE 0/1 수신 대기";
@@ -66,6 +66,13 @@ internal sealed class COpticAliveMonitor
             return AlarmReason;
         if (_changes < 2)
             return "W4000 ALIVE ON/OFF 양방향 전환 확인 중";
+        return null;
+    }
+
+    public string? GetInvalidReason(object? runAbleValue, long runAbleCycle, long nowMs)
+    {
+        if (GetAliveInvalidReason(nowMs) is { } reason)
+            return reason;
         if (runAbleCycle < _qualifiedCycle)
             return "ALIVE 확인 후 새 W400A 수신 대기";
         if (runAbleValue is not (0 or 101))

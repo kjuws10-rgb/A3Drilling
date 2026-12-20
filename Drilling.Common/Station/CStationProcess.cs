@@ -4023,7 +4023,10 @@
             ZeroLineActions(), 
             DescribeSequenceSignal,
             (ids, token) => Task.WhenAll(ids.Distinct(StringComparer.OrdinalIgnoreCase)
-                .Select(id => _interfaceManager.Melsec.RefreshCachedValueAsync(id, token)))
+                .Select(id => _interfaceManager.Melsec.RefreshCachedValueAsync(id, token))),
+            _interfaceManager.Melsec.ReadOpticAutoPermit,
+            onProcessReleased: () => SetStationState(EN_STATION_STATE.Complete, EN_PROCESS_STEP.Completed,
+                EN_SCRIPT_STATUS.Completed, "Stage Process handshake completed and tasks released.")
         );
         private string DescribeSequenceSignal(string id)
         {
@@ -5108,9 +5111,12 @@
         Func<CancellationToken, Task>? updateProcessOptions = null, 
         ST_STAGE_ZERO_LINE_ACTIONS? zeroLine = null, 
         Func<string, string>? describeSignal = null,
-        Func<IReadOnlyList<string>, CancellationToken, Task>? refreshSignals = null
+        Func<IReadOnlyList<string>, CancellationToken, Task>? refreshSignals = null,
+        Func<(bool Able, long FaultRevision)>? readOpticPermit = null,
+        System.Action? onProcessReleased = null
     )
     {
+        private readonly Func<(bool Able, long FaultRevision)>? _readOpticPermit = readOpticPermit;
         public const string StgAble = "HANDSHAKE_STG_DOREADY_ABLE";
         public const string StgStart = "HANDSHAKE_STG_DOREADY_START";
         public const string StgComplete = "HANDSHAKE_STG_DOREADY_COMPLETE";
@@ -5169,6 +5175,7 @@
                     throw new InvalidOperationException("Previous Stage sequence has not stopped.");
                 if (_cleanupFailed)
                     throw new InvalidOperationException("Previous Stage cleanup has not completed.");
+                ArmOpticAuto();
                 _stop?.Dispose();
                 _stop = new CancellationTokenSource();
                 lock (_signalTraceLock)
@@ -5238,7 +5245,7 @@
                     var processOnly = false;
                     while (true)
                     {
-                        token.ThrowIfCancellationRequested();
+                        EnsureOpticAuto(token);
                         var sample = ReadSignals();
                         // Synchronize only a requested group (or our retained high output).
                         // Inactive groups never gate another request or acquire output ownership.
@@ -5317,7 +5324,6 @@
                         await Action(CSequenceActionIds.BuildUploadScript, _loadLatestScripts ?? (_ => throw new InvalidOperationException("마지막 AUTO 스크립트를 읽는 기능이 연결되지 않았습니다.")), token).ConfigureAwait(false);
                         actions.ResetToWaiting([CSequenceActionIds.PrepareData, CSequenceActionIds.BuildUploadScript]);
                         await RunProcess(zero, runTasks, token).ConfigureAwait(false);
-                        _tasksIssued = false;
                         LogEvent("CYCLE_COMPLETE Kind=PROCESS_ONLY");
                         Volatile.Write(ref _logCycleId, "");
                         continue;
@@ -5378,7 +5384,6 @@
                         await RunProcess(zero, runTasks, token).ConfigureAwait(false);
                         // Completed Task/queue ownership was released by RunProcess, without STOP.
                         // Continue AUTO, accepting a new glass only after the old START/COMPLETE clear.
-                        _tasksIssued = false;
                         LogEvent("CYCLE_COMPLETE Kind=DOREADY_PROCESS");
                         Volatile.Write(ref _logCycleId, "");
                         continue;
@@ -5418,6 +5423,7 @@
             finally
             {
                 await Cleanup(_tasksIssued, outputsOwned).ConfigureAwait(false);
+                EndOpticProcess();
                 if (!failed && !NeedsCleanup)
                     Set("STOPPED", "Stage request sequence stopped.");
             }
@@ -5491,6 +5497,7 @@
             LogEvent($"ACTION_BEGIN {id}; TimeoutMs={(timeout ?? TimeSpan.FromMinutes(2)).TotalMilliseconds}");
             try
             {
+                EnsureOpticAuto(token);
                 await actions.RunAsync(id, async () =>
                 {
                     using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -5526,6 +5533,7 @@
             try
             {
                 await ReadCurrentSignals(token).ConfigureAwait(false);
+                EnsureOpticAuto(token, commitProcess: id == PrcProcessStart && value == 1);
                 var acknowledgedAt = DateTimeOffset.UtcNow;
                 await write(id, value, token).ConfigureAwait(false);
                 LogEvent($"OUTPUT_SENT {SignalRoute(id)}; Logical={value}; ElapsedMs={elapsed.ElapsedMilliseconds}");
@@ -5551,7 +5559,7 @@
             {
                 while (elapsed.Elapsed < (timeout ?? TimeSpan.FromMinutes(2)))
                 {
-                    limit.Token.ThrowIfCancellationRequested();
+                    EnsureOpticAuto(limit.Token);
                     var sample = await ReadCurrentSignals(limit.Token, id).ConfigureAwait(false);
                     lastSample = sample;
                     CheckActiveWork();
@@ -5744,7 +5752,7 @@
             // @통신 [자동공정] Process핸드셰이크 - STG ABLE -> PRC ABLE -> STG START -> PRC START -> PRC COMPLETE 순서를 유지한다.
             while (true)
             {
-                token.ThrowIfCancellationRequested();
+                EnsureOpticAuto(token);
                 var sample = await ReadCurrentSignals(token).ConfigureAwait(false);
                 CheckActiveWork();
                 if (TrySignal(sample, StgProcessAble, out var able) && able == 1 && TrySignal(sample, StgProcessStart, out var start) && start == 0 && TrySignal(sample, StgProcessComplete, out var complete) && complete == 0)
@@ -5825,7 +5833,11 @@
                 resetToWaitingOnSuccess: true
             ).ConfigureAwait(false);
             _processOutputsOwned = false;
+            _tasksIssued = false;
+            // CanReset checks the station state as well as the result snapshot.
+            onProcessReleased?.Invoke();
             Set("PROCESS_COMPLETE", "Process handshake completed; waiting for the next DoReady request.");
+            EndOpticProcess();
         }
 
         public const string StgReviewAble = "HANDSHAKE_STG_REVIEW_ABLE";

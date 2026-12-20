@@ -94,8 +94,14 @@ Pulse(10000);
 Check(!Qualified(), "One change only");
 Pulse(0);
 Wait(() => plc.GetOpticRunAble() is { IsValid: true, Value: 101 }, "W400A Run Able");
+var permit = plc.ReadOpticAutoPermit();
+Check(permit.Able, "Qualified AUTO permit");
 api.RunAble = 0;
 Wait(() => plc.GetOpticRunAble() is { IsValid: true, Value: 0 }, "W400A Run Unable");
+api.RunAble = 101;
+Wait(() => plc.GetOpticRunAble() is { IsValid: true, Value: 101 }, "W400A recovered between AUTO checks");
+var restoredPermit = plc.ReadOpticAutoPermit();
+Check(restoredPermit.Able && restoredPermit.FaultRevision != permit.FaultRevision, "Remember transient W400A drop");
 foreach (var invalid in new[] { 1, 1010000, 65536 + 101 })
 {
     var before = plc.GetOpticRunAble()!.ReadCycleNo;

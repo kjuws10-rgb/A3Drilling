@@ -25,7 +25,7 @@
             Rule("Panel In Position", "PANEL_IN_POSITION", true, "OK", "Panel is not in position", EN_INTERLOCK_LEVEL.Warn, EN_INTERLOCK_TARGET.AutoRun), 
             Rule("Vacuum Check", "VACUUM_CHECK", true, "OK", "Vacuum check is off", EN_INTERLOCK_LEVEL.Warn, EN_INTERLOCK_TARGET.AutoRun)
         ];
-        // @알람 [MELSEC] OPTIC 표시 - Main의 상태 확인용으로만 평가하고 기존 가공 허가 조건은 유지한다.
+        // @알람 [MELSEC] OPTIC 표시 - Main 표시와 AUTO 전환에만 사용한다. 수동 동작과 공통 가공 인터락에는 포함하지 않는다.
         public static ST_INTERLOCK_ITEM EvaluateOptic(CMelsec? melsec)
         {
             if (melsec?.HasOpticAliveAlarm == true)

@@ -3051,7 +3051,7 @@ namespace Drilling.Common.Interface
         {
             var id = NormalizeId(item.Data.Id);
             if (id == _opticAliveId || id == _opticRunAbleId)
-                _opticAlive.Reset();
+                ResetOpticQualification();
             if (!_cachedValues.TryGetValue(id, out var previous) ||
                 (previous.State == state && previous.ErrorMessage == message && previous.Value is null))
                 return;
@@ -3239,6 +3239,8 @@ namespace Drilling.Common.Interface
                         // @통신 [MELSEC] OPTIC 수신 - 새 폴링 응답만 ALIVE 표본으로 사용한다. 화면 조회는 제외한다.
                         if (id == _opticAliveId)
                             ObserveOpticAlive(pair.Item, pair.Value, cycle, receivedMs, IsSimulation(connection));
+                        if (id == _opticRunAbleId && (pair.Value is not 101 || previousQuality == EN_MELSEC_CACHE_STATE.Stale))
+                            _opticFaultRevision++;
                         if (!selected.MonitorOnly)
                             SaveReadSnapshot(id, pair.Value);
                     }

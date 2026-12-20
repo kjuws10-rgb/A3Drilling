@@ -776,8 +776,9 @@
             var snapshot = stationManager.GetStatus(cancellationToken);
             var parameters = await LoadPreviewParameters(snapshot, cancellationToken);
             var items = LoadLiveInterlockItems(snapshot, parameters, cancellationToken);
-            InterlockItems = BuildDisplayedInterlocks(items);
-            return items.Where(item => !CMainInterlockGroups.IsOk(item)).ToArray();
+            InterlockItem[] checks = [.. items, CInterLockManager.EvaluateOptic(interfaceManager?.Melsec)];
+            InterlockItems = CMainInterlockGroups.Build(checks);
+            return checks.Where(item => !CMainInterlockGroups.IsOk(item)).ToArray();
         }
 
         public async Task RefreshLiveStatus(CancellationToken cancellationToken = default)
@@ -2077,7 +2078,7 @@
             };
         }
 
-        // @보호 [MELSEC] 표시 - OPTIC은 화면용 사본에만 추가해 기존 AUTO 진입 판정을 유지한다.
+        // @보호 [MELSEC] 표시 - OPTIC을 표시하되 공통 인터락 목록은 변경하지 않는다.
         private IReadOnlyList<ST_INTERLOCK_GROUP> BuildDisplayedInterlocks(IReadOnlyList<InterlockItem> items) =>
             CMainInterlockGroups.Build([.. items, CInterLockManager.EvaluateOptic(interfaceManager?.Melsec)]);
 

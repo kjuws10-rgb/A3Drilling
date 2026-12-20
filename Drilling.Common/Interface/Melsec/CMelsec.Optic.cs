@@ -6,6 +6,8 @@ public sealed partial class CMelsec
     private readonly COpticAliveMonitor _opticAlive = new();
     private readonly HashSet<string> _opticRunAbleIds = new(StringComparer.OrdinalIgnoreCase);
     private bool _opticAlarmPending;
+    // AUTO 진입 시점의 번호와 비교한다. 0을 수신한 뒤 101로 돌아와도 중간 이탈을 놓치지 않는다.
+    private long _opticFaultRevision;
     private string? _opticAliveId;
     private string? _opticRunAbleId;
 
@@ -32,7 +34,7 @@ public sealed partial class CMelsec
             return valid ? NormalizeId(row.Id) : null;
         }
 
-        _opticAlive.Reset();
+        ResetOpticQualification();
         _opticAliveId = Match(items.Where(item => At(item, 0x4000)).ToArray());
         var runInputs = items.Where(item => At(item, 0x400A)).ToArray();
         _opticRunAbleId = Match(runInputs);
@@ -46,7 +48,20 @@ public sealed partial class CMelsec
     {
         if (deviceNo == OpticDeviceNo)
             lock (_pollLock)
-                _opticAlive.Reset();
+                ResetOpticQualification();
+    }
+
+    // Caller holds _pollLock. A reconnect or a reloaded map needs a fresh qualification.
+    private void ResetOpticQualification()
+    {
+        _opticFaultRevision++;
+        _opticAlive.Reset();
+    }
+
+    internal (bool Able, long FaultRevision) ReadOpticAutoPermit()
+    {
+        lock (_pollLock)
+            return (CurrentOpticRunAble() is { IsValid: true, Value: 101 }, _opticFaultRevision);
     }
 
     // @통신 [OPTIC] W400A의 조회 여부와 무관하게 W4000을 감시한다. 미주입 시뮬레이션의 기본 0은 수신값이 아니다.
@@ -57,13 +72,15 @@ public sealed partial class CMelsec
             lock (_simulationLock)
                 if (!_simulationWords.ContainsKey(CreateSimulationKey(item.Data.DeviceNo, item.Address, 0)))
                 {
-                    _opticAlive.Reset();
+                    ResetOpticQualification();
                     return;
                 }
         }
 
         var wasTimedOut = _opticAlive.IsTimedOut(receivedMs);
         _opticAlive.Observe(value, cycle, receivedMs);
+        if (_opticAlive.GetAliveInvalidReason(receivedMs) is not null)
+            _opticFaultRevision++;
         if (!wasTimedOut && _opticAlive.IsTimedOut(receivedMs))
             _opticAlarmPending = true;
     }
@@ -96,9 +113,12 @@ public sealed partial class CMelsec
     internal ST_MELSEC_CACHED_VALUE? GetOpticRunAble()
     {
         lock (_pollLock)
-            return _opticRunAbleId is not null && _cachedValues.TryGetValue(_opticRunAbleId, out var runAble)
-                ? WithCacheFreshness(_opticRunAbleId, runAble, DateTimeOffset.UtcNow) : null;
+            return CurrentOpticRunAble();
     }
+
+    private ST_MELSEC_CACHED_VALUE? CurrentOpticRunAble() =>
+        _opticRunAbleId is not null && _cachedValues.TryGetValue(_opticRunAbleId, out var runAble)
+            ? WithCacheFreshness(_opticRunAbleId, runAble, DateTimeOffset.UtcNow) : null;
 
     private ST_MELSEC_CACHED_VALUE WithCacheFreshness(string id, ST_MELSEC_CACHED_VALUE sample, DateTimeOffset now)
     {
