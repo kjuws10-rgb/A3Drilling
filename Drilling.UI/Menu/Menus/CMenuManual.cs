@@ -135,7 +135,9 @@
         private CManualMofStagePanel? _mofStage;
         private CManualStageMoveOperation? _manualStageMoveOperation;
         public bool IsManualStageMovePending => _manualStageMoveOperation?.CanStop == true;
-        public bool HasActiveOperation => IsMotionAuxZeroBusy || IsManualStageMovePending
+        public bool IsManualAlignPending => _mofAlign?.IsPending == true;
+        internal void FinishManualAlignOnExit() => _mofAlign?.FinishOnExit();
+        public bool HasActiveOperation => IsMotionAuxZeroBusy || IsManualStageMovePending || IsManualAlignPending
             || _mofRun?.IsBusy == true
             || _powerMeasurePanel?.IsRunning == true
             || _isVisionProtocolBusy
@@ -1335,6 +1337,11 @@
         private bool TryBlockManualAutomationCommand(string commandName)
         {
             var recovery = commandName.Contains("STOP", StringComparison.OrdinalIgnoreCase) || commandName.EndsWith("OFF", StringComparison.OrdinalIgnoreCase) || commandName.Contains("DISABLE", StringComparison.OrdinalIgnoreCase) || commandName.Contains("FAULT_CLEAR", StringComparison.OrdinalIgnoreCase) || commandName.EndsWith("_RESET", StringComparison.OrdinalIgnoreCase);
+            if (IsManualAlignPending && commandName is "STAGE_REVIEW_MOVE" or "MANUAL_MOF_RUN")
+            {
+                ShowManualWarning("ALIGN 요청 해제 후 실행해 주세요.");
+                return true;
+            }
             if (!recovery && IsMotionAuxZeroBusy)
             {
                 ShowManualWarning("AUX ZERO SET 완료 후 실행해 주세요.");
@@ -3318,7 +3325,7 @@
 #region Mof
         public CManualMofAlignPanel MofAlign => _mofAlign ??= new(
             _manager.Interface().Melsec, 
-            () => CRecipeConfirmDialog.ShowConfirmation("ALIGN REQUEST", "STAGE PC에 얼라인 요청하시겠습니까?"), 
+            () => CRecipeConfirmDialog.ShowConfirmation("ALIGN REQUEST", "STAGE PC에 ALIGN 요청을 보내시겠습니까?\n요청 신호는 1초 후 자동으로 해제됩니다."),
             message => CRecipeConfirmDialog.ShowWarning("STAGE ALIGN", message), 
             _setStatusMessage, 
             () => TryBlockManualAutomationCommand("STAGE_ALIGN_REQUEST"),
@@ -7007,23 +7014,27 @@
         private readonly Func<bool> _isBlocked;
         private readonly Action<Drilling.Common.Alarm.CSequenceFailureException>? _reportFailure;
         private bool _busy;
+        private bool _cancelRequired;
+        private Task _transmission = Task.CompletedTask;
+
         public CManualMofAlignPanel(CMelsec melsec, Func<bool> confirm, Action<string> warning, Action<string> status, Func<bool> isBlocked,
             Action<Drilling.Common.Alarm.CSequenceFailureException>? reportFailure = null)
         {
             (_melsec, _confirm, _warning, _status, _isBlocked) = (melsec, confirm, warning, status, isBlocked);
             _reportFailure = reportFailure;
             RequestCommand = new CButtonCommand(async _ => await RequestAsync(), _ => CanRequest);
-            CancelRequestCommand = new CButtonCommand(async _ => await CancelRequestAsync(), _ => !_busy);
         }
 
         public event PropertyChangedEventHandler? PropertyChanged;
         public CButtonCommand RequestCommand { get; }
-        public CButtonCommand CancelRequestCommand { get; }
         public ST_MANUAL_MOF_ALIGN_STATE Availability { get; private set; } = Pending;
         public ST_MANUAL_MOF_ALIGN_STATE Completion { get; private set; } = Pending;
         public ST_MANUAL_MOF_ALIGN_STATE Request { get; private set; } = Pending;
         public bool IsRequested => Request.IsActive;
-        public bool CanRequest => !_busy && Availability.IsActive;
+        public bool CanRequest => !_busy;
+        public bool IsPending => _busy || _cancelRequired;
+        private bool NeedsCancel => _cancelRequired || IsRequested;
+        public string RequestButtonText => _busy ? "ALIGN · 처리 중" : NeedsCancel ? "REQUEST CANCEL" : "ALIGN REQUEST (1 s)";
         private static ST_MANUAL_MOF_ALIGN_STATE Pending => new("대기", "MELSEC 수신 대기 중입니다.");
 
         // Display shared readback only. These status boxes do not infer Stage completion from our write.
@@ -7034,11 +7045,8 @@
             var request = Read(RequestId, "ON", "OFF");
             if (Availability == available && Completion == complete && Request == request)
                 return;
-            var couldRequest = CanRequest;
             (Availability, Completion, Request) = (available, complete, request);
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
-            if (couldRequest != CanRequest)
-                RequestCommand.NotifyCanExecuteChanged();
             ST_MANUAL_MOF_ALIGN_STATE Read(string id, string onText, string offText)
             {
                 var row = map.FirstOrDefault(item => item.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
@@ -7072,74 +7080,107 @@
 
         public async Task RequestAsync()
         {
-            if (_busy || _isBlocked())
+            if (_busy)
                 return;
-            RefreshSnapshot();
-            if (!Availability.IsActive)
-                return;
+            // 버튼에 CANCEL이 표시된 상태로 누른 경우 새 요청으로 바뀌지 않게 한다.
+            bool clearOnly = NeedsCancel;
             SetBusy(true);
             try
             {
-                if (!_confirm() || _isBlocked())
-                    return;
-                // A modal confirmation can remain open while the Stage becomes unavailable.
                 RefreshSnapshot();
-                if (!Availability.IsActive)
+                clearOnly |= NeedsCancel;
+                if (!clearOnly)
                 {
-                    const string message = "현재 ALIGN이 불가능한 상태입니다. ALIGN 가능 상태를 확인해 주세요.";
-                    _status(message);
-                    _warning(message);
-                    return;
+                    if (_isBlocked() || !_confirm())
+                        return;
+                    // WC300/WC302는 표시 전용이다. 기존 요청이 남아 있으면 OFF만 보낸다.
+                    var sample = await _melsec.RefreshCachedValueAsync(RequestId);
+                    double level = CMelsecCachePresentation.NumericValue(sample.Value);
+                    if (level is not (0 or 1))
+                        throw new IOException("ALIGN 요청 신호의 현재 값이 0 또는 1이 아닙니다.");
+                    clearOnly = level == 1;
+                    if (!clearOnly && _isBlocked())
+                        return;
                 }
 
-                // WriteWord serializes the complete two-word Int32 through the existing MELSEC worker.
-                await Task.Run(() => _melsec.WriteWord(RequestId, 1));
-                _status("STAGE PC에 얼라인을 요청했습니다.");
+                _status(clearOnly ? "STAGE ALIGN 요청 해제 중" : "STAGE ALIGN 요청 중 · 1초 후 자동 해제");
+                _cancelRequired = true;
+                var send = Task.Run(() => SendAndClearAsync(clearOnly));
+                _transmission = send;
+                var requestError = await send;
+                _cancelRequired = false;
+                if (requestError != null)
+                    ReportError("요청 실패 · OFF 확인 완료", requestError);
+                else
+                    _status(clearOnly ? "STAGE ALIGN 요청을 해제했습니다." : "STAGE ALIGN 요청 후 1초 경과 · OFF 확인 완료");
             }
-            catch (Exception exception)
+            catch (Exception error)
             {
-                var message = $"STAGE PC 얼라인 요청 실패: {exception.Message}";
-                Drilling.Common.Alarm.CSequenceFailureException.Signal("DO_ALIGN", RequestId, exception is TimeoutException or OperationCanceledException, exception).Publish(_reportFailure);
-                _status(message);
-                _warning(message);
+                ReportError(_cancelRequired ? "해제 미확인 · REQUEST CANCEL로 다시 해제하세요" : "요청 실패", error);
             }
             finally
             {
-                RefreshSnapshot();
-                SetBusy(false);
+                try { RefreshSnapshot(); }
+                finally { SetBusy(false); }
             }
         }
 
-        public async Task CancelRequestAsync()
+        // UI 전환과 무관하게 MELSEC 작업자를 통해 ON → 1초 → OFF. 응답이 유실돼도 OFF를 시도한다.
+        private async Task<Exception?> SendAndClearAsync(bool clearOnly)
         {
-            if (_busy || _isBlocked())
-                return;
-            // Clearing our request must remain possible when the Stage is no longer available.
-            SetBusy(true);
+            Exception? requestError = null;
+            if (!clearOnly)
+            {
+                try
+                {
+                    _melsec.WriteWord(RequestId, 1);
+                    await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    requestError = error;
+                }
+            }
+            _melsec.WriteWord(RequestId, 0);
+            var sample = await _melsec.RefreshCachedValueAsync(RequestId).ConfigureAwait(false);
+            if (CMelsecCachePresentation.NumericValue(sample.Value) != 0)
+                throw new IOException("ALIGN 요청 신호가 OFF로 확인되지 않았습니다.");
+            return requestError;
+        }
+
+        internal void FinishOnExit()
+        {
+            // 종료 시 UI 콜백을 기다리지 않는다. 해제가 실패한 경우 OFF만 한 번 더 시도한다.
+            if (_transmission.IsCompletedSuccessfully) return;
             try
             {
-                await Task.Run(() => _melsec.WriteWord(RequestId, 0));
-                _status("STAGE PC 얼라인 요청을 해제했습니다.");
+                var finish = Task.Run(async () =>
+                {
+                    try { await _transmission.ConfigureAwait(false); }
+                    catch { await SendAndClearAsync(clearOnly: true).ConfigureAwait(false); }
+                });
+                if (!finish.Wait(TimeSpan.FromSeconds(5)))
+                    Drilling.Common.Log.CProgramOpenLog.Write("ALIGN_OFF_TIMEOUT", RequestId);
             }
-            catch (Exception exception)
+            catch (AggregateException error)
             {
-                var message = $"STAGE PC 얼라인 요청 해제 실패: {exception.Message}";
-                Drilling.Common.Alarm.CSequenceFailureException.Signal("DO_ALIGN", RequestId, exception is TimeoutException or OperationCanceledException, exception).Publish(_reportFailure);
-                _status(message);
-                _warning(message);
+                Drilling.Common.Log.CProgramOpenLog.Write("ALIGN_OFF_FAILED", error.GetBaseException());
             }
-            finally
-            {
-                RefreshSnapshot();
-                SetBusy(false);
-            }
+        }
+
+        private void ReportError(string action, Exception error)
+        {
+            var message = $"STAGE ALIGN {action} · {error.Message}";
+            Drilling.Common.Alarm.CSequenceFailureException.Signal("DO_ALIGN", RequestId, error is TimeoutException or OperationCanceledException, error).Publish(_reportFailure);
+            _status(message);
+            _warning(message);
         }
 
         private void SetBusy(bool busy)
         {
             _busy = busy;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(RequestButtonText)));
             RequestCommand.NotifyCanExecuteChanged();
-            CancelRequestCommand.NotifyCanExecuteChanged();
         }
 
         private void RefreshSnapshot()

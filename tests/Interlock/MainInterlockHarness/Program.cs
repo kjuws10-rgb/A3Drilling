@@ -73,6 +73,7 @@ static class Program
         Console.WriteLine("PASS Main interlock groups and OPTIC OK/NOT OK with diagnostic details");
         await VerifyOpticAlarm(args.SingleOrDefault());
         await OpticAutoTests.Run();
+        await ManualAlignTests.Run();
     }
 
     // Optional argument: path to the matching Config folder. Tests never update that folder.

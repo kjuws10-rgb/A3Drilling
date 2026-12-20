@@ -296,7 +296,10 @@ namespace Drilling.UI
             if (_menus.TryGetValue(EN_MENU.Monitor, out var menu) && menu is CMenuMonitor monitor)
                 monitor.SetPollingActive(false);
             if (_menus.TryGetValue(EN_MENU.Manual, out var manualMenu) && manualMenu is CMenuManual manual)
+            {
                 manual.StopStageDisplayTimer();
+                manual.FinishManualAlignOnExit();
+            }
             _protectWindowNotice?.Dispose();
             _stageSimulationDialog?.Close();
             _alarmPopup?.Close();
@@ -919,6 +922,11 @@ namespace Drilling.UI
             if (menu is CMenuManual { IsMotionAuxZeroBusy: true })
             {
                 warn(operation == "AUTO" ? "AUTO 전환 불가" : "공정 시작 불가", "AUX ZERO SET 완료 후 실행해 주세요.");
+                return false;
+            }
+            if (menu is CMenuManual { IsManualAlignPending: true })
+            {
+                warn(operation == "AUTO" ? "AUTO 전환 불가" : "공정 시작 불가", "수동 ALIGN 요청 해제 후 실행해 주세요.");
                 return false;
             }
             var manualMovePending = menu is CMenuManual { IsManualStageMovePending: true };

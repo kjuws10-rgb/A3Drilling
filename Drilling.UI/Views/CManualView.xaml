@@ -639,18 +639,10 @@
                                                 <TextBlock Text="{Binding Text}" FontSize="15" FontWeight="Bold" TextAlignment="Right" VerticalAlignment="Center" />
                                             </DockPanel>
                                         </Border>
-                                        <Grid Grid.Row="2" Grid.Column="2">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="8" />
-                                                <ColumnDefinition Width="*" />
-                                            </Grid.ColumnDefinitions>
-                                            <Button x:Name="ManualMofAlignRequestButton" Content="ALIGN REQUEST"
-                                                    Command="{Binding RequestCommand}" Style="{StaticResource ManualCommandButton}" FontSize="13" />
-                                            <Button x:Name="ManualMofAlignCancelButton" Grid.Column="2" Content="REQUEST CANCEL"
-                                                    Command="{Binding CancelRequestCommand}" Style="{StaticResource ManualCommandButton}" FontSize="13"
-                                                    Background="{DynamicResource ButtonDangerBrush}" BorderBrush="{DynamicResource ButtonDangerBorderBrush}" />
-                                        </Grid>
+                                        <Button x:Name="ManualMofAlignRequestButton" Grid.Row="2" Grid.Column="2"
+                                                Content="{Binding RequestButtonText}" Command="{Binding RequestCommand}"
+                                                ToolTip="ALIGN 요청 후 1초 뒤 자동으로 해제합니다. 요청이 남아 있으면 해제만 실행합니다."
+                                                Style="{StaticResource ManualCommandButton}" FontSize="13" />
                                     </Grid>
                                 </Grid>
                             </Border>
