@@ -239,19 +239,12 @@
         public ST_CURRENT_ALARM_SNAPSHOT GetCurrentSnapshot() => Volatile.Read(ref _current);
         public void SetSequenceFailure(CSequenceFailureException failure)
         {
+            // An inspection-only stop is not a failed controller upload.
+            if (failure.IsMofReviewOnly) return;
             // Definitions are already loaded at startup. This lookup never rereads the CSV.
             var rows = GetDefinitionsSnapshot().Rows;
             var id = rows.Any(row => row.Id == failure.AlarmId) ? failure.AlarmId
                 : rows.Any(row => row.Id == $"SEQ_{failure.Scenario}_NG") ? $"SEQ_{failure.Scenario}_NG" : "SEQ_AUTO_NG";
-            // DoReady 생성과 Process 단독 재사용은 모두 업로드 전에 MOF 검사를 거친다.
-            // 이 경우에만 실제 검사 사유와 조치 방법을 현재 알람 및 이력에 전달한다.
-            if (id == "SEQ_DOREADY_DOREADY_SCRIPT_BUILD_UPLOAD_NG" &&
-                failure.InnerException is CMofPreflightException preflight &&
-                rows.FirstOrDefault(row => row.Id == id) is { } scriptAlarm)
-            {
-                SetAlarm(scriptAlarm with { Cause = preflight.AlarmSummary, Solution = preflight.ActionText });
-                return;
-            }
             var code = id switch
             {
                 "SEQ_DISTORTION_DISTORTION_SAVE_NG" => 1307,
@@ -717,6 +710,7 @@
         public string Scenario { get; }
         public string Subject { get; }
         public string Kind { get; }
+        public bool IsMofReviewOnly => Subject == CSequenceActionIds.BuildUploadScript && InnerException is CMofPreflightException;
         public string AlarmId => Subject.Length == 0 ? $"SEQ_{Scenario}_NG" : $"SEQ_{Scenario}_{Subject}_{Kind}";
         public static string ActionScenario(string id) => id.StartsWith("MOVE_", StringComparison.Ordinal) ? "PROCESS_MOVE"
             : id.StartsWith("DISTORTION_", StringComparison.Ordinal) ? "DISTORTION"

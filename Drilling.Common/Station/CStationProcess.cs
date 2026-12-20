@@ -3622,7 +3622,10 @@
             catch (Exception exception)
             {
                 cancelled = exception is OperationCanceledException && token.IsCancellationRequested;
-                message = cancelled ? "MOF 정지" : $"MOF 실패: {exception.Message}";
+                if (exception is CMofPreflightException { ReviewDirectory: { } path })
+                    lock (_sequenceLock) _manualMofDirectory = path;
+                message = cancelled ? "MOF 정지" : exception is CMofPreflightException
+                    ? $"업로드·가공 보류 · {exception.Message}" : $"MOF 실패: {exception.Message}";
                 // MOF cancellation/failure stops only our Tasks/queues. An accepted Stage
                 // move continues; the operator's separate Stage STOP remains available.
                 try
@@ -4466,7 +4469,7 @@
             if (_recipeManager is null)
                 return;
             _zeroLinePrewait ??= new(_interfaceManager, _recipeManager, _settingManager,
-                () => StageRequests.IsRunning && StageRequests.Status.State is not ("STOPPING" or "ERROR" or "STOPPED"),
+                () => StageRequests.IsRunning && StageRequests.Status.State is not ("STOPPING" or "ERROR" or "STOPPED" or CStageRequestSequence.ScriptReviewState),
                 selectedRecipe, message => AddProcessLog("INFO", "ZERO_LINE_PREWAIT", message),
                 () => StageRequests.CanStartPrewait());
             _zeroLinePrewait.Start();
@@ -5259,10 +5262,12 @@
         private bool _cleanupFailed;
         private bool _cleanupTasks;
         private bool _cleanupOutputs;
+        private bool _confirmReviewOutputs;
+        public const string ScriptReviewState = "SCRIPT_REVIEW";
         private bool _tasksIssued;
         private Func<CancellationToken, Task>? _loadLatestScripts;
         private ST_STAGE_DISTORTION_ACTIONS? _distortionActions;
-        private bool _distortionOutputsOwned, _distortionNeedsDoReady;
+        private bool _distortionOutputsOwned, _requiresFreshDoReady;
         public ST_DISTORTION_MEASUREMENT_SNAPSHOT? DistortionSnapshot => _distortionActions?.Snapshot?.Invoke();
         public string DistortionGlassId => _distortionActions?.GlassId?.Invoke() ?? "";
         public bool NeedsCleanup => Volatile.Read(ref _cleanupFailed);
@@ -5358,6 +5363,7 @@
         {
             var outputsOwned = false;
             _tasksIssued = false;
+            _confirmReviewOutputs = false;
             var failed = false;
             try
             {
@@ -5436,7 +5442,7 @@
                             if (!CheckStagePermit(token, OpticGate.AcceptStage)) continue;
                             break;
                         }
-                        if (!_distortionNeedsDoReady && processMachining is not null && TrySignal(sample, StgProcessAble, out var processAble) && processAble == 1
+                        if (!_requiresFreshDoReady && processMachining is not null && TrySignal(sample, StgProcessAble, out var processAble) && processAble == 1
                             && TrySignal(sample, StgProcessStart, out var processStart) && processStart == 0
                             && TrySignal(sample, StgProcessComplete, out var processComplete) && processComplete == 0)
                         {
@@ -5480,7 +5486,7 @@
                     await Action(CSequenceActionIds.PrepareData, prepare, token).ConfigureAwait(false);
                     Set("BUILD_UPLOAD", "Building and uploading scripts only; MOF initialization and Task RUN belong to Process preparation.");
                     await Action(CSequenceActionIds.BuildUploadScript, buildUpload, token).ConfigureAwait(false);
-                    _distortionNeedsDoReady = false;
+                    _requiresFreshDoReady = false;
                     await WriteConfirmed(PrcComplete, 1, token).ConfigureAwait(false);
                     Set("WAIT_COMPLETE", "Scripts uploaded; waiting for Stage DoReady COMPLETE.");
                     await WaitSignal(StgComplete, 1, token).ConfigureAwait(false);
@@ -5550,6 +5556,17 @@
             {
                 Set("STOPPED", "Stage request sequence stopped.");
             }
+            catch (CSequenceFailureException failure) when (failure.IsMofReviewOnly && !_tasksIssued)
+            {
+                // Never acknowledge DoReady COMPLETE or enter Process on a review-only set.
+                // Release and confirm our outputs before allowing another mode or a new build.
+                failed = true;
+                _requiresFreshDoReady = true;
+                _confirmReviewOutputs = true;
+                var review = (CMofPreflightException)failure.InnerException!;
+                var detail = review.ReviewDirectory is null ? review.AlarmSummary : $"검토본 저장 · {review.ReviewDirectory}";
+                Set(ScriptReviewState, $"업로드·가공 보류 · {detail} · 조건 확인 후 DoReady 재실행");
+            }
             catch (Exception exception)
             {
                 failed = true;
@@ -5564,6 +5581,25 @@
                 EndOpticProcess();
                 if (!failed && !NeedsCleanup)
                     Set("STOPPED", "Stage request sequence stopped.");
+            }
+        }
+
+        // Releasing an output must work even if W400A or an unrelated Stage input
+        // has dropped. Verify this output's route, value and post-write timestamp only.
+        private async Task ConfirmReleasedOutput(string id, DateTimeOffset requestedAt, CancellationToken token)
+        {
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                if (refreshSignals is not null)
+                    await refreshSignals([id], token).ConfigureAwait(false);
+                var sample = ReadSignals();
+                if (TrySignal(sample, id, out var actual) && actual == 0 && sample.Values[id].UpdatedAt >= requestedAt)
+                    return;
+                if (!sample.Connected || sample.ConnectedSignalIds is { } routes && !routes.Contains(id) ||
+                    sample.Values.GetValueOrDefault(id)?.State is EN_MELSEC_CACHE_STATE.Error or EN_MELSEC_CACHE_STATE.Offline)
+                    throw new InvalidOperationException("출력 OFF 확인 실패 · " + DescribeSample(sample, id));
+                await CMelsec.WaitForStageChange(sample.Changed, 50, token).ConfigureAwait(false);
             }
         }
 
@@ -5611,8 +5647,14 @@
                     {
                         using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                         LogEvent($"CLEANUP_OUTPUT_REQUEST {SignalRoute(id)}; Logical=0");
+                        var requestedAt = DateTimeOffset.UtcNow;
                         await write(id, 0, cleanup.Token).ConfigureAwait(false);
-                        LogEvent($"CLEANUP_OUTPUT_SENT {SignalRoute(id)}; Logical=0; Readback=not requested by cleanup policy");
+                        if (_confirmReviewOutputs)
+                        {
+                            await ConfirmReleasedOutput(id, requestedAt, cleanup.Token).ConfigureAwait(false);
+                            LogEvent($"CLEANUP_OUTPUT_CONFIRMED {SignalRoute(id)}; Logical=0");
+                        }
+                        else LogEvent($"CLEANUP_OUTPUT_SENT {SignalRoute(id)}; Logical=0; Readback=not requested by cleanup policy");
                     }
                     catch (Exception exception)
                     {
@@ -6032,7 +6074,7 @@
             await Action(CSequenceActionIds.DistortionLoad, work.Load, token).ConfigureAwait(false);
             Set("DISTORTION_CALCULATE", "Calculating design-coordinate Base-LastLoad Lagrange offsets and tolerance checks.");
             await Action(CSequenceActionIds.DistortionCalculate, work.Calculate, token).ConfigureAwait(false);
-            _distortionNeedsDoReady = true;
+            _requiresFreshDoReady = true;
             Set("DISTORTION_SAVE", "Replacing this Glass's Align Offsets and saving the audit record.");
             await Action(CSequenceActionIds.DistortionSave, work.Save, token).ConfigureAwait(false);
             await WriteConfirmed(PrcDistortionComplete, 1, token).ConfigureAwait(false);

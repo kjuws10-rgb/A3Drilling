@@ -219,6 +219,11 @@
 
             SaveCommand = new CButtonCommand(SaveCallback, _ => CanEditViewRecipe());
             MofCheckCommand = new CButtonCommand(async _ => await CheckMof(), _ => !_checkingMof && CanEditViewRecipe());
+            ScriptReviewCommand = new CButtonCommand(async _ =>
+            {
+                var folder = new Microsoft.Win32.OpenFolderDialog { Title = "헤드별 스크립트 검토본 저장 폴더 선택" };
+                if (folder.ShowDialog() == true) await CheckMof(folder.FolderName);
+            }, _ => !_checkingMof && CanEditViewRecipe());
             async void DeleteCallback(object? arg0)
             {
                 await Delete();
@@ -573,8 +578,11 @@
         public CButtonCommand ModifyCommand { get; }
         public CButtonCommand SaveCommand { get; }
         public CButtonCommand MofCheckCommand { get; }
+        public CButtonCommand ScriptReviewCommand { get; }
         private bool _checkingMof;
-        public string MofCheckLabel => _checkingMof ? "검사 중…" : "MOF CHECK";
+        private bool _savingReview;
+        public string MofCheckLabel => _checkingMof && !_savingReview ? "검사 중…" : "MOF CHECK";
+        public string ScriptReviewLabel => _savingReview ? "저장 중…" : "SCRIPT 저장";
         public CButtonCommand DeleteCommand { get; }
 
         public override async Task<CScreenViewModel> Build(CancellationToken cancellationToken = default)
@@ -1131,7 +1139,7 @@
             return value.ToString("0.######", CultureInfo.InvariantCulture);
         }
 
-        private async Task CheckMof()
+        private async Task CheckMof(string? exportParent = null)
         {
             if (_checkingMof || !CanEditViewRecipe()) return;
             var file = SelectedRecipeFile;
@@ -1140,11 +1148,14 @@
             try
             {
                 _checkingMof = true;
+                _savingReview = exportParent != null;
                 MofCheckCommand.NotifyCanExecuteChanged();
+                ScriptReviewCommand.NotifyCanExecuteChanged();
                 OnPropertyChanged(nameof(MofCheckLabel));
+                OnPropertyChanged(nameof(ScriptReviewLabel));
                 var draft = BuildRecipeParameters(id);
                 var revision = _savedReviewOffsetPreview?.RevisionIdentity;
-                var result = await Task.Run(async () =>
+                var (model, buffered) = await Task.Run(async () =>
                 {
                     // Keep hidden recipe parameters and overlay only the rows edited in this view.
                     var recipes = await _recipeManager.LoadRecipes().ConfigureAwait(false);
@@ -1164,12 +1175,33 @@
                     var model = CStationProcess.PreviewAutoMof(id, parameters);
                     var buffered = data.GetValueOrDefault("SCRIPT_BUFFERED_RUN_USE")?.Trim().ToUpperInvariant()
                         is "1" or "Y" or "YES" or "TRUE" or "ON" or "USE";
-                    return CAutomation1ScriptFile.PreviewMof(model, buffered, CancellationToken.None);
+                    return (model, buffered);
                 });
                 if (!ReferenceEquals(_editScreenProvider(), this)) return;
-                if (epoch != Volatile.Read(ref _previewBuildEpoch) || file != SelectedRecipeFile || !CanEditViewRecipe()
+                bool Changed() => epoch != Volatile.Read(ref _previewBuildEpoch) || file != SelectedRecipeFile || !CanEditViewRecipe()
                     || revision != _savedReviewOffsetPreview?.RevisionIdentity
-                    || !draft.Select(p => (p.Key, p.Value)).SequenceEqual(BuildRecipeParameters(id).Select(p => (p.Key, p.Value))))
+                    || !draft.Select(p => (p.Key, p.Value)).SequenceEqual(BuildRecipeParameters(id).Select(p => (p.Key, p.Value)));
+                if (Changed())
+                {
+                    _setStatusMessage("검사 중 레시피 또는 보정값이 변경되었습니다. MOF CHECK를 다시 실행하세요.");
+                    return;
+                }
+                // The snapshot has passed the edit/revision checks. Export never enters DoReady.
+                if (exportParent != null)
+                {
+                    var output = await Task.Run(() => CAutomation1ScriptFile.ExportMofReview(
+                        model, buffered, exportParent, CancellationToken.None));
+                    var status = output.Report.Heads.Count == 0 ? "시뮬레이터" : output.Report.Summary;
+                    var saved = $"스크립트 검토본 저장 완료 · {output.Directory}";
+                    if (!ReferenceEquals(_editScreenProvider(), this) || !CanEditViewRecipe()) return;
+                    _setStatusMessage(saved);
+                    CRecipeConfirmDialog.ShowCompletion($"SCRIPT 저장 · {id}",
+                            $"{saved}\n\n{status}\n저장 요청 시점의 편집값 · AUTO 기준 · Shift 0\n장비로 전송하지 않았습니다.");
+                    return;
+                }
+                var result = await Task.Run(() => CAutomation1ScriptFile.PreviewMof(model, buffered, CancellationToken.None));
+                if (!ReferenceEquals(_editScreenProvider(), this)) return;
+                if (Changed())
                 {
                     _setStatusMessage("검사 중 레시피 또는 보정값이 변경되었습니다. MOF CHECK를 다시 실행하세요.");
                     return;
@@ -1189,13 +1221,15 @@
             catch (Exception ex)
             {
                 if (ReferenceEquals(_editScreenProvider(), this) && file == SelectedRecipeFile && epoch == Volatile.Read(ref _previewBuildEpoch))
-                    CRecipeConfirmDialog.ShowWarning("MOF CHECK", ex.Message);
+                    CRecipeConfirmDialog.ShowWarning(exportParent is null ? "MOF CHECK" : "SCRIPT 저장", ex.Message);
             }
             finally
             {
-                _checkingMof = false;
+                _checkingMof = _savingReview = false;
                 MofCheckCommand.NotifyCanExecuteChanged();
+                ScriptReviewCommand.NotifyCanExecuteChanged();
                 OnPropertyChanged(nameof(MofCheckLabel));
+                OnPropertyChanged(nameof(ScriptReviewLabel));
             }
         }
 

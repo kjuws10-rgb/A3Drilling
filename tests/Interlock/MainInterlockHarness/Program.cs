@@ -12,6 +12,7 @@ static class Program
             MofAuxTests.Run(configPath);
             MofAuxReplayTests.Run();
             MofTrackingTests.Run();
+            await ScriptReviewTests.Run();
             return;
         }
         if (args is ["--buffered-run"])

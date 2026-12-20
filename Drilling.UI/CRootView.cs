@@ -2524,6 +2524,14 @@ namespace Drilling.UI
                             return;
                         }
                         var stage = requests.Status;
+                        if (stage.State == CStageRequestSequence.ScriptReviewState && !requests.IsRunning && !requests.NeedsCleanup
+                            && !_isAutoSequenceInitializing && !_heavyRecoveryBlocked)
+                        {
+                            ApplyOperationMode(EN_SYSTEM_MODE.Manual);
+                            await RefreshCurrentScreen();
+                            StatusMessage = stage.Detail;
+                            return;
+                        }
                         StatusMessage = $"AUTO / {stage.State}: {stage.Detail}";
                         StopCommand.NotifyCanExecuteChanged();
                     }

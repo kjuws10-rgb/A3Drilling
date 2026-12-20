@@ -837,6 +837,7 @@
             }
 
             var localPath = fields[2];
+            CMofScriptPath.RequireRunnable(localPath);
             var controllerFile = fields[3];
             ForgetPreparedFile(controllerFile);
             if (fields[1].Equals("UPLOAD_BUFFERED", StringComparison.OrdinalIgnoreCase))
@@ -888,6 +889,7 @@
 
             var taskIndex = ReadInt(fields, 2, DefaultTaskIndex, "TASK");
             var localPath = fields[3];
+            CMofScriptPath.RequireRunnable(localPath);
             var controllerFile = fields[4];
             ValidateTask(controller, taskIndex);
             ForgetPreparedFile(controllerFile);

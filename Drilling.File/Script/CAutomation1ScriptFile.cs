@@ -87,19 +87,69 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return activeHeads;
     }
 
-    // Recipe screen preview only. No controller, file output, changes to the station or recipe.
+    private const string ReviewFolder = CMofScriptPath.ReviewFolder;
+    private const string ReviewReport = "MOF_CHECK.txt";
+
     public static CMofPreflight PreviewMof(ST_PROCESS_MODEL model, bool buffered, CancellationToken token)
+        => InspectHeads(model, buffered, null, token);
+
+    // This entry point never creates a run manifest, a station result or a controller request.
+    public static (string Directory, CMofPreflight Report) ExportMofReview(
+        ST_PROCESS_MODEL model, bool buffered, string parent, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        ArgumentException.ThrowIfNullOrWhiteSpace(parent);
+        var path = Path.Combine(Path.GetFullPath(parent), $"{ReviewFolder}_{DateTime.Now:yyyyMMdd_HHmmss_fff}_{Guid.NewGuid():N}");
+        var report = InspectHeads(model, buffered, path, token);
+        return (path, report);
+    }
+
+    private static CMofPreflight InspectHeads(ST_PROCESS_MODEL model, bool buffered, string? review, CancellationToken token)
     {
         var checks = new List<CMofHeadCheck>();
-        if (ReadBool(model.Parameters, false, Automation1SimulatorUseKey))
+        var simulation = ReadBool(model.Parameters, false, Automation1SimulatorUseKey);
+        if (simulation && review is null)
             throw new InvalidOperationException("시뮬레이터는 실기 MOF 추종을 사용하지 않습니다.");
-        foreach (var head in SelectActiveHeads(model))
+        var createdAt = DateTimeOffset.Now;
+        var heads = SelectActiveHeads(model);
+        foreach (var head in heads)
         {
             token.ThrowIfCancellationRequested();
-            var lines = BuildHeadLines(model, head, DateTimeOffset.UtcNow, buffered, 1L, IsMofLaserEnabled(model), out _);
-            checks.Add(CheckMofTiming(lines, model.Parameters, head.HeadNo, token, head.Shots));
+            var lines = BuildHeadLines(model, head, createdAt, buffered, 1L, IsMofLaserEnabled(model), out _);
+            if (!simulation) checks.Add(CheckMofTiming(lines, model.Parameters, head.HeadNo, token, head.Shots));
+            if (review is not null) SaveReviewHead(review, head.ScriptFileName, lines, token);
         }
-        return new CMofPreflight(checks);
+        var report = new CMofPreflight(checks);
+        if (review is not null) SaveReviewReport(review, model, buffered, heads.Length, report, token);
+        return report;
+    }
+
+    // Keep line numbers aligned with the generated script. Even if copied or renamed, the
+    // review file contains comments only, including embedded newlines in identifiers.
+    private static void SaveReviewHead(string directory, string name, IEnumerable<string> lines, CancellationToken token)
+    {
+        Directory.CreateDirectory(directory);
+        using var writer = new StreamWriter(Path.Combine(directory, Path.GetFileName(name) + ".txt"), false, Encoding.UTF8);
+        int i = 0;
+        foreach (var line in lines)
+        {
+            if ((i++ & 1023) == 0) token.ThrowIfCancellationRequested();
+            writer.Write("// ");
+            writer.WriteLine(line.ReplaceLineEndings(" "));
+        }
+    }
+
+    private static void SaveReviewReport(string directory, ST_PROCESS_MODEL model, bool buffered, int count,
+        CMofPreflight report, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var summary = report.Heads.Count == 0 ? "시뮬레이터 · 실기 MOF 검사 제외" : report.Summary;
+        System.IO.File.WriteAllLines(Path.Combine(directory, ReviewReport), new[]
+        {
+            "검토용 스크립트 · 업로드 및 가공 불가",
+            $"Recipe {model.RecipeId} · {count} Head · {(buffered ? "Buffered" : "Standard")}",
+            summary, report.Details, report.Failed ? report.ActionText : ""
+        }, Encoding.UTF8);
     }
 
     public override ST_SCRIPT_BUILD_RESULT Build(ST_PROCESS_MODEL processModel, string subDirectoryName, CancellationToken cancellationToken = default)
@@ -125,15 +175,31 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             if (suppressed.Count > 0) suppressedByHead.Add(head.HeadNo, suppressed);
             if (!ReadBool(processModel.Parameters, false, Automation1SimulatorUseKey))
                 checks.Add(CheckMofTiming(headLines, processModel.Parameters, head.HeadNo, cancellationToken, head.Shots));
-            // Keep checking subsequent heads so the operator has the complete set of corrections.
-            // No manifest is published and an incomplete set is never eligible for Process-only.
-            if (checks.Count != 0 && checks.Any(check => check.Failed)) continue;
+            // Stage locally until all active heads have been checked. No runnable manifest
+            // is published for a failed or interrupted generation.
             var headFilePath = Path.Combine(targetDirectory, head.ScriptFileName);
-            System.IO.File.WriteAllLines(headFilePath, headLines, Encoding.UTF8);
+            System.IO.File.WriteAllLines(headFilePath + CMofScriptPath.PendingSuffix, headLines, Encoding.UTF8);
             headScripts.Add(new ST_HEAD_SCRIPT_RESULT(head.HeadNo, head.AutomationNo, head.TaskNo, head.ScriptFileName, headFilePath, head.Shots.Count, headLines.Count, createdAt));
         }
 
-        new CMofPreflight(checks).RequireValid();
+        var report = new CMofPreflight(checks);
+        var review = Path.Combine(targetDirectory, ReviewFolder);
+        foreach (var head in headScripts)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var pending = head.FilePath + CMofScriptPath.PendingSuffix;
+            if (report.Failed)
+            {
+                SaveReviewHead(review, head.FileName, System.IO.File.ReadLines(pending), cancellationToken);
+                System.IO.File.Delete(pending);
+            }
+            else System.IO.File.Move(pending, head.FilePath);
+        }
+        if (report.Failed)
+        {
+            SaveReviewReport(review, processModel, isBufferedRun, headScripts.Count, report, cancellationToken);
+            report.RequireValid(review);
+        }
         var shotCoordinateCsvLines = BuildShotCoordinateCsvLines(processModel, createdAt, activeHeads);
         var shotCoordinateCsvPath = Path.Combine(targetDirectory, ProcessShotCoordinateCsvFileName);
         cancellationToken.ThrowIfCancellationRequested();
@@ -166,6 +232,12 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             .OrderByDescending(info => info.Name[..15], StringComparer.Ordinal).ThenByDescending(info => info.CreationTimeUtc)
             .ThenByDescending(info => info.Name, StringComparer.Ordinal).FirstOrDefault()?.FullName
             ?? throw new FileNotFoundException("실행할 AUTO 스크립트 생성 회차가 없습니다.", root);
+        var review = Path.Combine(directory, ReviewFolder);
+        if (System.IO.File.Exists(Path.Combine(review, ReviewReport)))
+        {
+            const string reason = "최근 회차는 검토본입니다. 조건 확인 후 DoReady를 다시 진행하세요.";
+            throw new CMofPreflightException($"{reason} · {review}", reason, reason) { ReviewDirectory = review };
+        }
         var manifest = Path.Combine(directory, ProcessCoordinateListFileName);
         if (!System.IO.File.Exists(manifest))
             throw new InvalidDataException("마지막 스크립트 생성이 완료되지 않았습니다. 생성 오류를 확인하고 DoReady를 다시 진행해 주세요.");

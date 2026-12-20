@@ -35,10 +35,13 @@ public sealed class CMofPreflight(IReadOnlyList<CMofHeadCheck> heads)
         + (Field is null ? "" : "보정 후 좌표와 헤드 할당 범위 확인. ")
         + "조건 검증 후 DoReady를 다시 진행하세요.";
 
-    internal void RequireValid()
+    public string Details => string.Join(Environment.NewLine, Heads.Where(h => h.Failed).Select(h => h.Detail));
+
+    internal void RequireValid(string? reviewDirectory = null)
     {
         if (!Failed) return;
-        var details = string.Join(Environment.NewLine, Heads.Where(h => h.Failed).Select(h => h.Detail));
-        throw new CMofPreflightException($"{Summary}{Environment.NewLine}{details}{Environment.NewLine}{ActionText}", Summary, ActionText);
+        var saved = reviewDirectory is null ? "" : $"검토본 저장 완료 · {reviewDirectory}{Environment.NewLine}";
+        throw new CMofPreflightException($"{saved}{Summary}{Environment.NewLine}{Details}{Environment.NewLine}{ActionText}", Summary, ActionText)
+            { ReviewDirectory = reviewDirectory };
     }
 }

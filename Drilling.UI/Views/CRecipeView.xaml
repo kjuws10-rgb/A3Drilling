@@ -536,7 +536,11 @@
                     </Grid.RowDefinitions>
 
                     <DockPanel Grid.Row="0">
-                        <Button DockPanel.Dock="Right" Width="144" Height="32"
+                        <Button DockPanel.Dock="Right" Width="132" Height="32" Margin="8,0,0,0"
+                                Style="{StaticResource RecipeActionButton}" Content="{Binding CurrentScreen.Recipe.ScriptReviewLabel}"
+                                ToolTip="편집값과 저장된 보정값으로 전 헤드 검토본을 만듭니다. MOF 시간·폭 초과 시에도 저장하며 장비로 전송하지 않습니다."
+                                menu:CButtonCommandBehavior.Command="{Binding CurrentScreen.Recipe.ScriptReviewCommand}" />
+                        <Button DockPanel.Dock="Right" Width="132" Height="32"
                                 Style="{StaticResource RecipeActionButton}"
                                 Background="{DynamicResource ButtonPrimaryBrush}"
                                 BorderBrush="{DynamicResource ButtonPrimaryBorderBrush}"

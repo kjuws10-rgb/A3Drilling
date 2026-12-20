@@ -170,29 +170,52 @@ internal static class MofTrackingTests
             "1206,DOREADY,SEQ_DOREADY_DOREADY_SCRIPT_BUILD_UPLOAD_NG,HEAVY,upload failure,original,\n");
         var alarms = new CAlarmManager();
         alarms.InitializeDefinitions(list);
+        var standalone = CAutomation1ScriptFile.ExportMofReview(seed3, false, root.FullName, default);
+        Require(standalone.Report.Failed && !Directory.Exists(Path.Combine(root.FullName, "BufferedRun")),
+            "export altered AUTO history");
+        VerifyReview(standalone.Directory, false);
+        // A rejected new run must not fall back to this earlier valid manifest.
+        var previous = files.Build(seed, "BufferedRun");
+        Directory.SetCreationTimeUtc(Path.GetDirectoryName(previous.FilePath)!, DateTime.UtcNow.AddMinutes(-1));
         try { files.Build(seed3, "BufferedRun"); throw new Exception("unsafe build succeeded"); }
         catch (CMofPreflightException error)
         {
             Require(error.Message.Contains("H01") && error.Message.Contains("H02") && error.Message.Contains("H03"),
                 "build did not include every head");
             alarms.SetSequenceFailure(CSequenceFailureException.Action(CSequenceActionIds.BuildUploadScript, error));
-            var alarm = alarms.CurAlarm.Single();
-            Require(alarm.Code == 1206 && alarm.Message.Contains("H03") && alarm.Message.Contains("H02")
-                && alarm.RecoveryAction.Contains("DoReady"), "wrong operator alarm");
+            Require(!alarms.CurAlarm.Any(), "review-only conditions raised 1206");
+            VerifyReview(error.ReviewDirectory!, true);
         }
         var unchanged = new CAlarmManager();
         unchanged.InitializeDefinitions(list);
         unchanged.SetSequenceFailure(CSequenceFailureException.Action(CSequenceActionIds.BuildUploadScript, new IOException("disk")));
         Require(unchanged.CurAlarm.Single().Message == "upload failure", "generic failure overwritten");
-        Require(!root.EnumerateFiles("PROCESS.txt", SearchOption.AllDirectories).Any(), "published rejected build");
-        ExpectInvalidReplay();
-        void ExpectInvalidReplay()
+        Require(root.EnumerateFiles("PROCESS.txt", SearchOption.AllDirectories).Single().FullName == previous.FilePath,
+            "published rejected build");
+        try { files.LoadLatest(seed, "BufferedRun"); throw new Exception("previous run selected"); }
+        catch (CMofPreflightException ex) when (ex.ReviewDirectory != null) { }
+        var next = files.Build(seed, "BufferedRun");
+        Require(files.LoadLatest(seed, "BufferedRun").MofReadyRunId == next.MofReadyRunId, "new valid build blocked");
+        Console.WriteLine("PASS all heads saved for inspection, no 1206, no stale replay, new valid build accepted");
+
+        void VerifyReview(string folder, bool buffered)
         {
-            try { files.LoadLatest(seed3, "BufferedRun"); }
-            catch (InvalidDataException e) when (e.Message.Contains("DoReady")) { return; }
-            throw new Exception("invalid replay accepted");
+            Require(Directory.GetFiles(folder, "*.ascript.txt").Length == 3 && File.Exists(Path.Combine(folder, "MOF_CHECK.txt")),
+                "missing review copies");
+            foreach (var plan in seed3.HeadPlans)
+            {
+                var path = Path.Combine(folder, plan.ScriptFileName + ".txt");
+                var lines = File.ReadAllLines(path);
+                Require(lines.All(l => l.StartsWith("// ", StringComparison.Ordinal)) &&
+                    lines.Any(l => l.StartsWith("// MoveRapid(")) &&
+                    lines.Any(l => l.Contains($"// Head=H{plan.HeadNo:00}")) &&
+                    lines.Contains(buffered ? "// CommandQueueStop()" : "// end"), "incomplete or runnable preview");
+                try { CMofScriptPath.RequireRunnable(path); throw new Exception("review upload allowed"); }
+                catch (InvalidOperationException) { }
+            }
+            Require(!Directory.GetFiles(folder, "*.ascript").Any() && !File.Exists(Path.Combine(folder, "PROCESS.txt")),
+                "review can be replayed");
         }
-        Console.WriteLine("PASS 3 heads, limiting speed, independent field error, zero writes, alarm 1206 and invalid replay");
     }
 
     private static ST_PROCESS_MODEL Set(ST_PROCESS_MODEL model, string key, string value) =>
