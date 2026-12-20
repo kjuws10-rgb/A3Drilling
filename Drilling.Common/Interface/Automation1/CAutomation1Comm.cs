@@ -123,7 +123,7 @@
                 LastReceived = response;
                 LastError = "";
                 SetState(EN_COMM_STATE.Online);
-                return LastReceived;
+                return response;
             }
             catch (OperationCanceledException)when (executeCancellationToken.IsCancellationRequested)
             {
@@ -131,7 +131,7 @@
                 throw;
             }
             catch (Exception ex) when (ex is Aerotech.Automation1.ControllerOperationException ||
-                ex.GetBaseException() is Aerotech.Automation1.ControllerOperationException)
+                ex.GetBaseException() is Aerotech.Automation1.ControllerOperationException or CBufferedTaskException)
             {
                 var response = CreateErrorResponse(ex);
                 LastSent = function;
@@ -1010,96 +1010,137 @@
             return string.Join(":", "OK", "SCRIPT", "BUFFERED_RUN", requests.Count.ToString(CultureInfo.InvariantCulture), queueSize.ToString(CultureInfo.InvariantCulture), linesPerCommand.ToString(CultureInfo.InvariantCulture));
         }
 
+        private sealed class CBufferedTaskException(string message) : InvalidOperationException(message);
+
         private void FeedAndDrain(Controller controller, IReadOnlyList<CBufferedRunQueue> queues,
             IReadOnlyList<CBufferedCommandFeed> feeds, int capacity, int timeoutMs, CancellationToken token)
         {
             var startedAt = Environment.TickCount64;
+            var states = new CBufferedRunTaskState[queues.Count];
             while (true)
             {
                 token.ThrowIfCancellationRequested();
-                var states = ReadBufferedRunTaskStates(controller, queues);
-                for (var i = 0; i < states.Length; i++)
+                var sent = 0;
+                for (var i = 0; i < queues.Count; i++)
                 {
-                    var state = states[i];
-                    states[i] = state with
+                    token.ThrowIfCancellationRequested();
+                    var item = queues[i];
+                    var task = item.Request.TaskIndex;
+                    var feed = feeds[i];
+
+                    try
                     {
-                        Drained = feeds[i].Drained(state.IsQueueEmpty, state.NumberOfUnexecutedCommands, state.NumberOfExecutedCommands)
-                    };
+                        // One fresh status per submission. Do not reuse another Task's snapshot.
+                        var actual = controller.Runtime.Tasks[task].Status;
+                        var error = actual.Error is { } e ? $"{e.Error} {e.Message}" : "";
+                        if (actual.Error is not null || actual.TaskState is TaskState.Error or TaskState.Inactive or TaskState.Unavailable)
+                            throw new CBufferedTaskException($"{actual.TaskState} {error}");
+                        var status = item.Queue.Status;
+                        var state = new CBufferedRunTaskState(task, item.Request.ControllerFile,
+                            status.IsPaused ? TaskState.QueuePaused : actual.TaskState,
+                            status.NumberOfTimesEmptied, item.InitialNumberOfTimesEmptied, status.NumberOfExecutedCommands,
+                            status.NumberOfUnexecutedCommands, status.IsEmpty, error)
+                        {
+                            Drained = feed.Drained(status.IsEmpty, status.NumberOfUnexecutedCommands, status.NumberOfExecutedCommands)
+                        };
+                        states[i] = state;
+                        if (IsBufferedRunQueueComplete(state) || state.State is TaskState.QueueRunning or TaskState.QueuePaused)
+                            continue;
+                        if (state.State == TaskState.Idle && feed.Submitted == 0 && Environment.TickCount64 - startedAt < 2000)
+                            continue;
+                        throw new CBufferedTaskException($"QueueRunning required, received {state.State}.");
+                    }
+                    catch (Exception ex) when (ex is CBufferedTaskException or Aerotech.Automation1.ControllerOperationException)
+                    {
+                        var detail = ReadFailureBeforeQueueEnd(controller, item, feed);
+                        throw new InvalidOperationException($"T{task} {item.Request.ControllerFile} · submitted={feed.Submitted} · {ex.Message} · {detail}", ex);
+                    }
                 }
                 SetActiveBufferedRunTaskStates(states);
-                var error = FindBufferedRunErrorState(states);
-                if (error is not null)
-                    throw new InvalidOperationException($"T{error.TaskIndex} {error.State} · {error.Error}");
                 if (AreBufferedRunQueuesComplete(states)) return;
                 ThrowIfBufferedRunTimeout(startedAt, timeoutMs, states);
 
-                // The first wait in every file depends on Stage START. Give all Tasks a turn
-                // before waiting for space. Never wait inside the SDK for a full queue.
-                var sent = 0;
-                for (var i = 0; i < states.Length; i++)
+                // Inspect the whole group before adding work to the first queue.
+                for (var i = 0; i < queues.Count; i++)
                 {
-                    var state = states[i];
+                    var item = queues[i];
+                    var task = item.Request.TaskIndex;
                     var feed = feeds[i];
-                    if (feed.Complete) continue;
+                    var state = states[i];
+                    if (feed.Complete || state.State != TaskState.QueueRunning) continue;
+                    var submitting = false;
                     try
                     {
-                        sent += feed.Refill(Math.Min(capacity, queues[i].Queue.CommandCapacity), state.NumberOfExecutedCommands,
-                            state.NumberOfUnexecutedCommands, text => queues[i].Queue.Commands.Execute(text), token);
+                        sent += feed.Refill(Math.Min(capacity, item.Queue.CommandCapacity), state.NumberOfExecutedCommands,
+                            state.NumberOfUnexecutedCommands, text =>
+                            {
+                                token.ThrowIfCancellationRequested();
+                                ThrowIfBufferedRunTimeout(startedAt, timeoutMs, states);
+                                submitting = true;
+                                item.Queue.Commands.Execute(text);
+                                submitting = false;
+                            }, token);
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        throw new InvalidOperationException($"T{state.TaskIndex} command {feed.Submitted + 1} · line {feed.Lines} · {ex.Message}", ex);
+                        // EndCommandQueue discards pending data. Capture the failure before cleanup.
+                        // An SDK rejection is not proof of which file line was executing. Never replay it.
+                        var range = submitting ? $"send #{feed.Submitted + 1} · source {feed.FirstLine}-{feed.Lines}" : $"submitted={feed.Submitted}";
+                        var detail = ex is Aerotech.Automation1.ControllerOperationException
+                            ? ReadFailureBeforeQueueEnd(controller, item, feed) : $"last={state.State}";
+                        throw new InvalidOperationException($"T{task} {item.Request.ControllerFile} · {range} · {detail} · {ex.Message}", ex);
                     }
                 }
                 if (sent == 0)
                 {
-                    if (capacity < 10 && !feeds.All(f => f.Complete)) token.WaitHandle.WaitOne(10);
+                    if (!feeds.All(f => f.Complete)) token.WaitHandle.WaitOne(10);
                     else WaitBufferedRunPollInterval(startedAt, timeoutMs, token);
                 }
             }
         }
 
-        private static CBufferedRunTaskState ReadBufferedRunTaskState(Controller controller, CBufferedRunQueue commandQueue)
+        private static string ReadFailureBeforeQueueEnd(Controller controller, CBufferedRunQueue item, CBufferedCommandFeed feed)
         {
-            var request = commandQueue.Request;
-            ValidateTask(controller, request.TaskIndex);
-            var taskStatus = controller.Runtime.Tasks[request.TaskIndex].Status;
-            var queueStatus = commandQueue.Queue.Status;
-            return new CBufferedRunTaskState(
-                request.TaskIndex, 
-                request.ControllerFile, 
-                taskStatus.TaskState, 
-                queueStatus.NumberOfTimesEmptied, 
-                commandQueue.InitialNumberOfTimesEmptied, 
-                queueStatus.NumberOfExecutedCommands, 
-                queueStatus.NumberOfUnexecutedCommands, 
-                queueStatus.IsEmpty, 
-                taskStatus.Error?.ToString() ?? ""
-            );
-        }
-
-        private static CBufferedRunTaskState[] ReadBufferedRunTaskStates(Controller controller, IReadOnlyList<CBufferedRunQueue> commandQueues)
-        {
-            var states = new CBufferedRunTaskState[commandQueues.Count];
-            for (var index = 0; index < commandQueues.Count; index++)
+            string task, queue;
+            try
             {
-                states[index] = ReadBufferedRunTaskState(controller, commandQueues[index]);
+                var status = controller.Runtime.Tasks[item.Request.TaskIndex].Status;
+                task = status.TaskState.ToString();
+                if (status.Error is { } error) task += $" · {error.Error} {error.Message}";
             }
-
-            return states;
-        }
-
-        private static CBufferedRunTaskState? FindBufferedRunErrorState(IReadOnlyList<CBufferedRunTaskState> states)
-        {
-            foreach (var state in states)
+            catch (Exception ex) { task = $"Task status unavailable ({ex.GetType().Name})"; }
+            try
             {
-                if (state.State is TaskState.Error or TaskState.Unavailable or TaskState.Inactive)
+                var status = item.Queue.Status;
+                queue = $"executedLines={status.CommandQueueLineNumber} done={status.NumberOfExecutedCommands} pending={status.NumberOfUnexecutedCommands} emptied={status.NumberOfTimesEmptied}";
+            }
+            catch (Exception ex) { queue = $"Queue status unavailable ({ex.GetType().Name})"; }
+            var detail = $"{task} · {queue}";
+            if (feed.ScannerAxes.Count == 0) return detail;
+            try
+            {
+                // One status request only on a Task fault/rejection. No motion command or fault reset.
+                var config = new StatusItemConfiguration();
+                var axes = feed.ScannerAxes.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                foreach (var name in axes)
                 {
-                    return state;
+                    config.Axis.Add(AxisStatusItem.AxisFault, name);
+                    config.Axis.Add(AxisStatusItem.PositionFeedback, name);
+                    config.Axis.Add(AxisStatusItem.AuxiliaryFeedback, name);
+                }
+                var data = controller.Runtime.Status.GetStatusItems(config);
+                foreach (var name in axes)
+                {
+                    var fault = Convert.ToInt64(data.Axis[AxisStatusItem.AxisFault, name].Value, CultureInfo.InvariantCulture);
+                    var position = data.Axis[AxisStatusItem.PositionFeedback, name].Value;
+                    var aux = data.Axis[AxisStatusItem.AuxiliaryFeedback, name].Value;
+                    var cw = (fault & (long)AxisFault.CwEndOfTravelLimitFault) != 0 ? " CW-EOT" : "";
+                    if ((fault & (long)AxisFault.CwSoftwareLimitFault) != 0) cw += " CW-SOFT";
+                    detail += FormattableString.Invariant($" · {name} AxisFault=0x{fault:X}{cw} FPOS={position} AUX={aux}");
                 }
             }
-
-            return null;
+            catch (Exception ex) { detail += $" · Axis status unavailable ({ex.GetType().Name})"; }
+            return detail;
         }
 
         private static bool AreBufferedRunQueuesComplete(IReadOnlyList<CBufferedRunTaskState> states)
@@ -1196,7 +1237,7 @@
         }
 
         private static bool IsBufferedRunQueueComplete(CBufferedRunTaskState state) =>
-            state.Drained && state.State is not (TaskState.Error or TaskState.Inactive or TaskState.Unavailable or TaskState.QueuePaused);
+            state.Drained && state.State is TaskState.QueueRunning or TaskState.Idle;
 
         private static string FormatBufferedRunTaskStates(IReadOnlyList<CBufferedRunTaskState> states)
         {

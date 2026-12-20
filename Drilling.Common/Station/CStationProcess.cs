@@ -656,6 +656,8 @@
         {
             var bufferedRun = IsBufferedRunEnabled(processModel.Parameters);
             var scriptDirectoryName = bufferedRun ? BufferedRunScriptDirectoryName : StandardScriptDirectoryName;
+            _lastScript = null;
+            _scriptCreatedAt = null;
             _lastScript = _automationScriptFile.Build(processModel, scriptDirectoryName, cancellationToken);
             _scriptCreatedAt = _lastScript.CreatedAt;
             _statistics = BuildStatistics(processModel, 35.0, TimeSpan.FromSeconds(12));
@@ -3558,6 +3560,8 @@
                 {
                     token.ThrowIfCancellationRequested();
                     var mode = IsBufferedRunEnabled(model.Parameters) ? "Buffered" : "Standard";
+                    _lastScript = null;
+                    _scriptCreatedAt = null;
                     _lastScript = _automationScriptFile.Build(model, Path.Combine("ManualMOF", mode), token);
                     _scriptCreatedAt = _lastScript.CreatedAt;
                     lock (_sequenceLock)
@@ -4116,6 +4120,8 @@
                     {
                         var model = GetProcessModel() with { IsAutoRun = true };
                         var mode = IsBufferedRunEnabled(model.Parameters) ? BufferedRunScriptDirectoryName : StandardScriptDirectoryName;
+                        _lastScript = null;
+                        _scriptCreatedAt = null;
                         _lastScript = _automationScriptFile.LoadLatest(model, mode, token);
                         _scriptCreatedAt = _lastScript.CreatedAt;
                         AddProcessLog("INFO", "SCRIPT", $"Process 단독 실행 · 마지막 {mode} 스크립트: {_lastScript.FilePath} / {_lastScript.HeadScripts.Count} Head / {_lastScript.TotalShots} Shot");
@@ -4321,12 +4327,14 @@
                 var laser = ReadTextAny(model.Parameters, x, CreateHeadKeys(head.HeadNo, "LASER_AXIS"));
                 await _automationManager.SetGalvoLaserOutput(laser, false, head.TaskNo, head.AutomationNo, cleanup).ConfigureAwait(false);
                 AddProcessLog("INFO", "A1_RUN", $"Stopped Task Galvo laser OFF command completed. H{head.HeadNo:00}; Automation={head.AutomationNo}; Task={head.TaskNo}; Axis={laser}");
-                _stageOwnedTasks.TryRemove((head.AutomationNo, head.TaskNo), out _);
+                if (_automationManager.IsSimul(head.AutomationNo) || ReadBoolAny(model.Parameters, false, "AUTOMATION1_SIMULATOR_USE"))
+                    _stageOwnedTasks.TryRemove((head.AutomationNo, head.TaskNo), out _);
             }
 
+            var owned = _stageOwnedTasks.Values.OrderBy(head => head.HeadNo).ToArray();
             try
             {
-                await CStageTaskCleanup.Run(_stageBufferedRuns.Keys.ToArray(), _stageOwnedTasks.Values.ToArray(),
+                await CStageTaskCleanup.Run(_stageBufferedRuns.Keys.ToArray(), owned,
                     EndQueue, ConfirmStop, LaserOff, token).ConfigureAwait(false);
             }
             catch (AggregateException error)
@@ -4334,6 +4342,33 @@
                 foreach (var failure in error.InnerExceptions)
                     AddProcessLog("ERROR", "A1_RUN", $"Task STOP cleanup failed. {failure}");
                 throw;
+            }
+
+            // Do not delay another head's STOP/laser OFF behind MELSEC or encoder cleanup.
+            // Stage motion can outlive a cancelled MOF. Never reuse a previous head's idle sample.
+            foreach (var head in owned)
+            {
+                var key = (head.AutomationNo, head.TaskNo);
+                if (!_stageOwnedTasks.ContainsKey(key))
+                    continue;
+                var location = $"H{head.HeadNo:00} A{head.AutomationNo}/T{head.TaskNo}";
+                try
+                {
+                    var parameters = GetProcessModel().Parameters;
+                    var x = ReadTextAny(parameters, "GX", CreateHeadKeys(head.HeadNo, "X_AXIS"));
+                    var axis = ReadTextAny(parameters, x, CreateHeadKeys(head.HeadNo, "ENCODER_AXIS"));
+                    await CStageReadyPositionCheck.RequirePhysicalStageIdle(_interfaceManager, token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    await _automationManager.ReleaseEncoderScaleFactor(axis, head.TaskNo, head.AutomationNo, token).ConfigureAwait(false);
+                    _stageOwnedTasks.TryRemove(key, out _);
+                    AddProcessLog("INFO", "A1_RUN", $"{location} Stage Y Busy=0 · 엔코더 추종 해제 명령 완료 · Axis={axis}");
+                }
+                catch (Exception error)
+                {
+                    var message = $"{location} STOP 및 Laser OFF 완료 · 엔코더 추종 해제 미확인 · 미완료 Task 소유권 유지. Stage Y 정지 및 통신 확인 후 정지 재시도 필요. {error.Message}";
+                    AddProcessLog("ERROR", "A1_RUN", message);
+                    throw new InvalidOperationException(message, error);
+                }
             }
         }
 
@@ -5080,6 +5115,32 @@
         public const double ToleranceMm = (double)ToleranceValueMm;
         public const string PositionId = "MOTOR_STAGE_Y_CUR_POS";
         public const string BusyId = "MOTOR_STAGE_Y_BUSY";
+
+        internal static async Task RequirePhysicalStageIdle(CInterfaceManager interfaces, CancellationToken token)
+        {
+            var map = interfaces.Melsec.Map;
+            var row = map.SingleOrDefault(item => item.Use && item.Id.Equals(BusyId, StringComparison.OrdinalIgnoreCase));
+            if (!IsInputRoute(row) || CMelsec.IsSimulationOnlyRoute(row))
+                throw new InvalidOperationException($"{BusyId} 실기 입력 맵 확인 필요.");
+
+            void RequireOnline(int deviceNo)
+            {
+                var device = interfaces.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec).SingleOrDefault(item => item.Number == deviceNo);
+                if (device is not { IsSimulation: false, ConnectionState: EN_COMM_STATE.Online })
+                    throw new IOException($"{BusyId} MELSEC_{deviceNo} 실기 연결 미확인.");
+            }
+
+            RequireOnline(row.DeviceNo);
+            var sample = await interfaces.Melsec.RefreshCachedValueAsync(BusyId, token).ConfigureAwait(false);
+            RequireOnline(row.DeviceNo);
+            var values = interfaces.Melsec.GetCachedSnapshot([BusyId], out var currentMap);
+            if (!ReferenceEquals(map, currentMap) || !sample.IsValid || sample.UpdatedAt is null ||
+                !TryNumber(row, values, out var busy) || values[BusyId].ReadCycleNo < sample.ReadCycleNo)
+                throw new IOException($"{BusyId} 최신 실기 수신값 또는 맵 확인 실패.");
+            if (busy != 0)
+                throw new InvalidOperationException($"Stage Y Busy={busy} · 정지 미확인.");
+        }
+
         public ST_STAGE_READY_POSITION_RESULT Evaluate()
         {
             var values = interfaces.Melsec.GetCachedSnapshot([PositionId, BusyId], out var map);

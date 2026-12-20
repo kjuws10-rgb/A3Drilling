@@ -75,7 +75,12 @@ internal static class MofAuxTests
         var plans = Enumerable.Range(1, 8).Select(n => single.HeadPlans.Single() with
         {
             HeadNo = n, AutomationNo = (n - 1) / 4, TaskNo = (n - 1) % 4 + 1, ScriptFileName = $"PROCESS_H{n:00}.ascript",
-            Shots = single.HeadPlans.Single().Shots.Select(shot => shot with { HeadNo = n }).ToArray()
+            Shots = single.HeadPlans.Single().Shots.Select(shot => shot with
+            {
+                HeadNo = n,
+                ScannerGx = CScannerAxisTransform.Read(parameters, n).Apply(shot.ScannerGx, shot.ScannerGy).X,
+                ScannerGy = CScannerAxisTransform.Read(parameters, n).Apply(shot.ScannerGx, shot.ScannerGy).Y
+            }).ToArray()
         }).ToArray();
         var model = single with { HeadPlans = plans, Parameters = parameters };
         var files = new CAutomation1ScriptFile(Path.Combine(root.FullName, "EightHeads"));
@@ -107,6 +112,7 @@ internal static class MofAuxTests
             ["CELL1_ALIGN_TO_1ST_PIXEL_Y"] = "30", ["CELL2_ALIGN_TO_1ST_PIXEL_Y"] = "90",
             ["H01_X_AXIS"] = "GX1", ["H01_Y_AXIS"] = "GY1", ["H01_ENCODER_AXIS"] = "GX1",
             ["H01_SCAN_FIELD_WIDTH_X"] = "110", ["H01_ENCODER_SCALE"] = "1000",
+            ["STAGE_SPEED"] = "100", ["H01_SCAN_FIELD_HEIGHT_Y"] = "55",
             ["STAGE_SCAN_DIRECTION_Y"] = "-1", ["SCAN_START_JUMP_STEP"] = "10",
             ["SCAN_ENCODER_FEEDBACK_FLIP"] = commonFlip, ["AUTOMATION1_SIMULATOR_USE"] = simulator ? "ON" : "OFF"
         };

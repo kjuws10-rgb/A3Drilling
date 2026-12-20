@@ -95,21 +95,23 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         Directory.CreateDirectory(targetDirectory);
         var headScripts = new List<ST_HEAD_SCRIPT_RESULT>();
 
-        var shotCoordinateCsvLines = BuildShotCoordinateCsvLines(processModel, createdAt, activeHeads);
-        var shotCoordinateCsvPath = Path.Combine(targetDirectory, ProcessShotCoordinateCsvFileName);
-        cancellationToken.ThrowIfCancellationRequested();
-        System.IO.File.WriteAllLines(shotCoordinateCsvPath, shotCoordinateCsvLines, Encoding.UTF8);
-
         // @파일 [스크립트] 회차분리 - Upload와 실행은 이번 Build 폴더의 Manifest 경로만 사용해 Head별 파일 혼합을 막는다.
         foreach (var head in activeHeads)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var headLines = BuildHeadLines(processModel, head, createdAt, isBufferedRun, readyRunId, laserEnabled, out var suppressed);
             if (suppressed.Count > 0) suppressedByHead.Add(head.HeadNo, suppressed);
+            if (!ReadBool(processModel.Parameters, false, Automation1SimulatorUseKey))
+                CheckMofTiming(headLines, processModel.Parameters, head.HeadNo, cancellationToken);
             var headFilePath = Path.Combine(targetDirectory, head.ScriptFileName);
             System.IO.File.WriteAllLines(headFilePath, headLines, Encoding.UTF8);
             headScripts.Add(new ST_HEAD_SCRIPT_RESULT(head.HeadNo, head.AutomationNo, head.TaskNo, head.ScriptFileName, headFilePath, head.Shots.Count, headLines.Count, createdAt));
         }
+
+        var shotCoordinateCsvLines = BuildShotCoordinateCsvLines(processModel, createdAt, activeHeads);
+        var shotCoordinateCsvPath = Path.Combine(targetDirectory, ProcessShotCoordinateCsvFileName);
+        cancellationToken.ThrowIfCancellationRequested();
+        System.IO.File.WriteAllLines(shotCoordinateCsvPath, shotCoordinateCsvLines, Encoding.UTF8);
 
         var lines = BuildCoordinateListLines(processModel, createdAt, activeHeads, headScripts, suppressedByHead);
         var filePath = Path.Combine(targetDirectory, ProcessCoordinateListFileName);
@@ -139,6 +141,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             .ThenByDescending(info => info.Name, StringComparer.Ordinal).FirstOrDefault()?.FullName
             ?? throw new FileNotFoundException("실행할 AUTO 스크립트 생성 회차가 없습니다.", root);
         var manifest = Path.Combine(directory, ProcessCoordinateListFileName);
+        if (!System.IO.File.Exists(manifest))
+            throw new InvalidDataException("마지막 스크립트 생성이 완료되지 않았습니다. 생성 오류를 확인하고 DoReady를 다시 진행해 주세요.");
         var lines = System.IO.File.ReadAllLines(manifest);
         string Header(string key) => lines.FirstOrDefault(line => line.StartsWith(key + "=", StringComparison.Ordinal))?[(key.Length + 1)..]
             ?? throw new InvalidDataException($"스크립트 목록 정보가 없습니다: {key} / {manifest}");
@@ -177,7 +181,10 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             if (script.Take(16).Contains(SimulatorHeader) != simulatorMode)
                 throw new InvalidDataException($"HEAD {headNo:00}의 저장 스크립트와 Automation1 시뮬레이터 설정이 다릅니다. DoReady를 다시 진행해 주세요.");
             if (!simulatorMode)
+            {
                 ValidateSavedEncoderWait(script, common, headNo, cancellationToken);
+                CheckMofTiming(script, common, headNo, cancellationToken);
+            }
             foreach (var line in script.Take(16))
             {
                 var marker = Regex.Match(line, @"^// MOF Ready: GlobalInteger\[\d+\], RunId=(\d+)$");
@@ -504,7 +511,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         var settlingDelaySeconds = ReadDelaySeconds(common, 0.0, "PROCESS_SETTLING_TIME_MS");
         var laserOutputRate = ReadDouble(common, 10.0, "LASER_OUTPUT_RATE");
         var laserOutputPeriodUsec = CalculateLaserPeriod(head.FrequencyKhz);
-        var shotDelaySeconds = CalculateShotDelaySeconds(head.ShotCount, head.FrequencyKhz);
+        var shotDelayMilliseconds = CalculateShotDelayMilliseconds(head.ShotCount, head.FrequencyKhz);
         var laserOnDelayMsec = ReadDouble(common, 0.8, CreateHeadKeys(head.HeadNo, "LASER_ON_DELAY"));
         var laserOffDelayMsec = ReadDouble(common, 0.2, CreateHeadKeys(head.HeadNo, "LASER_OFF_DELAY"));
         var linePreApproachUse = ReadBool(common, false, "SCAN_LINE_PRE_APPROACH_USE");
@@ -568,11 +575,18 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         lines.Add($"SetupAxisSpeed({yAxis}, {Format(ToAutomationSpeed(head.JumpSpeed))})");
         // DOE Z must already match the recipe target through the START interlock.
         // Process scripts configure and move scanner X/Y only.
+        if (!simulatorMode)
+        {
+            // A previous aborted script may never have reached its final MOF release.
+            lines.Add($"WaitForMotionDone([{xAxis},{yAxis}])");
+            lines.Add($"GalvoEncoderScaleFactorSet({encoderAxis}, 0)");
+        }
         lines.Add($"MoveRapid([{xAxis},{yAxis}], [0,0])");
         if (!simulatorMode)
         {
             // Center before zeroing auxiliary feedback, then enable MOF tracking.
             // Emit both setup pauses in milliseconds, without seconds conversion.
+            lines.Add($"WaitForMotionDone([{xAxis},{yAxis}])");
             lines.Add($"DriveSetAuxiliaryFeedback({encoderAxis}, 0)");
             lines.Add($"MoveDelay([{xAxis},{yAxis}], {Format(MofSetupDelayMsec)})");
             // Encoder scale is recipe-managed at 0.000001 resolution; the standard Automation format is sufficient here.
@@ -631,7 +645,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
                     // @보호 [스크립트] 모의조사 - 시작 명령만 OFF로 대체한다. 행 번호는 Manifest에만 기록해 Buffered 큐의 줄 수와 지연을 유지한다.
                     if (!laserEnabled) suppressedShotLines.Add(lines.Count + 1);
                     lines.Add($"GalvoLaserOutput({laserAxis},GalvoLaser.{(laserEnabled ? "On" : "Off")})");
-                    lines.Add($"MoveDelay([{xAxis},{yAxis}], {Format(shotDelaySeconds)})");
+                    lines.Add($"MoveDelay([{xAxis},{yAxis}], {Format(shotDelayMilliseconds)})");
                     lines.Add($"GalvoLaserOutput({laserAxis},GalvoLaser.Off)");
                     AppendSingleAxisMoveDelay(lines, xAxis, laserOffDelayMsec);
                 }
@@ -645,6 +659,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             lines.Add($"MoveDelay([{xAxis},{yAxis}], 0.001)");
             lines.Add($"GalvoLaserOutput({laserAxis},GalvoLaser.Off)");
             // Normal-completion cleanup inside the generated Automation1 script.
+            lines.Add($"WaitForMotionDone([{xAxis},{yAxis}])");
             lines.Add($"GalvoEncoderScaleFactorSet({encoderAxis}, 0)");
             lines.Add($"GalvoEncoderScaleFactorSet({xAxis}, 0)");
             lines.Add($"GalvoEncoderScaleFactorSet({yAxis}, 0)");
@@ -653,6 +668,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         lines.Add($"MoveRapid([{xAxis},{yAxis}], [0,0])");
         if (bufferedRun)
         {
+            lines.Add($"WaitForMotionDone([{xAxis},{yAxis}])");
             lines.Add("CommandQueueStop()");
         }
         else
@@ -1045,6 +1061,18 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
 
     private static string EncoderFeedbackHeader(bool flip) => $"// EncoderFeedbackFlip={(flip ? "ON" : "OFF")}";
 
+    private static void CheckMofTiming(IReadOnlyList<string> script, IReadOnlyDictionary<string, string> common,
+        int headNo, CancellationToken token)
+    {
+        var speed = ReadDouble(common, double.NaN, "STAGE_SPEED");
+        var height = ReadDouble(common, 0, CreateHeadKeys(headNo, "SCAN_FIELD_HEIGHT_Y"));
+        var axis = ReadEncoderAxis(common, headNo, ReadText(common, "GX", CreateHeadKeys(headNo, "X_AXIS")));
+        var scale = ReadDouble(common, 16000, CreateEncoderScaleKeys(headNo));
+        var width = ReadDouble(common, 110, CreateHeadKeys(headNo, "SCAN_FIELD_WIDTH_X", "HEAD_FIELD_WIDTH_X"));
+        var xyFlip = CScannerAxisTransform.Read(common, headNo).XyFlip;
+        CMofTrackingBudget.Check(script, headNo, speed, height, width, xyFlip, axis, Format(scale), token);
+    }
+
     private static void ValidateSavedEncoderWait(string[] script, IReadOnlyDictionary<string, string> common,
         int headNo, CancellationToken token)
     {
@@ -1155,7 +1183,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return frequencyKhz <= 0.0 ? 0.0 : 1.0 / (frequencyKhz / 1000.0);
     }
 
-    private static double CalculateShotDelaySeconds(int shotCount, double frequencyKhz)
+    private static double CalculateShotDelayMilliseconds(int shotCount, double frequencyKhz)
     {
         if (shotCount <= 0 || frequencyKhz <= 0.0)
         {
