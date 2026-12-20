@@ -6,7 +6,9 @@ namespace Drilling.File.Script;
 // field is an optical budget, not an assertion about a drive's physical limit switches.
 internal static class CMofTrackingBudget
 {
-    public static void Check(IReadOnlyList<string> lines, int head, double speed, double height, double width, bool xyFlip,
+    private readonly record struct Step(double Seconds, double Distance);
+
+    public static CMofHeadCheck Check(IReadOnlyList<string> lines, int head, double speed, double height, double width, bool xyFlip,
         string encoderAxis, string scaleText, CancellationToken token)
     {
         var reset = $"GalvoEncoderScaleFactorSet({encoderAxis}, 0)";
@@ -19,6 +21,9 @@ internal static class CMofTrackingBudget
         var centered = false;
         string? overrun = null;
         string? outside = null;
+        var schedule = new List<Step>();
+        double elapsed = 0, worstExcess = 0;
+        int outsideCount = 0;
         var jump = double.PositiveInfinity;
         double x = 0, y = 0, distance = 0, advance = 0, rate = 0;
         for (int i = 0; i < lines.Count; ++i)
@@ -78,10 +83,20 @@ internal static class CMofTrackingBudget
                 // The transverse axis has no Stage travel term. Check the final command, including
                 // per-shot corrections, against the configured field, never by clamping a point.
                 var transverse = xyFlip ? nextY : nextX;
-                if (outside is null && Math.Abs(transverse) > width / 2 + 0.000001)
-                    outside = FormattableString.Invariant($"H{head:00} {(xyFlip ? "GY" : "GX")} 목표 {transverse:0.######} mm · 할당 폭 ±{width / 2:0.######} mm 초과 · {i + 1}행");
+                var excess = Math.Abs(transverse) - width / 2;
+                if (excess > 0.000001)
+                {
+                    outsideCount++;
+                    if (excess > worstExcess)
+                    {
+                        worstExcess = excess;
+                        outside = FormattableString.Invariant($"H{head:00} {(xyFlip ? "GY" : "GX")} 목표 {transverse:0.######} mm · 할당 폭 ±{width / 2:0.######} mm 초과 · {i + 1}행");
+                    }
+                }
                 // Even with instantaneous acceleration, both axes must finish the jump.
-                advance += speed * Math.Max(Math.Abs(nextX - x), Math.Abs(nextY - y)) / jump;
+                var seconds = Math.Max(Math.Abs(nextX - x), Math.Abs(nextY - y)) / jump;
+                elapsed += seconds;
+                advance += speed * seconds;
                 x = nextX;
                 y = nextY;
                 continue;
@@ -101,19 +116,54 @@ internal static class CMofTrackingBudget
                 var delay = LastArgument(text);
                 if (delay < 0) throw new InvalidDataException($"H{head:00} MoveDelay {i + 1}행을 확인하세요.");
                 var milliseconds = Math.Round(delay * rate, MidpointRounding.AwayFromZero) / rate;
+                elapsed += milliseconds / 1000;
                 advance += speed * milliseconds / 1000;
             }
             else continue;
 
+            // Keep the first AND last instant for each distinct AUX target. A wait
+            // can absorb incoming travel, never the delays incurred after it.
+            if (schedule.Count >= 2 && schedule[^1].Distance == distance && schedule[^2].Distance == distance)
+                schedule[^1] = new Step(elapsed, distance);
+            else
+                schedule.Add(new Step(elapsed, distance));
             var lag = advance - distance;
             if (overrun is null && (!double.IsFinite(lag) || lag > height / 2 + 0.000001))
                 overrun = FormattableString.Invariant($"H{head:00} MOF 추종 지연 예상 {lag:0.###} mm > 설정 반높이 {height / 2:0.###} mm · {i + 1}행 · Stage {speed:0.###} mm/s · Jump {jump:0.###} mm/s");
         }
         if (!finished || !released || !centered)
             throw new InvalidDataException($"H{head:00} MOF 설정·해제·복귀 명령이 누락되었습니다. DoReady를 다시 진행해 주세요.");
-        if (overrun is not null || outside is not null)
-            throw new InvalidOperationException(string.Join(" / ", new[] { overrun, outside }.Where(m => m is not null))
-                + ". 좌표·보정값 및 Stage 속도·Shot 지연을 확인한 뒤 DoReady를 다시 진행하세요.");
+        var limit = overrun is null ? (double?)null : TimingCeiling(schedule, speed, height / 2, token);
+        return new CMofHeadCheck(head, speed, limit, overrun, outside, outsideCount, worstExcess * 1000,
+            xyFlip ? "GY" : "GX", "");
+    }
+
+    // Calculate a nominal bound, never a setpoint. Replaying the time/distance pairs
+    // preserves the full lag history including gaps, row returns and irregular spacing.
+    private static double TimingCeiling(List<Step> steps, double requested, double halfHeight, CancellationToken token)
+    {
+        var low = 0d;
+        var high = requested;
+        for (var i = 0; i < 40 && high - low > 0.000001; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var candidate = (high + low) / 2;
+            double stage = 0, previous = 0;
+            var fits = true;
+            foreach (var step in steps)
+            {
+                stage = Math.Max(step.Distance, stage + candidate * (step.Seconds - previous));
+                previous = step.Seconds;
+                if (!double.IsFinite(stage) || stage - step.Distance > halfHeight)
+                {
+                    fits = false;
+                    break;
+                }
+            }
+            if (fits) low = candidate;
+            else high = candidate;
+        }
+        return Math.Floor(low * 1000) / 1000;
     }
 
     private static double LastArgument(ReadOnlySpan<char> text) => Number(text[(text.LastIndexOf(',') + 1)..^1]);

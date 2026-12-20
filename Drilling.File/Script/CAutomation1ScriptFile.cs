@@ -51,12 +51,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return Build(processModel, StandardDirectoryName, cancellationToken);
     }
 
-    public override ST_SCRIPT_BUILD_RESULT Build(ST_PROCESS_MODEL processModel, string subDirectoryName, CancellationToken cancellationToken = default)
+    private static ST_HEAD_PROCESS_PLAN[] SelectActiveHeads(ST_PROCESS_MODEL processModel)
     {
-        // @흐름 [스크립트] 세트생성 - 한 Build 회차에 공통 MOF RunId, Head Script, 좌표 CSV, Manifest를 같은 폴더에 묶는다.
-        cancellationToken.ThrowIfCancellationRequested();
-        var createdAt = DateTimeOffset.Now;
-        var readyRunId = CMofReadiness.CreateRunId();
         var shotMaskingPlan = CRecipeShotMaskingPlan.Build(processModel.Parameters);
         bool ShouldIncludeItem(global::Drilling.Common.Station.ST_HEAD_PROCESS_PLAN head)
         {
@@ -88,6 +84,32 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
                     throw new InvalidOperationException($"HEAD {head.HeadNo:00}의 MOF 대기 위치가 스캔 방향과 맞지 않습니다. Shift Y와 Stage 시작 위치를 확인해 주세요.");
             }
         }
+        return activeHeads;
+    }
+
+    // Recipe screen preview only. No controller, file output, changes to the station or recipe.
+    public static CMofPreflight PreviewMof(ST_PROCESS_MODEL model, bool buffered, CancellationToken token)
+    {
+        var checks = new List<CMofHeadCheck>();
+        if (ReadBool(model.Parameters, false, Automation1SimulatorUseKey))
+            throw new InvalidOperationException("시뮬레이터는 실기 MOF 추종을 사용하지 않습니다.");
+        foreach (var head in SelectActiveHeads(model))
+        {
+            token.ThrowIfCancellationRequested();
+            var lines = BuildHeadLines(model, head, DateTimeOffset.UtcNow, buffered, 1L, IsMofLaserEnabled(model), out _);
+            checks.Add(CheckMofTiming(lines, model.Parameters, head.HeadNo, token, head.Shots));
+        }
+        return new CMofPreflight(checks);
+    }
+
+    public override ST_SCRIPT_BUILD_RESULT Build(ST_PROCESS_MODEL processModel, string subDirectoryName, CancellationToken cancellationToken = default)
+    {
+        // @흐름 [스크립트] 세트생성 - 한 Build 회차에 공통 MOF RunId, Head Script, 좌표 CSV, Manifest를 같은 폴더에 묶는다.
+        cancellationToken.ThrowIfCancellationRequested();
+        var createdAt = DateTimeOffset.Now;
+        var readyRunId = CMofReadiness.CreateRunId();
+        var activeHeads = SelectActiveHeads(processModel);
+        var checks = new List<CMofHeadCheck>();
         var targetDirectory = ResolveScriptBuildDirectory(subDirectoryName, createdAt, processModel.GlassId);
         var isBufferedRun = IsBufferedRunDirectory(subDirectoryName);
         var laserEnabled = IsMofLaserEnabled(processModel);
@@ -102,12 +124,16 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             var headLines = BuildHeadLines(processModel, head, createdAt, isBufferedRun, readyRunId, laserEnabled, out var suppressed);
             if (suppressed.Count > 0) suppressedByHead.Add(head.HeadNo, suppressed);
             if (!ReadBool(processModel.Parameters, false, Automation1SimulatorUseKey))
-                CheckMofTiming(headLines, processModel.Parameters, head.HeadNo, cancellationToken);
+                checks.Add(CheckMofTiming(headLines, processModel.Parameters, head.HeadNo, cancellationToken, head.Shots));
+            // Keep checking subsequent heads so the operator has the complete set of corrections.
+            // No manifest is published and an incomplete set is never eligible for Process-only.
+            if (checks.Count != 0 && checks.Any(check => check.Failed)) continue;
             var headFilePath = Path.Combine(targetDirectory, head.ScriptFileName);
             System.IO.File.WriteAllLines(headFilePath, headLines, Encoding.UTF8);
             headScripts.Add(new ST_HEAD_SCRIPT_RESULT(head.HeadNo, head.AutomationNo, head.TaskNo, head.ScriptFileName, headFilePath, head.Shots.Count, headLines.Count, createdAt));
         }
 
+        new CMofPreflight(checks).RequireValid();
         var shotCoordinateCsvLines = BuildShotCoordinateCsvLines(processModel, createdAt, activeHeads);
         var shotCoordinateCsvPath = Path.Combine(targetDirectory, ProcessShotCoordinateCsvFileName);
         cancellationToken.ThrowIfCancellationRequested();
@@ -154,6 +180,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         var common = CReviewOffsetData.Snapshot(processModel.Parameters);
         var simulatorMode = ReadBool(common, false, Automation1SimulatorUseKey);
         long? readyRunId = null;
+        var checks = new List<CMofHeadCheck>();
         for (var i = 0; i < lines.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -183,7 +210,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             if (!simulatorMode)
             {
                 ValidateSavedEncoderWait(script, common, headNo, cancellationToken);
-                CheckMofTiming(script, common, headNo, cancellationToken);
+                checks.Add(CheckMofTiming(script, common, headNo, cancellationToken));
             }
             foreach (var line in script.Take(16))
             {
@@ -195,9 +222,10 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             readyRunId = headRunId;
             var suppressed = i + 1 < lines.Length && lines[i + 1].StartsWith(SuppressedShotLines, StringComparison.Ordinal)
                 ? lines[++i][SuppressedShotLines.Length..] : "";
-            var replayPath = PrepareMofReplay(filePath, script, laserEnabled, suppressed, newline, reader.CurrentEncoding, cancellationToken);
+            var replayPath = checks.Any(check => check.Failed) ? filePath : PrepareMofReplay(filePath, script, laserEnabled, suppressed, newline, reader.CurrentEncoding, cancellationToken);
             heads.Add(new(headNo, controller, task, fileName, replayPath, shots, lineCount, createdAt));
         }
+        new CMofPreflight(checks).RequireValid();
         var expectedHeads = processModel.HeadPlans.Where(head => ReadBool(processModel.Parameters, true, CreateHeadKeys(head.HeadNo, "USE")) && head.Shots.Count > 0).Select(head => head.HeadNo).Order().ToArray();
         if (heads.Count != int.Parse(Header("HeadScriptCount"), CultureInfo.InvariantCulture) || heads.Count == 0
             || !heads.Select(head => head.HeadNo).Order().SequenceEqual(expectedHeads)
@@ -1061,8 +1089,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
 
     private static string EncoderFeedbackHeader(bool flip) => $"// EncoderFeedbackFlip={(flip ? "ON" : "OFF")}";
 
-    private static void CheckMofTiming(IReadOnlyList<string> script, IReadOnlyDictionary<string, string> common,
-        int headNo, CancellationToken token)
+    private static CMofHeadCheck CheckMofTiming(IReadOnlyList<string> script, IReadOnlyDictionary<string, string> common,
+        int headNo, CancellationToken token, IReadOnlyList<ST_HEAD_SHOT_POINT>? shots = null)
     {
         var speed = ReadDouble(common, double.NaN, "STAGE_SPEED");
         var height = ReadDouble(common, 0, CreateHeadKeys(headNo, "SCAN_FIELD_HEIGHT_Y"));
@@ -1070,7 +1098,9 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         var scale = ReadDouble(common, 16000, CreateEncoderScaleKeys(headNo));
         var width = ReadDouble(common, 110, CreateHeadKeys(headNo, "SCAN_FIELD_WIDTH_X", "HEAD_FIELD_WIDTH_X"));
         var xyFlip = CScannerAxisTransform.Read(common, headNo).XyFlip;
-        CMofTrackingBudget.Check(script, headNo, speed, height, width, xyFlip, axis, Format(scale), token);
+        var check = CMofTrackingBudget.Check(script, headNo, speed, height, width, xyFlip, axis, Format(scale), token);
+        if (check.FieldFailure is null || shots is null) return check;
+        return check with { ShotDetail = CMofFieldDiagnostic.Describe(shots, common, headNo, width / 2) };
     }
 
     private static void ValidateSavedEncoderWait(string[] script, IReadOnlyDictionary<string, string> common,

@@ -1616,6 +1616,10 @@
             return (value ?? "").Trim().Replace("-", "_", StringComparison.Ordinal).Replace(".", "_", StringComparison.Ordinal).ToUpperInvariant();
         }
 
+        // Pure preview: never touches a station instance, the active RunId or controller state.
+        public static ST_PROCESS_MODEL PreviewAutoMof(string recipeId, IReadOnlyDictionary<string, string> parameters)
+            => BuildProcessModel("PREVIEW", recipeId, "", "", parameters) with { IsAutoRun = true };
+
         private static ST_PROCESS_MODEL BuildProcessModel(string processId, string recipeId, string glassId, string lotId, IReadOnlyDictionary<string, string> sourceParameters)
             => BuildProcessModelForHeads(processId, recipeId, glassId, lotId, sourceParameters, null);
 

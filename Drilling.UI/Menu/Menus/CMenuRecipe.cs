@@ -12,6 +12,7 @@
     using Drilling.Common.InterLock;
     using Drilling.Common.Station;
     using Drilling.Common.Recipe;
+    using Drilling.File.Script;
     using Drilling.Common.Review;
     using Drilling.Common.Correction;
     using System.Windows.Media;
@@ -219,6 +220,7 @@
             }
 
             SaveCommand = new CButtonCommand(SaveCallback, _ => CanEditViewRecipe());
+            MofCheckCommand = new CButtonCommand(async _ => await CheckMof(), _ => !_checkingMof && CanEditViewRecipe());
             async void DeleteCallback(object? arg0)
             {
                 await Delete();
@@ -572,6 +574,9 @@
         public CButtonCommand CreateCommand { get; }
         public CButtonCommand ModifyCommand { get; }
         public CButtonCommand SaveCommand { get; }
+        public CButtonCommand MofCheckCommand { get; }
+        private bool _checkingMof;
+        public string MofCheckLabel => _checkingMof ? "검사 중…" : "MOF CHECK";
         public CButtonCommand DeleteCommand { get; }
 
         public override async Task<CScreenViewModel> Build(CancellationToken cancellationToken = default)
@@ -1128,6 +1133,74 @@
             return value.ToString("0.######", CultureInfo.InvariantCulture);
         }
 
+        private async Task CheckMof()
+        {
+            if (_checkingMof || !CanEditViewRecipe()) return;
+            var file = SelectedRecipeFile;
+            var epoch = Volatile.Read(ref _previewBuildEpoch);
+            var id = GetRecipeIdFromParameter(file);
+            try
+            {
+                _checkingMof = true;
+                MofCheckCommand.NotifyCanExecuteChanged();
+                OnPropertyChanged(nameof(MofCheckLabel));
+                var draft = BuildRecipeParameters(id);
+                var revision = _savedReviewOffsetPreview?.RevisionIdentity;
+                var result = await Task.Run(async () =>
+                {
+                    // Keep hidden recipe parameters and overlay only the rows edited in this view.
+                    var recipes = await _recipeManager.LoadRecipes().ConfigureAwait(false);
+                    var saved = recipes.SingleOrDefault(r => r.Id.Equals(id, StringComparison.OrdinalIgnoreCase))
+                        ?? throw new InvalidOperationException($"레시피를 찾을 수 없습니다. {id}");
+                    var data = CRootView.CreateProcessParameters(saved, "", "", 0, 0);
+                    foreach (var row in draft)
+                        if (!string.IsNullOrWhiteSpace(row.Key)) data[row.Key] = row.Value;
+                    var settings = _settingManager.LoadSection(EN_SETTING_TAB.Option)
+                        .Concat(_settingManager.LoadSection(EN_SETTING_TAB.Motor));
+                    foreach (var setting in settings)
+                        if (!string.IsNullOrWhiteSpace(setting.Key)) data[setting.Key] = setting.Value;
+                    data["SHIFT_OFFSET_X"] = data["SHIFT_OFFSET_Y"] = "0";
+                    var offsets = _reviewOffsetFile is null ? null : await _reviewOffsetFile.LoadLatest(id).ConfigureAwait(false);
+                    if (offsets is null) CReviewOffsetData.RemoveFromParameters(data);
+                    var parameters = offsets is null ? data : CReviewOffsetData.WithOffsets(data, offsets);
+                    var model = CStationProcess.PreviewAutoMof(id, parameters);
+                    var buffered = data.GetValueOrDefault("SCRIPT_BUFFERED_RUN_USE")?.Trim().ToUpperInvariant()
+                        is "1" or "Y" or "YES" or "TRUE" or "ON" or "USE";
+                    return CAutomation1ScriptFile.PreviewMof(model, buffered, CancellationToken.None);
+                });
+                if (!ReferenceEquals(_editScreenProvider(), this)) return;
+                if (epoch != Volatile.Read(ref _previewBuildEpoch) || file != SelectedRecipeFile || !CanEditViewRecipe()
+                    || revision != _savedReviewOffsetPreview?.RevisionIdentity
+                    || !draft.Select(p => (p.Key, p.Value)).SequenceEqual(BuildRecipeParameters(id).Select(p => (p.Key, p.Value))))
+                {
+                    _setStatusMessage("검사 중 레시피 또는 보정값이 변경되었습니다. MOF CHECK를 다시 실행하세요.");
+                    return;
+                }
+                var title = $"MOF CHECK · {id} · AUTO 기준";
+                var message = $"{result.Summary}\n편집 중인 값과 저장된 Review 보정 기준 · Shift 0 · {result.Heads.Count} Head\n";
+                if (result.Failed)
+                {
+                    var rows = result.Heads.Where(h => h.Failed).Select(h =>
+                        (h.TimingLimit.HasValue ? $"H{h.Head:00}   시간 기준 상한 {h.TimingLimit:0.###} mm/s" : "")
+                        + (h.FieldFailure is null ? "" : (h.TimingLimit.HasValue ? "\n" : "")
+                            + (h.ShotDetail.Length > 0 ? h.ShotDetail : h.FieldFailure)));
+                    CRecipeConfirmDialog.ShowWarning(title, message + "\n" + string.Join("\n\n", rows) + "\n\n" + result.ActionText);
+                }
+                else CRecipeConfirmDialog.ShowCompletion(title, message + "\n검사만 완료했습니다. 저장과 장비 동작은 수행하지 않았습니다.");
+            }
+            catch (Exception ex)
+            {
+                if (ReferenceEquals(_editScreenProvider(), this) && file == SelectedRecipeFile && epoch == Volatile.Read(ref _previewBuildEpoch))
+                    CRecipeConfirmDialog.ShowWarning("MOF CHECK", ex.Message);
+            }
+            finally
+            {
+                _checkingMof = false;
+                MofCheckCommand.NotifyCanExecuteChanged();
+                OnPropertyChanged(nameof(MofCheckLabel));
+            }
+        }
+
         private async Task Save(Func<string, string, bool>? confirm = null, Action<string, string>? warn = null, Action<string, string>? completed = null)
         {
             confirm ??= (title, message) => CRecipeConfirmDialog.ShowConfirmation(title, message);
@@ -1390,6 +1463,7 @@
         {
             SelectCommand.NotifyCanExecuteChanged();
             SaveCommand.NotifyCanExecuteChanged();
+            MofCheckCommand.NotifyCanExecuteChanged();
             ModifyCommand.NotifyCanExecuteChanged();
             DeleteCommand.NotifyCanExecuteChanged();
         }

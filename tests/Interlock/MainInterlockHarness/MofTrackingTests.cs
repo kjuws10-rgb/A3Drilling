@@ -1,4 +1,7 @@
 using System.IO;
+using Drilling.Common.Alarm;
+using Drilling.Common.Automation;
+using Drilling.File.JHMI;
 using Drilling.Common.Managers;
 using Drilling.Common.Station;
 using Drilling.Common.Recipe;
@@ -11,6 +14,7 @@ internal static class MofTrackingTests
         var root = Directory.CreateTempSubdirectory("mof-tracking-");
         try
         {
+            CheckMultiHead(root);
             foreach (var automatic in new[] { true, false })
             foreach (var buffered in new[] { false, true })
             {
@@ -123,6 +127,72 @@ internal static class MofTrackingTests
             }
         }
         finally { root.Delete(recursive: true); }
+    }
+
+    private static void CheckMultiHead(DirectoryInfo root)
+    {
+        var seed = MofAuxTests.Model();
+        var head = seed.HeadPlans.Single();
+        var point = head.Shots[0] with { ScannerGx = 0, ScannerGy = 30 };
+        var point2 = point with { HeadNo = 2, CellNo = 8, CellShotNo = 6, ScannerGx = 55.042,
+            ReviewOffsetX = 0.042, FinalScannerOffsetX = 0.042 };
+        var point3 = point with { HeadNo = 3 };
+        var seed3 = seed with
+        {
+            Parameters = new Dictionary<string, string>(seed.Parameters)
+            {
+                ["HEAD_COUNT"] = "3", ["H02_USE"] = "ON", ["H03_USE"] = "ON",
+                ["H02_SCAN_FIELD_HEIGHT_Y"] = "55", ["H02_SCAN_FIELD_WIDTH_X"] = "110",
+                ["H01_SCAN_FIELD_HEIGHT_Y"] = "0.30", ["H03_SCAN_FIELD_HEIGHT_Y"] = "0.25",
+                ["H02_ENCODER_SCALE"] = "1000", ["H03_ENCODER_SCALE"] = "1000",
+                ["H02_X_AXIS"] = "GX2", ["H02_Y_AXIS"] = "GY2", ["H03_X_AXIS"] = "GX3", ["H03_Y_AXIS"] = "GY3",
+            },
+            HeadPlans = [
+                head with { Shots = [point, point with { SequenceNo = 2 }] },
+                head with { HeadNo = 2, TaskNo = 2, ScriptFileName = "H02.ascript", Shots = [point2] },
+                head with { HeadNo = 3, TaskNo = 3, ScriptFileName = "H03.ascript", Shots = [point3, point3 with { SequenceNo = 2 }] }
+            ]
+        };
+        var check = CAutomation1ScriptFile.PreviewMof(seed3, true, default);
+        Require(check.Heads.Count == 3 && check.Bottleneck?.Head == 3 && check.Field?.Head == 2, "separate head limits");
+        Require(check.Field!.ShotDetail.Contains("Cell 8 Shot 6") && check.Field.ShotDetail.Contains("Review +0.042")
+            && check.Summary.Contains("42 µm"), "shot diagnostics");
+        var bound = check.Bottleneck!.TimingLimit!.Value;
+        Require(bound > 0 && bound < 100 && seed3.Parameters["STAGE_SPEED"] == "100", "speed must be read-only");
+        CMofPreflight At(double v) => CAutomation1ScriptFile.PreviewMof(
+            Set(seed3, "STAGE_SPEED", v.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture)), true, default);
+        Require(At(bound).Bottleneck == null && At(bound).Field != null && At(bound + 0.001).Bottleneck != null,
+            "delays after the first wait must not be absorbed by the gap");
+        Require(!root.EnumerateFileSystemInfos().Any(), "unexpected preview file");
+        var files = new CAutomation1ScriptFile(root.FullName);
+        var list = new CAlarmListFile(root.FullName);
+        File.WriteAllText(list.FilePath, "CODE,GROUP,ID,LEVEL,CAUSE,SOLUTION,CIM_ADRESS\n" +
+            "1206,DOREADY,SEQ_DOREADY_DOREADY_SCRIPT_BUILD_UPLOAD_NG,HEAVY,upload failure,original,\n");
+        var alarms = new CAlarmManager();
+        alarms.InitializeDefinitions(list);
+        try { files.Build(seed3, "BufferedRun"); throw new Exception("unsafe build succeeded"); }
+        catch (CMofPreflightException error)
+        {
+            Require(error.Message.Contains("H01") && error.Message.Contains("H02") && error.Message.Contains("H03"),
+                "build did not include every head");
+            alarms.SetSequenceFailure(CSequenceFailureException.Action(CSequenceActionIds.BuildUploadScript, error));
+            var alarm = alarms.CurAlarm.Single();
+            Require(alarm.Code == 1206 && alarm.Message.Contains("H03") && alarm.Message.Contains("H02")
+                && alarm.RecoveryAction.Contains("DoReady"), "wrong operator alarm");
+        }
+        var unchanged = new CAlarmManager();
+        unchanged.InitializeDefinitions(list);
+        unchanged.SetSequenceFailure(CSequenceFailureException.Action(CSequenceActionIds.BuildUploadScript, new IOException("disk")));
+        Require(unchanged.CurAlarm.Single().Message == "upload failure", "generic failure overwritten");
+        Require(!root.EnumerateFiles("PROCESS.txt", SearchOption.AllDirectories).Any(), "published rejected build");
+        ExpectInvalidReplay();
+        void ExpectInvalidReplay()
+        {
+            try { files.LoadLatest(seed3, "BufferedRun"); }
+            catch (InvalidDataException e) when (e.Message.Contains("DoReady")) { return; }
+            throw new Exception("invalid replay accepted");
+        }
+        Console.WriteLine("PASS 3 heads, limiting speed, independent field error, zero writes, alarm 1206 and invalid replay");
     }
 
     private static ST_PROCESS_MODEL Set(ST_PROCESS_MODEL model, string key, string value) =>

@@ -1877,7 +1877,7 @@ namespace Drilling.UI
             return recipes.FirstOrDefault(MatchesItem2) ?? recipes[0];
         }
 
-        private static Dictionary<string, string> CreateProcessParameters(ST_RECIPE_DEFINITION? recipe, string glassId, string lotId, double shiftOffsetX, double shiftOffsetY)
+        internal static Dictionary<string, string> CreateProcessParameters(ST_RECIPE_DEFINITION? recipe, string glassId, string lotId, double shiftOffsetX, double shiftOffsetY)
         {
             var parameters = new Dictionary<string, string>(recipe?.Parameters.Count ?? 0, StringComparer.OrdinalIgnoreCase);
             if (recipe != null)

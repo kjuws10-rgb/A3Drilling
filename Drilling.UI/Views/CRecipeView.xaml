@@ -535,10 +535,17 @@
                         </RowDefinition>
                     </Grid.RowDefinitions>
 
-                    <TextBlock Grid.Row="0"
-                               Text="Recipe Managed Items"
-                               Style="{StaticResource PanelTitle}"
-                               FontSize="20" />
+                    <DockPanel Grid.Row="0">
+                        <Button DockPanel.Dock="Right" Width="144" Height="32"
+                                Style="{StaticResource RecipeActionButton}"
+                                Background="{DynamicResource ButtonPrimaryBrush}"
+                                BorderBrush="{DynamicResource ButtonPrimaryBorderBrush}"
+                                Content="{Binding CurrentScreen.Recipe.MofCheckLabel}"
+                                ToolTip="AUTO 기준으로 전 헤드의 추종 시간과 보정 후 좌표를 검사합니다. 저장이나 장비 동작은 하지 않습니다."
+                                menu:CButtonCommandBehavior.Command="{Binding CurrentScreen.Recipe.MofCheckCommand}" />
+                        <TextBlock Text="Recipe Managed Items" Style="{StaticResource PanelTitle}"
+                                   FontSize="20" VerticalAlignment="Center" />
+                    </DockPanel>
 
                     <Border Grid.Row="1"
                             Margin="0,12,0,10"
