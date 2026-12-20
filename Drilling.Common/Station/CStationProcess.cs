@@ -3569,8 +3569,7 @@
                 await _manualMofActions.RunAsync("ZERO", async () =>
                 {
                     CheckManualMofInterlocks(model, heads, token);
-                    var targets = model.HeadPlans.Select(head => new ST_MOF_ZERO_TARGET(head.AutomationNo, head.TaskNo, ReadTextAny(model.Parameters, ReadTextAny(model.Parameters, "GX", CreateHeadKeys(head.HeadNo, "X_AXIS")), CreateHeadKeys(head.HeadNo, "ENCODER_AXIS"))));
-                    await _automationManager.ZeroMofFeedbackIfNeeded(targets, token).ConfigureAwait(false);
+                    await ResetProcessMofFeedback(model, token).ConfigureAwait(false);
                 }).ConfigureAwait(false);
                 await _manualMofActions.RunAsync("RUN", () => RunStageTasks(token)).ConfigureAwait(false);
                 await _manualMofActions.RunAsync("SCAN", async () =>
@@ -4107,14 +4106,7 @@
                 // DoReady uploads only. MOF zero and Task RUN execute after DoReady signal reset,
                 // in Process preparation, once Stage Ready position and Busy OFF are verified.
                 }, token), 
-                    token =>
-                {
-                    var model = GetProcessModel();
-                    var targets = model.HeadPlans.Select(head => new ST_MOF_ZERO_TARGET(head.AutomationNo, head.TaskNo, ReadTextAny(model.Parameters, ReadTextAny(model.Parameters, "GX", CreateHeadKeys(head.HeadNo, "X_AXIS")), CreateHeadKeys(head.HeadNo, "ENCODER_AXIS"))));
-                    var frozen = targets.ToArray();
-                    AddProcessLog("INFO", "MOF_ZERO", $"Auxiliary zero check requested. Targets={string.Join(";", frozen.Select(target => target.ToString()))}");
-                    return _automationManager.ZeroMofFeedbackIfNeeded(frozen, token);
-                }, 
+                    token => ResetProcessMofFeedback(GetProcessModel(), token),
                     RunStageTasks, 
                     review, tpm,
                     token => Task.Run(() =>
@@ -4129,6 +4121,34 @@
                     distortion
                 );
             }
+        }
+
+        // Resolve the same heads as Task RUN, including Process-only and chess-filtered scripts.
+        internal static ST_MOF_ZERO_TARGET[] ProcessMofTargets(ST_PROCESS_MODEL model, ST_SCRIPT_BUILD_RESULT? script)
+        {
+            if (script == null) throw new InvalidOperationException("MOF 준비 스크립트가 없습니다.");
+            var heads = script.HeadScripts.Where(h => h.TotalShots > 0).ToArray();
+            if (heads.Length == 0 || heads.DistinctBy(h => h.HeadNo).Count() != heads.Length ||
+                heads.DistinctBy(h => (h.AutomationNo, h.TaskNo)).Count() != heads.Length)
+                throw new InvalidOperationException("MOF 가공 Head 또는 Task 배정이 비어 있거나 중복되었습니다.");
+            return heads.Select(head =>
+            {
+                var plan = model.HeadPlans.SingleOrDefault(h => h.HeadNo == head.HeadNo);
+                if (plan == null || plan.AutomationNo != head.AutomationNo || plan.TaskNo != head.TaskNo)
+                    throw new InvalidOperationException($"H{head.HeadNo:00} 스크립트와 현재 Controller/Task 설정이 다릅니다.");
+                var x = ReadTextAny(model.Parameters, "GX", CreateHeadKeys(head.HeadNo, "X_AXIS"));
+                var axis = ReadTextAny(model.Parameters, x, CreateHeadKeys(head.HeadNo, "ENCODER_AXIS"));
+                return new ST_MOF_ZERO_TARGET(head.AutomationNo, head.TaskNo, axis);
+            }).ToArray();
+        }
+
+        private async Task ResetProcessMofFeedback(ST_PROCESS_MODEL model, CancellationToken token)
+        {
+            var targets = ProcessMofTargets(model, _lastScript);
+            var watch = Stopwatch.StartNew();
+            await _automationManager.ZeroProcessMofFeedback(targets, token).ConfigureAwait(false);
+            AddProcessLog("INFO", "MOF_ZERO", $"초기화 및 0 확인 완료 · {watch.ElapsedMilliseconds} ms · " +
+                string.Join(", ", targets.Select(t => $"A{t.Controller}/T{t.Task} {t.Axis}")));
         }
 
         private async Task RunStageTasks(CancellationToken token)
@@ -5523,11 +5543,11 @@
                 {
                     using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
                     limit.CancelAfter(deadline);
-                    var distortionSaved = false;
+                    var actionCompleted = false;
                     try
                     {
                         await action(limit.Token).ConfigureAwait(false);
-                        distortionSaved = id == CSequenceActionIds.DistortionSave;
+                        actionCompleted = true;
                         limit.Token.ThrowIfCancellationRequested();
                         await ReadCurrentSignals(limit.Token).ConfigureAwait(false);
                     }
@@ -5537,12 +5557,19 @@
                             throw CSequenceFailureException.Signal(wait.Scenario, wait.Signal, true, error);
                         if (id == CSequenceActionIds.DistortionSave)
                         {
-                            var phase = distortionSaved ? "보정 저장 완료 후 Stage 신호 재확인 중" : "보정 저장 중";
+                            var phase = actionCompleted ? "보정 저장 완료 후 Stage 신호 재확인 중" : "보정 저장 중";
                             throw new TimeoutException($"{phase} 7단계 제한시간 {deadline.TotalSeconds:0.###}초 초과", error);
                         }
+                        if (id == CSequenceActionIds.ProcessMofZero && actionCompleted)
+                            throw new TimeoutException("MOF 초기화 완료 후 Stage 신호 재확인 시간 초과", error);
                         throw new TimeoutException($"Sequence action timed out: {id}.");
                     }
-                    catch (Exception error) when (distortionSaved && !token.IsCancellationRequested)
+                    catch (Exception error) when (actionCompleted && id == CSequenceActionIds.ProcessMofZero &&
+                        !token.IsCancellationRequested && error is not CSequenceFailureException)
+                    {
+                        throw new InvalidOperationException("MOF 초기화 완료 후 Stage 신호 재확인 실패. MELSEC 상태를 확인하세요.", error);
+                    }
+                    catch (Exception error) when (actionCompleted && id == CSequenceActionIds.DistortionSave && !token.IsCancellationRequested)
                     {
                         throw new InvalidOperationException("보정 저장 완료 후 Stage 신호 재확인 실패. MELSEC 통신 상태를 확인하세요.", error);
                     }
@@ -5771,8 +5798,9 @@
                 await Action(CSequenceActionIds.ProcessZeroPrepare, zeroLine.Prepare, token).ConfigureAwait(false);
             }
 
-            Set("PROCESS_MOF_ZERO", "Checking auxiliary feedback and zeroing only nonzero axes.");
+            Set("PROCESS_MOF_ZERO", "Resetting active MOF auxiliary counters immediately and verifying zero.");
             await Action(CSequenceActionIds.ProcessMofZero, zero, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
             // Register ownership before issuing RUN: an accepted command can lose its acknowledgement.
             _tasksIssued = true;
             Set("PROCESS_TASK_RUN", "Initializing MOF and verifying every participating Task is waiting for encoder motion.");

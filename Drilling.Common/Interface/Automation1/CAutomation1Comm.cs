@@ -713,6 +713,25 @@
             if (fields.Length < 3 || string.IsNullOrWhiteSpace(fields[2]))
                 throw new InvalidOperationException("Auxiliary feedback command requires an axis.");
             var axis = fields[2];
+            if (fields[1] == "READ_AUX_GROUP")
+            {
+                // One post-reset status acquisition per controller, with named results in request order.
+                var configuration = new StatusItemConfiguration();
+                foreach (var name in fields.Skip(2))
+                    configuration.Axis.Add(AxisStatusItem.AuxiliaryFeedback, name);
+                var results = controller.Runtime.Status.GetStatusItems(configuration);
+                var items = new string[fields.Length - 2];
+                for (int i = 2; i < fields.Length; i++)
+                {
+                    var name = fields[i];
+                    var raw = GetAxisStatusValue(results, AxisStatusItem.AuxiliaryFeedback, new CAutoAxis(name, null))
+                        ?? throw new InvalidOperationException($"Missing auxiliary feedback for {name}.");
+                    var count = Convert.ToDouble(raw, CultureInfo.InvariantCulture);
+                    items[i - 2] = name + "=" + count.ToString("R", CultureInfo.InvariantCulture);
+                }
+                return "OK:AUX_GROUP:" + string.Join("|", items);
+            }
+
             if (fields[1] == "READ_AUX")
             {
                 var configuration = new StatusItemConfiguration();

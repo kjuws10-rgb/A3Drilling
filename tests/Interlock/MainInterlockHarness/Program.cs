@@ -7,6 +7,11 @@ static class Program
 {
     static async Task Main(string[] args)
     {
+        if (args is ["--mof-zero"])
+        {
+            await MofZeroTests.Run();
+            return;
+        }
         if (args is ["--distortion-save"])
         {
             await DistortionSaveTests.Run();

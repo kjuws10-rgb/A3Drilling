@@ -354,7 +354,7 @@
         public ST_AUTOMATION_STATUS_SNAPSHOT<ST_AUXILIARY_FEEDBACK> GetAuxiliaryFeedback(string axis, int controller) => Get<ST_AUXILIARY_FEEDBACK>(AuxiliaryKey(axis, controller), controller, token => _automation.ReadAuxiliaryFeedback(axis, controller, token).GetAwaiter().GetResult());
         internal void InvalidateAuxiliaryFeedback(string axis, int controller)
         {
-            GetAuxiliaryFeedback(axis, controller);
+            // Invalidate existing UI subscriptions without creating a new poll for a Process-only axis.
             InvalidateEntry(AuxiliaryKey(axis, controller));
         }
 

@@ -812,7 +812,7 @@
             return char.IsAsciiLetter(value[0]) && value.All(MatchesItem);
         }
 
-        private static bool IsAxisNameOnlyIdentifier(string value)
+        internal static bool IsAxisNameOnlyIdentifier(string value)
         {
             if (value.Length == 0 || char.IsAsciiDigit(value[0]))
             {
@@ -1151,7 +1151,8 @@
             if (!IsSimul(controller))
             {
                 var response = await ExecuteRaw($"AUTOMATION1:FEEDBACK|ZERO_AUX|{axis}|{task}", controller, token).ConfigureAwait(false);
-                EnsureAutomationResponseSucceeded(response, $"Auxiliary encoder zero failed: {axis}.");
+                if (!string.Equals(response, "OK:AUX_ZERO", StringComparison.Ordinal))
+                    throw new InvalidOperationException($"AUX 초기화 응답 오류 {axis} · {FormatAutomationResponse(response)}");
             }
 
             StatusSnapshots.InvalidateAuxiliaryFeedback(axis, controller);
