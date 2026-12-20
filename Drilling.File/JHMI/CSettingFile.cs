@@ -218,7 +218,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             return !string.IsNullOrWhiteSpace(item.Tab) && !string.IsNullOrWhiteSpace(item.Name);
         }
 
-        var formItems = CCsvParser.Read(GetFormPath()).Select(BuildSetting).Where(ShouldIncludeItem).ToArray();
+        var formItems = ReadSettingRows(GetFormPath(), isForm: true).Select(BuildSetting).Where(ShouldIncludeItem).ToArray();
         return AppendBuiltInFormItems(formItems);
     }
 
@@ -244,7 +244,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             .Concat(CreateAlignFormItems(legacyTolerance))
             .Concat(CreateOffsetScaleFormItems())
             .Concat(CreateReviewLevelFormItems())
-            .Concat(CreateDistortionRunOptionFormItems())
+            .Concat(CDistortionIndex.GateToRear.Select(index => DistortionForm(index, motor: false)))
             .Concat(CreateTiltFormItems())
             .Append(new ST_SETTING_FORM_ITEM(
                 "OPTION", "TEST", CSettingManager.AutoRunMofLaserKey, "AutoRun Mof Laser ON OFF", EN_RECIPE_DATA_TYPE.Bool, "", true, true,
@@ -291,12 +291,18 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
         }
     }
 
-    private static IEnumerable<ST_SETTING_FORM_ITEM> CreateDistortionRunOptionFormItems()
+    private static ST_SETTING_FORM_ITEM DistortionForm(int index, bool motor)
     {
-        var keys = new[] { CRunOptionSettings.DistortionGroup0, CRunOptionSettings.DistortionGroup1, CRunOptionSettings.DistortionGroup2 };
-        for (var index = 0; index < keys.Length; index++)
-            yield return new("OPTION", "RUNOPTION", keys[index], $"Distortion Key Group {index}", EN_RECIPE_DATA_TYPE.Bool, "", true, true,
-                "0", 0, 1, $"0=미선택; 1=선택; Group {index}는 독립 선택; Main Run Option 변경 시 즉시 저장; Stage Y 측정 위치는 Motor-ALIGN의 DK{index}_STAGE_Y_POSITION", 45 + index);
+        var slot = CDistortionIndex.Slot(index);
+        var first = CDistortionIndex.FirstKey(index);
+        var label = $"Index {index} (DK{first}/DK{first + 1}) · Gate→Rear 3→2→1";
+        var position = CDistortionIndex.MotorKey(index);
+        return motor
+            ? new("MOTOR", "ALIGN", position, $"Index {index} Stage Y Position", EN_RECIPE_DATA_TYPE.Double, "mm", true, true,
+                (2000 - slot * 500).ToString(CultureInfo.InvariantCulture), -10000, 10000,
+                $"{label} · AK2/AK4 촬영 위치가 Stage Y=0입니다. 설계 Y=Glass Height-AK Margin Y-Stage Y", 44 + slot)
+            : new("OPTION", "RUNOPTION", CDistortionIndex.UseKey(index), $"Distortion Index {index}", EN_RECIPE_DATA_TYPE.Bool, "", true, true,
+                "0", 0, 1, $"{label} · 0=미선택, 1=선택. Stage Y 위치는 MOTOR > ALIGN의 {position}에서 설정합니다.", 45 + slot);
     }
 
     private static IEnumerable<ST_SETTING_FORM_ITEM> CreateOffsetScaleFormItems()
@@ -362,10 +368,8 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
         for (var camera = 1; camera <= 4; camera++)
             yield return new("OPTION", "ALIGN", ST_WAPAGE_SELECTION.CameraKey(camera), $"Wapage CAM{camera} Use",
                 EN_RECIPE_DATA_TYPE.Bool, "", false, true, "ON", 0, 1, $"Wapage CAM{camera} 측정 선택", 44 + camera);
-        for (var index = 0; index < 3; index++)
-            yield return new("MOTOR", "ALIGN", $"DK{index}_STAGE_Y_POSITION", $"DK{index} Stage Y Position",
-                EN_RECIPE_DATA_TYPE.Double, "mm", true, true, (2000 - index * 500).ToString(CultureInfo.InvariantCulture), -10000, 10000,
-                $"Distortion Group {index}(DK{index * 2 + 1}/DK{index * 2 + 2})의 실제 Stage Y 측정 위치; AK2/AK4 촬영 Stage Y=0; +방향으로 Group2→1→0→AK1/AK3; 보간 설계 Y=Glass Height-AK Margin Y-본 값", 44 + index);
+        foreach (var index in CDistortionIndex.GateToRear)
+            yield return DistortionForm(index, motor: true);
     }
 
     private static IEnumerable<ST_SETTING_FORM_ITEM> CreateScannerFormItems()
@@ -442,7 +446,39 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             return CCsvParser.Get(group.Last(), "VALUE");
         }
 
-        return CCsvParser.Read(GetValuePath()).Where(HasSettingValueKey).GroupBy(SelectGroupKey, StringComparer.OrdinalIgnoreCase).ToDictionary(SelectKey, SelectValue, StringComparer.OrdinalIgnoreCase);
+        return ReadSettingRows(valuePath, isForm: false).Where(HasSettingValueKey).GroupBy(SelectGroupKey, StringComparer.OrdinalIgnoreCase).ToDictionary(SelectKey, SelectValue, StringComparer.OrdinalIgnoreCase);
+    }
+
+    // @파일 [Distortion] 구형 0·1·2와 신규 3·2·1은 1·2의 의미가 다르다.
+    // 양식/값 파일과 사용 여부/위치 세트를 각각 판별한다. 읽을 때는 원본을 쓰지 않는다.
+    private static IReadOnlyList<IReadOnlyDictionary<string, string>> ReadSettingRows(string path, bool isForm)
+    {
+        var rows = CCsvParser.Read(path).ToArray();
+        Normalize("OPTION", "RUNOPTION_DISTORTION_GROUP0_USE", CDistortionIndex.UseKey);
+        Normalize("MOTOR", "DK0_STAGE_Y_POSITION", CDistortionIndex.MotorKey);
+        return rows;
+
+        void Normalize(string tab, string legacyZero, Func<int, string> key)
+        {
+            var at = CDistortionIndexMigration.LegacyRows(rows,
+                row => NormalizeTab(CCsvParser.Get(row, "TAB")) == tab ? CCsvParser.Get(row, "NAME").Trim() : null,
+                legacyZero, key, path);
+            if (at is null) return;
+
+            // Rename by original row, not by sequential key replacement (1 and 2 exchange places).
+            for (int slot = 0; slot < 3; slot++)
+            {
+                var index = CDistortionIndex.FromSlot(slot);
+                var migrated = new Dictionary<string, string>(rows[at[slot]], StringComparer.OrdinalIgnoreCase) { ["NAME"] = key(index) };
+                if (isForm)
+                {
+                    var item = DistortionForm(index, motor: tab == "MOTOR");
+                    migrated["DISPLAY NAME"] = item.DisplayName;
+                    migrated["DESCRIPTION"] = item.Description;
+                }
+                rows[at[slot]] = migrated;
+            }
+        }
     }
 
     private static bool IsWapageFlag(string key) => key.ToUpperInvariant() is

@@ -4618,8 +4618,11 @@ namespace Drilling.UI.Menu.Menus
         public double PreviewHeight { get; }
         public IReadOnlyList<CAlignBaseEditKey> Keys { get; }
         public IReadOnlyList<CAlignBaseEditKey> AlignKeys => Keys.Where(key => key.Name.StartsWith("AK", StringComparison.Ordinal)).ToArray();
-        public IReadOnlyList<CAlignBaseEditPair> DistortionPairs => Enumerable.Range(0, 3)
-            .Select(index => new CAlignBaseEditPair(index, Keys.Single(key => key.Name == $"DK{index * 2 + 1}"), Keys.Single(key => key.Name == $"DK{index * 2 + 2}"))).ToArray();
+        public IReadOnlyList<CAlignBaseEditPair> DistortionPairs => CDistortionIndex.GateToRear.Select(index =>
+        {
+            var first = CDistortionIndex.FirstKey(index);
+            return new CAlignBaseEditPair(index, Keys.Single(key => key.Name == $"DK{first}"), Keys.Single(key => key.Name == $"DK{first + 1}"));
+        }).ToArray();
 
         public IReadOnlyDictionary<string, string> BuildValues()
         {
@@ -5265,8 +5268,13 @@ namespace Drilling.UI.Menu.Menus
         public event PropertyChangedEventHandler? PropertyChanged;
         public IReadOnlyList<ST_ALIGN_DISTORTION_KEY> Keys { get; private set; } = [];
         public IReadOnlyList<ST_ALIGN_DISTORTION_KEY> AlignKeys => Keys.Where(key => key.Name.StartsWith("AK", StringComparison.Ordinal)).ToArray();
-        public IReadOnlyList<ST_ALIGN_DISTORTION_PAIR> DistortionPairs => Keys.Count != 10 ? [] : Enumerable.Range(0, 3)
-            .Select(index => new ST_ALIGN_DISTORTION_PAIR(index, Keys.Single(key => key.Name == $"DK{index * 2 + 1}"), Keys.Single(key => key.Name == $"DK{index * 2 + 2}"), Keys.Single(key => key.Name == "AK2").GlassY - Keys.Single(key => key.Name == $"DK{index * 2 + 1}").GlassY)).ToArray();
+        public IReadOnlyList<ST_ALIGN_DISTORTION_PAIR> DistortionPairs => Keys.Count != 10 ? [] : CDistortionIndex.GateToRear.Select(index =>
+        {
+            var first = CDistortionIndex.FirstKey(index);
+            var left = Keys.Single(key => key.Name == $"DK{first}");
+            var right = Keys.Single(key => key.Name == $"DK{first + 1}");
+            return new ST_ALIGN_DISTORTION_PAIR(index, left, right, Keys.Single(key => key.Name == "AK2").GlassY - left.GlassY);
+        }).ToArray();
         public string Summary { get; private set; } = "Recipe not loaded";
         public string RecipeName { get; private set; } = "-";
         public string RecipeId { get; private set; } = "";
@@ -5431,9 +5439,9 @@ namespace Drilling.UI.Menu.Menus
                 }
                 else
                 {
-                    var pairIndex = (int.Parse(key.Name.AsSpan(2), CultureInfo.InvariantCulture) - 1) / 2;
+                    var slot = (int.Parse(key.Name.AsSpan(2), CultureInfo.InvariantCulture) - 1) / 2;
                     key.EditorLeft = 494;
-                    key.EditorTop = 80 + pairIndex * 225;
+                    key.EditorTop = 80 + slot * 225;
                 }
             }
 
@@ -5453,8 +5461,7 @@ namespace Drilling.UI.Menu.Menus
             // Pair identity is fixed, even when recipe Y values or their order change.
             if (DkSelections.Count == 3)
                 return;
-            DkSelections = Enumerable.Range(0, 3).Select(index => new CAlignDistortionDkSelection(
-                new[] { $"DK{index * 2 + 1}", $"DK{index * 2 + 2}" }, RefreshDkSelection)).ToArray();
+            DkSelections = CDistortionIndex.GateToRear.Select(index => new CAlignDistortionDkSelection(index, RefreshDkSelection)).ToArray();
         }
 
         private bool IsDkSelected(string name) => DkSelections.Any(group => group.IsSelected && group.KeyNames.Contains(name));
@@ -5558,6 +5565,7 @@ namespace Drilling.UI.Menu.Menus
             foreach (var x in new[] { left.MarkerX, right.MarkerX })
                 drawing.DrawLine(dashed, new Point(x, left.MarkerY), new Point(x, xY + 5));
             Label($"AK X {AkDistanceX:0.000} mm", centreX, xY);
+            string[] names = ["AK", .. CDistortionIndex.GateToRear.Select(i => $"I{i}"), "AK"];
             for (var index = 0; index < rows.Length - 1; index++)
             {
                 var first = rows[index]; var second = rows[index + 1];
@@ -5565,8 +5573,7 @@ namespace Drilling.UI.Menu.Menus
                 drawing.DrawLine(dashed, new Point(centreX, first.MarkerY), new Point(centreX, second.MarkerY));
                 drawing.DrawLine(dashed, new Point(centreX - 8, first.MarkerY), new Point(centreX + 8, first.MarkerY));
                 drawing.DrawLine(dashed, new Point(centreX - 8, second.MarkerY), new Point(centreX + 8, second.MarkerY));
-                var names = new[] { "AK–G0", "G0–G1", "G1–G2", "G2–AK" };
-                Label($"{names[index]}  {distance:0.000} mm", centreX, (first.MarkerY + second.MarkerY) / 2, distance > 0);
+                Label($"{names[index]}–{names[index + 1]}  {distance:0.000} mm", centreX, (first.MarkerY + second.MarkerY) / 2, distance > 0);
             }
         }
 
@@ -5701,11 +5708,12 @@ namespace Drilling.UI.Menu.Menus
 #endregion
     }
 
-    public sealed class CAlignDistortionDkSelection(IReadOnlyList<string> keyNames, Action selectionChanged, bool isSelected = false) : INotifyPropertyChanged
+    public sealed class CAlignDistortionDkSelection(int index, Action selectionChanged, bool isSelected = false) : INotifyPropertyChanged
     {
         private bool _isSelected = isSelected;
-        public IReadOnlyList<string> KeyNames { get; } = keyNames;
-        public string Name => $"Group {(int.Parse(KeyNames[0].AsSpan(2), CultureInfo.InvariantCulture) - 1) / 2} · {KeyNames[0]}/{KeyNames[1][2..]}";
+        public int Index { get; } = index;
+        public IReadOnlyList<string> KeyNames { get; } = [$"DK{CDistortionIndex.FirstKey(index)}", $"DK{CDistortionIndex.FirstKey(index) + 1}"];
+        public string Name => $"Index {Index} · {KeyNames[0]}/{KeyNames[1][2..]}";
 
         public event PropertyChangedEventHandler? PropertyChanged;
         public bool IsSelected
@@ -5724,7 +5732,7 @@ namespace Drilling.UI.Menu.Menus
 
     public sealed record CAlignBaseEditPair(int Index, CAlignBaseEditKey Left, CAlignBaseEditKey Right)
     {
-        public string Name => $"Group {Index}";
+        public string Name => $"Index {Index}";
         public double EditorLeft => Left.EditorLeft;
         public double EditorTop => Left.EditorTop;
         public Brush KeyBrush => Left.KeyBrush;
@@ -5733,7 +5741,7 @@ namespace Drilling.UI.Menu.Menus
     public sealed record ST_ALIGN_DISTORTION_PAIR(int Index, ST_ALIGN_DISTORTION_KEY Left, ST_ALIGN_DISTORTION_KEY Right, double StageY)
     {
         public const double EditorHeight = 190;
-        public string Name => $"Group {Index}";
+        public string Name => $"Index {Index}";
         public string StageYText => $"Stage Y (Setting): {StageY:0.000} mm";
         public double EditorLeft => Left.EditorLeft;
         public double EditorTop => Left.EditorTop;

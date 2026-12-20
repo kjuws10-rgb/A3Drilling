@@ -132,8 +132,8 @@ namespace Drilling.Common.Managers
         {
             if (section is not (EN_SETTING_TAB.Option or EN_SETTING_TAB.Motor)) return false;
             var motor = section == EN_SETTING_TAB.Motor;
-            var keys = motor ? Enumerable.Range(0, 3).Select(CAlignKeyGeometry.StagePositionKey).ToArray()
-                : new[] { CRunOptionSettings.DistortionGroup0, CRunOptionSettings.DistortionGroup1, CRunOptionSettings.DistortionGroup2 };
+            var keys = CDistortionIndex.GateToRear.Select(index =>
+                motor ? CAlignKeyGeometry.StagePositionKey(index) : CDistortionIndex.UseKey(index)).ToArray();
             var previous = LoadSection(section);
             return edits.Any(edit => edit.Use && keys.Contains(edit.Key, StringComparer.OrdinalIgnoreCase) &&
                 (group.Equals(motor ? "ALIGN" : "RUNOPTION", StringComparison.OrdinalIgnoreCase) ||
@@ -276,19 +276,23 @@ namespace Drilling.Common.Managers
         public const string ZeroDefence = "RUNOPTION_ZERO_DEFENCE_USE";
         public const string CurrentGroup = "RUNOPTION_CURRENT_GROUP";
         public const string FollowUp = "RUNOPTION_FOLLOWUP_USE";
-        public const string DistortionGroup0 = "RUNOPTION_DISTORTION_GROUP0_USE";
-        public const string DistortionGroup1 = "RUNOPTION_DISTORTION_GROUP1_USE";
-        public const string DistortionGroup2 = "RUNOPTION_DISTORTION_GROUP2_USE";
         public const string ReviewMethod = "RUNOPTION_REVIEW_METHOD";
         public const string ReviewLine = "RUNOPTION_REVIEW_LINE";
         public const string ImmediateRetry = "RUNOPTION_REVIEW_IMMEDIATE_RETRY";
         public const string RetryCount = "RUNOPTION_REVIEW_RETRY_COUNT";
-        private static readonly HashSet<string> Keys = new([ZeroDefence, CurrentGroup, FollowUp, DistortionGroup0, DistortionGroup1, DistortionGroup2, ReviewMethod, ReviewLine, ImmediateRetry, RetryCount], StringComparer.OrdinalIgnoreCase);
+        private static readonly (string Key, int Bit)[] DistortionFlags = CDistortionIndex.GateToRear
+            .Select(index => (CDistortionIndex.UseKey(index), CDistortionIndex.Bit(index))).ToArray();
+        private static readonly HashSet<string> Keys = new(
+            [ZeroDefence, CurrentGroup, FollowUp, .. DistortionFlags.Select(flag => flag.Key),
+                ReviewMethod, ReviewLine, ImmediateRetry, RetryCount], StringComparer.OrdinalIgnoreCase);
         public static bool IsKey(string key) => Keys.Contains(key);
         public static ST_RUN_OPTION_SETTINGS Read(CSettingManager settings) => Read(settings.LoadSection(EN_SETTING_TAB.Option));
         public static ST_RUN_OPTION_SETTINGS Read(IReadOnlyList<ST_SYSTEM_PARAMETER> parameters)
         {
             var values = parameters.Where(p => IsKey(p.Key)).ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
+            var mask = 0;
+            foreach (var flag in DistortionFlags)
+                if (Number(flag.Key, 0, 0, 1) == 1) mask |= flag.Bit;
             return new(
                 Number(ZeroDefence, 0, 0, 1) == 1, 
                 Number(CurrentGroup, 1, 1, 4), 
@@ -299,7 +303,7 @@ namespace Drilling.Common.Managers
                 Number(RetryCount, 1, 1, 3)
             )
             {
-                DistortionGroupMask = Number(DistortionGroup0, 0, 0, 1) | Number(DistortionGroup1, 0, 0, 1) << 1 | Number(DistortionGroup2, 0, 0, 1) << 2
+                DistortionGroupMask = mask
             };
             int Number(string key, int fallback, int min, int max)
             {
@@ -323,7 +327,8 @@ namespace Drilling.Common.Managers
     public sealed record ST_RUN_OPTION_SETTINGS(bool ZeroDefence, int CurrentGroup, bool FollowUp, int ReviewMethod, int ReviewLineIndex, bool ImmediateRetry, int RetryCount)
     {
         public int DistortionGroupMask { get; init; }
-        public IReadOnlyList<int> DistortionGroups => Enumerable.Range(0, 3).Where(index => (DistortionGroupMask & (1 << index)) != 0).ToArray();
+        public IReadOnlyList<int> DistortionGroups => CDistortionIndex.GateToRear
+            .Where(index => (DistortionGroupMask & CDistortionIndex.Bit(index)) != 0).ToArray();
         public int ReviewLineCount => ReviewLineIndex switch
         {
             0 => 1,

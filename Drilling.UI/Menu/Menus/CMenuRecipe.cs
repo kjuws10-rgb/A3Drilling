@@ -26,9 +26,7 @@
             "MAX_CELL_NUMBER", 
             "ESC_EDGE_TO_GLASS_EDGE", 
             "GLASS_CENTER_TO_SCANNER_CENTER",
-            "DISTORTION_PAIR0_Y",
-            "DISTORTION_PAIR1_Y",
-            "DISTORTION_PAIR2_Y"
+            .. CDistortionIndex.GateToRear.Select(CDistortionIndex.PairKey)
         ];
         private const int RecipeFilesPageSize = 10;
         private const int MaximumMaskingHoleCount = 3;
@@ -2083,10 +2081,8 @@
 
         private static IReadOnlyList<ST_RECIPE_DISTORTION_KEY_ITEM> BuildDistortionKeyItems(IReadOnlyList<ST_RECIPE_PARAMETER_EDITOR_ITEM> managedItems)
         {
-            return Enumerable.Range(0, 3).Select(index =>
-            {
-                return new ST_RECIPE_DISTORTION_KEY_ITEM(index, FindManagedItem(managedItems, $"DISTORTION_PAIR{index}_Y"));
-            }).ToArray();
+            return CDistortionIndex.GateToRear.Select(index =>
+                new ST_RECIPE_DISTORTION_KEY_ITEM(index, FindManagedItem(managedItems, CDistortionIndex.PairKey(index)))).ToArray();
         }
 
         private static IReadOnlyList<ST_RECIPE_PARAMETER_EDITOR_ITEM> EnsureCellPlacementItems(IReadOnlyList<ST_RECIPE_PARAMETER_EDITOR_ITEM> managedItems, int cellCount)
@@ -3632,21 +3628,9 @@
 
     public sealed record ST_RECIPE_DISTORTION_KEY_ITEM(int PairIndex, ST_RECIPE_PARAMETER_EDITOR_ITEM? YItem)
     {
-        public string DisplayText
-        {
-            get
-            {
-                return $"Group {PairIndex} · DK{PairIndex * 2 + 1}/{PairIndex * 2 + 2}";
-            }
-        }
-
-        public string YLabel
-        {
-            get
-            {
-                return $"Group {PairIndex} (DK{PairIndex * 2 + 1}/DK{PairIndex * 2 + 2})의 AK1 기준 설계 Y 거리; 실제 촬영 Stage Y와 별개";
-            }
-        }
+        private int FirstKey => CDistortionIndex.FirstKey(PairIndex);
+        public string DisplayText => $"Index {PairIndex} (DK{FirstKey}/DK{FirstKey + 1})";
+        public string YLabel => $"{DisplayText}의 AK1 기준 설계 Y 거리입니다. 촬영 Stage Y는 Setting > Motor > ALIGN에서 설정합니다.";
     }
 
     public sealed class ST_RECIPE_CELL_OVERVIEW_ROW : CBindingBase

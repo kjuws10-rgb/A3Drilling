@@ -884,7 +884,27 @@
                 return !string.IsNullOrWhiteSpace(item.Tab) && !string.IsNullOrWhiteSpace(item.Name);
             }
 
-            return CCsvParser.Read(GetFormPath()).Select(BuildRecipe).Where(ShouldIncludeItem).ToArray();
+            var form = CCsvParser.Read(GetFormPath()).Select(BuildRecipe).Where(ShouldIncludeItem).ToArray();
+            var legacy = CDistortionIndexMigration.LegacyRows(form, item => item.Name, "DISTORTION_PAIR0_Y",
+                CDistortionIndex.PairKey, GetFormPath());
+            if (legacy != null)
+            {
+                foreach (var index in CDistortionIndex.GateToRear)
+                {
+                    var row = legacy[CDistortionIndex.Slot(index)];
+                    var item = form[row];
+                    var key = CDistortionIndex.PairKey(index);
+                    var first = CDistortionIndex.FirstKey(index);
+                    form[row] = item with
+                    {
+                        Name = key,
+                        CimName = item.CimName.Equals(item.Name, StringComparison.OrdinalIgnoreCase) ? key : item.CimName,
+                        DisplayName = $"Distortion Index {index} Design Y",
+                        Description = $"Index {index}(DK{first}/DK{first + 1})의 AK1 기준 설계 Y 거리. 촬영과 보간에는 MOTOR의 Stage Y를 사용합니다."
+                    };
+                }
+            }
+            return form;
         }
 
         private static IReadOnlyList<ST_RECIPE_VALUE> ReadRecipeValues(string path, CancellationToken cancellationToken = default)
@@ -910,6 +930,16 @@
                 }
             }
 
+            var legacy = CDistortionIndexMigration.LegacyRows(values, item => item.Name, "DISTORTION_PAIR0_Y",
+                CDistortionIndex.PairKey, path);
+            if (legacy != null)
+            {
+                foreach (var index in CDistortionIndex.GateToRear)
+                {
+                    var row = legacy[CDistortionIndex.Slot(index)];
+                    values[row] = values[row] with { Name = CDistortionIndex.PairKey(index) };
+                }
+            }
             return values;
         }
 
