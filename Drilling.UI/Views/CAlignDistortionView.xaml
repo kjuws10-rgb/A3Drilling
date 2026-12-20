@@ -189,11 +189,12 @@
                                     <DataGrid.CellStyle><Style TargetType="DataGridCell" BasedOn="{StaticResource PlainDataGridCell}"><Setter Property="Padding" Value="2,0" /><Setter Property="VerticalContentAlignment" Value="Center" /><Setter Property="HorizontalContentAlignment" Value="Center" /></Style></DataGrid.CellStyle>
                                     <DataGrid.ColumnHeaderStyle><Style TargetType="DataGridColumnHeader"><Setter Property="Padding" Value="2,0" /><Setter Property="FontSize" Value="10" /><Setter Property="Background" Value="{DynamicResource GridHeaderBackgroundBrush}" /><Setter Property="Foreground" Value="{DynamicResource TextInvertedBrush}" /><Setter Property="HorizontalContentAlignment" Value="Center" /></Style></DataGrid.ColumnHeaderStyle>
                                     <DataGrid.Columns>
-                                        <DataGridTextColumn Header="Vision → Base" Binding="{Binding Name}" Width="1.3*" />
-                                        <DataGridTextColumn Header="Vision (pixel)" Binding="{Binding VisionText}" Width="*" />
-                                        <DataGridTextColumn Header="Base (pixel)" Binding="{Binding BaseText}" Width="*" />
+                                        <DataGridTextColumn Header="CAM / 축" Binding="{Binding Name}" Width="0.9*" />
+                                        <DataGridTextColumn Header="Vision&#10;(pixel)" Binding="{Binding VisionText}" Width="*" />
+                                        <DataGridTextColumn Header="Base&#10;(pixel)" Binding="{Binding BaseText}" Width="*" />
                                         <DataGridTextColumn Header="Range 현재&#10;(pixel)" Binding="{Binding RangeText}" Width="*" />
-                                        <DataGridTextColumn Header="Range Setting&#10;(pixel)" Binding="{Binding CalculatedText}" Width="*" />
+                                        <DataGridTextColumn Header="허용값&#10;(mm)" Binding="{Binding ToleranceText}" Width="*" />
+                                        <DataGridTextColumn Header="Range 설정&#10;(pixel)" Binding="{Binding CalculatedText}" Width="*" />
                                     </DataGrid.Columns>
                                 </DataGrid>
                                 <TextBlock Text="{Binding Status}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"

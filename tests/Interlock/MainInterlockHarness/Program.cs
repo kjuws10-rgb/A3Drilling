@@ -73,6 +73,8 @@ static class Program
         Console.WriteLine("PASS Main interlock groups and OPTIC OK/NOT OK with diagnostic details");
         await VerifyOpticAlarm(args.SingleOrDefault());
         AutoMenuTests.Run();
+        SequenceColorTests.Run();
+        WapagePanelTests.Run();
         await OpticAutoTests.Run();
         await ManualAlignTests.Run();
         if (args.Length == 1) await DistortionTransferTests.Run(args[0]);

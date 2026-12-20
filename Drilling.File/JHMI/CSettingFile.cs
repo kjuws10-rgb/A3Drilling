@@ -113,12 +113,14 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
         // @보호 [Setting] 형식검증 - Form 정의로 입력을 정규화하고 자료형과 범위를 통과한 값만 저장한다.
         var normalizedParameters = formItems.Where(ShouldIncludeSetting).Select(BuildSystem).ToArray();
         // @파일 [Wapage] 부분저장 - 미설정된 다른 옵션의 기본값을 만들거나 변경하지 않는다.
-        var wapageOnly = section == EN_SETTING_TAB.Option && editedValues.Keys.Any(IsWapageFlag) &&
-            normalizedParameters.All(p => IsWapageFlag(p.Key) || oldValues[p.Key] == p.Value);
+        bool IsWapageOption(string key) => IsWapageFlag(key) || CSettingManager.IsWapageToleranceKey(key);
+        var wapageOnly = section == EN_SETTING_TAB.Option && editedValues.Keys.Any(IsWapageOption) &&
+            normalizedParameters.All(p => IsWapageOption(p.Key) || oldValues[p.Key] == p.Value);
         if (wapageOnly)
         {
             ST_WAPAGE_SELECTION.Read(normalizedParameters).Validate();
-            normalizedParameters = normalizedParameters.Where(p => IsWapageFlag(p.Key) && editedValues.ContainsKey(p.Key)).ToArray();
+            normalizedParameters = normalizedParameters.Where(p => editedValues.ContainsKey(p.Key) &&
+                (IsWapageFlag(p.Key) || CSettingManager.IsWapageToleranceKey(p.Key) && oldValues[p.Key] != p.Value)).ToArray();
         }
         ValidateSectionParameters(sectionTab, normalizedParameters, formItems);
         foreach (var parameter in normalizedParameters)
@@ -128,7 +130,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
 
         // @파일 [Setting] 저장확인 - 전체 values.csv를 쓴 뒤 대상 Section을 다시 읽어 일치해야 변경 이력을 남긴다.
         if (wapageOnly)
-            WriteWapageFlags(normalizedParameters);
+            WriteWapageOptions(normalizedParameters);
         else
             WriteSettingValues(formItems, values);
         ValidateSavedSection(section, normalizedParameters);
@@ -199,7 +201,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
                 displayName,
                 isAxisMin || isAxisMax ? EN_RECIPE_DATA_TYPE.Double : ReadDataType(CCsvParser.Get(row, "DATA TYPE")),
                 CCsvParser.Get(row, "UNIT"), 
-                ReadBool(CCsvParser.Get(row, "SHOW"), true), 
+                ReadBool(CCsvParser.Get(row, "SHOW"), true) && !(tab == "OPTION" && name.Equals(CSettingManager.WapageAlignBaseToleranceKey, StringComparison.OrdinalIgnoreCase)),
                 ReadBool(use, true),
                 CCsvParser.Get(row, "VALUE"), 
                 isAxisMin ? -AxisLimit : isAxisMax ? 0 : ReadDouble(CCsvParser.Get(row, "MIN"), 0.0),
@@ -229,6 +231,9 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
 
         var existingKeys = formItems.Select(SelectItem).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var merged = new List<ST_SETTING_FORM_ITEM>(formItems);
+        // Preserve a site-specific legacy form default when the stored values file is incomplete.
+        var legacyTolerance = formItems.FirstOrDefault(p => p.Tab == "OPTION" &&
+            p.Name.Equals(CSettingManager.WapageAlignBaseToleranceKey, StringComparison.OrdinalIgnoreCase))?.DefaultValue;
         foreach (var item in CreateScannerFormItems().Append(new ST_SETTING_FORM_ITEM(
             "OPTION", "REVIEW", CVisionProtocol.MaxHoleCountPerLineSettingKey, "MaxHoleCountPerLine", EN_RECIPE_DATA_TYPE.Int, "count", true, true,
             CVisionProtocol.DefaultMaxHoleCountPerLine.ToString(CultureInfo.InvariantCulture), 1, CVisionProtocol.MaximumMarkCount,
@@ -236,7 +241,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             "OPTION", "REVIEW", CSettingManager.VisionCameraResolutionKey, CSettingManager.ReviewCameraResolutionKey, EN_RECIPE_DATA_TYPE.Double, "mm/pixel", true, true,
             CSettingManager.DefaultVisionCameraResolution.ToString("R", CultureInfo.InvariantCulture), 0, 0,
             "리뷰 카메라 1 pixel당 길이(mm); 오차(mm)=이 값 x 수신 nResolution x (Target-Hole); Vision Flip 적용 후 Tolerance 판정; 양의 유한값만 저장", 39))
-            .Concat(CreateAlignFormItems())
+            .Concat(CreateAlignFormItems(legacyTolerance))
             .Concat(CreateOffsetScaleFormItems())
             .Concat(CreateReviewLevelFormItems())
             .Concat(CreateDistortionRunOptionFormItems())
@@ -330,16 +335,18 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             "Review Level 4 표시 색상 (#RRGGBB)", 56);
     }
 
-    private static IEnumerable<ST_SETTING_FORM_ITEM> CreateAlignFormItems()
+    private static IEnumerable<ST_SETTING_FORM_ITEM> CreateAlignFormItems(string? legacyTolerance)
     {
         yield return new("OPTION", "ALIGN", CSettingManager.AlignCameraResolutionKey, CSettingManager.AlignCameraResolutionKey,
             EN_RECIPE_DATA_TYPE.Double, "mm/pixel", true, true,
             CSettingManager.DefaultAlignCameraResolution.ToString("R", CultureInfo.InvariantCulture), 0, 0,
-            "얼라인 카메라 1 pixel당 길이(mm); 기본 0.00345 mm/pixel; 허용범위(pixel)=Wapage_AlignBase_Tolerance(mm) / 이 값; 양의 유한값만 저장", 40);
-        yield return new("OPTION", "ALIGN", CSettingManager.WapageAlignBaseToleranceKey, CSettingManager.WapageAlignBaseToleranceKey,
-            EN_RECIPE_DATA_TYPE.Double, "mm", true, true,
-            CSettingManager.DefaultWapageAlignBaseTolerance.ToString("R", CultureInfo.InvariantCulture), 0, 0,
-            "Wapage Align Base 허용범위(mm); 0 이상; MELSEC 기록 시 Align_Camera_Resolution(mm/pixel)으로 나누어 pixel로 환산", 41);
+            "CAM별 X/Y 허용범위(mm)를 이 분해능(mm/pixel)으로 나누어 pixel로 환산합니다.", 40);
+        var defaultRange = legacyTolerance ?? CSettingManager.DefaultWapageAlignBaseTolerance.ToString("R", CultureInfo.InvariantCulture);
+        for (var camera = 1; camera <= 4; camera++)
+        foreach (var axis in new[] { "X", "Y" })
+            yield return new("OPTION", "ALIGN", CSettingManager.WapageToleranceKey(camera, axis), $"Warpage CAM{camera} Range {axis}",
+                EN_RECIPE_DATA_TYPE.Double, "mm", true, true, defaultRange, 0, 0,
+                $"CAM{camera} {axis}축 허용범위입니다. 0 이상의 값을 mm로 입력합니다.", 60 + (camera - 1) * 2 + (axis == "Y" ? 1 : 0));
         yield return new("OPTION", "ALIGN", CAlignKeyMarginSettings.MarginXKey, "AK Margin X",
             EN_RECIPE_DATA_TYPE.Double, "mm", true, true,
             CAlignKeyMarginSettings.DefaultMarginX.ToString("R", CultureInfo.InvariantCulture), 0, 3000,
@@ -442,7 +449,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
         ST_WAPAGE_SELECTION.UseKey or "PROCESS_WAPAGE_CAM1_USED" or "PROCESS_WAPAGE_CAM2_USED"
         or "PROCESS_WAPAGE_CAM3_USED" or "PROCESS_WAPAGE_CAM4_USED";
 
-    private void WriteWapageFlags(IReadOnlyList<ST_SYSTEM_PARAMETER> edits)
+    private void WriteWapageOptions(IReadOnlyList<ST_SYSTEM_PARAMETER> edits)
     {
         var path = GetValuePath();
         var rows = CCsvParser.Read(path).ToList();
@@ -579,7 +586,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
 
         if (formItem.Tab == "OPTION" && (formItem.Name.Equals(CSettingManager.ReviewCameraResolutionKey, StringComparison.OrdinalIgnoreCase) || formItem.Name.Equals(CSettingManager.AlignCameraResolutionKey, StringComparison.OrdinalIgnoreCase)) && parsed <= 0)
             return $"Setting save blocked. {formItem.DisplayName} must be greater than 0 mm/pixel.";
-        if (formItem.Tab == "OPTION" && formItem.Name.Equals(CSettingManager.WapageAlignBaseToleranceKey, StringComparison.OrdinalIgnoreCase) && parsed < 0)
+        if (formItem.Tab == "OPTION" && (CSettingManager.IsWapageToleranceKey(formItem.Name) || formItem.Name.Equals(CSettingManager.WapageAlignBaseToleranceKey, StringComparison.OrdinalIgnoreCase)) && parsed < 0)
             return $"Setting save blocked. {formItem.DisplayName} must be 0 or greater mm.";
 
         return ValidateNumericRange(formItem, parsed);
@@ -615,6 +622,10 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
     {
         if (values.TryGetValue(CreateKey(tab, name), out var value))
             return value;
+        // Apply a shared tolerance only to axes without their own stored value, including on a partial save.
+        if (tab.Equals("OPTION", StringComparison.OrdinalIgnoreCase) && CSettingManager.IsWapageToleranceKey(name)
+            && values.TryGetValue(CreateKey(tab, CSettingManager.WapageAlignBaseToleranceKey), out var shared))
+            return shared;
         // A renamed Review parameter continues to use the previously taught resolution.
         if (tab.Equals("OPTION", StringComparison.OrdinalIgnoreCase) && name.Equals(CSettingManager.ReviewCameraResolutionKey, StringComparison.OrdinalIgnoreCase)
             && values.TryGetValue(CreateKey(tab, "CameraResolution"), out var legacy))

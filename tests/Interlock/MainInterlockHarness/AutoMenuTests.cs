@@ -5,7 +5,7 @@ using Drilling.Common.Managers;
 using Drilling.UI;
 using Drilling.UI.Menu.Menus;
 
-// Test the shell's real menu filtering and navigation guards without starting
+// Test the shell's real menu state and navigation guards without starting
 // WPF, creating any device managers or opening the operator dialogs.
 internal static class AutoMenuTests
 {
@@ -21,12 +21,15 @@ internal static class AutoMenuTests
             .CreateDelegate<Action<CScreenViewModel>>(root);
         var menuIds = (IReadOnlyList<EN_MENU>)type.GetField("OperatorMenus", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
         var items = menuIds.Select(id => new CMenuItem(id, id.ToString())).ToArray();
-        Set("_operatorMenuItems", items);
+        var modeChanges = 0;
+        var autoNavigation = System.ComponentModel.TypeDescriptor.GetProperties(root)[nameof(CRootView.IsAutoNavigation)]!;
+        autoNavigation.AddValueChanged(root, (_, _) => modeChanges++);
         Set("<Menus>k__BackingField", new ObservableCollection<CMenuItem>(items));
         Set("_pmLockStatus", new ST_PM_LOCK_STATUS(false, null));
         Set("_operationMode", EN_SYSTEM_MODE.Manual);
         apply();
-        Require(root.Menus.SequenceEqual(items) && items.All(x => x.IsEnabled), "initial MANUAL menu");
+        Require(!root.IsAutoNavigation && items.Length == 8 && root.Menus.SequenceEqual(items) &&
+            items.All(x => x.IsEnabled), "initial MANUAL menu");
 
         foreach (var selected in items.Where(x => x.Menu is EN_MENU.Main or EN_MENU.Alarm))
         {
@@ -35,32 +38,36 @@ internal static class AutoMenuTests
             Set("_operationMode", EN_SYSTEM_MODE.Auto);
             apply();
             apply(); // A periodic status update must not duplicate or drop entries.
-            Require(root.Menus.Select(x => x.Menu).SequenceEqual([EN_MENU.Main, EN_MENU.Alarm]), "AUTO list");
-            Require(root.Menus.Contains(selected) && root.Menus.All(x => x.IsEnabled), "AUTO selection");
+            Require(root.IsAutoNavigation && root.Menus.SequenceEqual(items), "AUTO retains all eight menu slots");
+            Require(root.Menus.Where(x => x.IsEnabled).Select(x => x.Menu).SequenceEqual([EN_MENU.Main, EN_MENU.Alarm]),
+                "AUTO only enables MAIN and ALARM");
+            Require(root.NavigationSelectedMenu == selected && selected.IsEnabled, "AUTO selection");
             foreach (var id in Enum.GetValues<EN_MENU>())
                 Require(allowed(id) == (id is EN_MENU.Main or EN_MENU.Alarm), $"AUTO permission {id}");
 
             var screen = new CScreenViewModel(selected.Menu, selected.Name, "", [], []);
             setScreen(screen);
             Require(ReferenceEquals(root.CurrentScreen, screen), "allowed AUTO screen");
-            foreach (var hidden in items.Except(root.Menus))
+            foreach (var blocked in items.Where(x => x.Menu is not (EN_MENU.Main or EN_MENU.Alarm)))
             {
-                Require(!hidden.IsEnabled, $"AUTO disabled {hidden.Menu}");
-                root.SelectedMenu = hidden;
-                root.NavigationSelectedMenu = hidden;
-                setScreen(new CScreenViewModel(hidden.Menu, hidden.Name, "", [], []));
+                Require(!blocked.IsEnabled, $"AUTO disabled {blocked.Menu}");
+                root.SelectedMenu = blocked;
+                root.NavigationSelectedMenu = blocked;
+                setScreen(new CScreenViewModel(blocked.Menu, blocked.Name, "", [], []));
                 Require(root.SelectedMenu == selected && root.NavigationSelectedMenu == selected &&
-                    ReferenceEquals(root.CurrentScreen, screen), $"direct selection or delayed build {hidden.Menu}");
+                    ReferenceEquals(root.CurrentScreen, screen), $"direct selection or delayed build {blocked.Menu}");
             }
             Set("_operationMode", EN_SYSTEM_MODE.Manual);
             apply();
-            Require(root.Menus.SequenceEqual(items) && items.All(x => x.IsEnabled), "restore MANUAL identities and order");
+            Require(!root.IsAutoNavigation && root.Menus.SequenceEqual(items) && items.All(x => x.IsEnabled), "restore MANUAL identities and order");
         }
 
         Set("_pmLockStatus", new ST_PM_LOCK_STATUS(true, DateTimeOffset.UtcNow));
         apply();
         Require(root.Menus.SequenceEqual(items) && items.All(x => x.IsEnabled == (x.Menu == EN_MENU.Pm)), "MANUAL PM lock");
-        Console.WriteLine("PASS AUTO MAIN/ALARM only, direct access and stale screens blocked, MANUAL order and PM lock restored");
+        Require(!root.IsAutoNavigation && items.All(x => allowed(x.Menu)), "MANUAL PM unlock remains clickable");
+        Require(modeChanges == 4, "WPF receives exactly one notification per AUTO/MANUAL transition");
+        Console.WriteLine("PASS AUTO keeps all eight slots, only MAIN/ALARM enabled, direct access and stale screens blocked, MANUAL PM unlock restored");
     }
 
     private static void Require(bool condition, string check)

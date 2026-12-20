@@ -23,6 +23,15 @@ namespace Drilling.Common.Managers
         public const double DefaultAlignCameraResolution = 0.00345;
         public const string WapageAlignBaseToleranceKey = "Wapage_AlignBase_Tolerance";
         public const double DefaultWapageAlignBaseTolerance = 0.1;
+        public static string WapageToleranceKey(int camera, string axis)
+        {
+            if (camera is < 1 or > 4) throw new ArgumentOutOfRangeException(nameof(camera));
+            if (axis is not ("X" or "Y")) throw new ArgumentOutOfRangeException(nameof(axis));
+            return $"{WapageAlignBaseToleranceKey}_CAM{camera}_{axis}";
+        }
+        public static bool IsWapageToleranceKey(string key) =>
+            CAlignWapageService.Points.Any(p => p.ToleranceKey.Equals(key, StringComparison.OrdinalIgnoreCase));
+
         private readonly object _cacheLock = new();
         private readonly object _saveLock = new();
         private readonly Dictionary<EN_SETTING_TAB, IReadOnlyList<ST_SYSTEM_PARAMETER>> _sectionCache = new();
@@ -168,8 +177,12 @@ namespace Drilling.Common.Managers
             {
                 try
                 {
-                    var selection = ST_WAPAGE_SELECTION.Read(LoadSection(EN_SETTING_TAB.Option));
-                    await io.Publish(selection, timeout.Token).ConfigureAwait(false);
+                    var options = LoadSection(EN_SETTING_TAB.Option);
+                    var selection = ST_WAPAGE_SELECTION.Read(options);
+                    if (selection.Used)
+                        await io.SetRange(selection, CAlignWapageService.ReadRanges(options, selection), timeout.Token).ConfigureAwait(false);
+                    else
+                        await io.Publish(selection, timeout.Token).ConfigureAwait(false);
                 }
                 catch (Exception ex) { warnings.Add($"Wapage · {ex.Message}"); }
             }
@@ -199,9 +212,11 @@ namespace Drilling.Common.Managers
                     var alignResolution = merged.FirstOrDefault(p => p.Key.Equals(AlignCameraResolutionKey, StringComparison.OrdinalIgnoreCase));
                     if (alignResolution is not null && (!double.TryParse(alignResolution.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var alignValue) || !double.IsFinite(alignValue) || alignValue <= 0))
                         throw new InvalidDataException("Setting-Align Align_Camera_Resolution은 0보다 큰 유한한 mm/pixel 값이어야 합니다.");
-                    var tolerance = merged.FirstOrDefault(p => p.Key.Equals(WapageAlignBaseToleranceKey, StringComparison.OrdinalIgnoreCase));
-                    if (tolerance is not null && (!double.TryParse(tolerance.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var toleranceValue) || !double.IsFinite(toleranceValue) || toleranceValue < 0))
-                        throw new InvalidDataException("Setting-Align Wapage_AlignBase_Tolerance는 0 이상의 유한한 mm 값이어야 합니다.");
+                    if (merged.Any(p => IsWapageToleranceKey(p.Key)))
+                    {
+                        try { _ = CAlignWapageService.ReadRanges(merged, new(true, 15)); }
+                        catch (InvalidOperationException error) { throw new InvalidDataException(error.Message, error); }
+                    }
                     if (edits.ContainsKey(ST_WAPAGE_SELECTION.UseKey) || Enumerable.Range(1, 4).Any(n => edits.ContainsKey(ST_WAPAGE_SELECTION.CameraKey(n))))
                         ST_WAPAGE_SELECTION.Read(merged).Validate();
                     _ = CAlignKeyMarginSettings.Read(merged);

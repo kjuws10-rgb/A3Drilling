@@ -457,10 +457,16 @@ public sealed class CMenuSetting : CMenuBase
         var publishDistortion = false;
         try
         {
-            // @통신 [Wapage] 저장전송 - 다른 그룹에서 전역값을 변경해 저장하는 경우와 ALIGN에서 다시 전송하는 경우를 모두 처리한다.
-            if (section == EN_SETTING_TAB.Option && parameters.Any(p => p.Key.Equals(ST_WAPAGE_SELECTION.UseKey, StringComparison.OrdinalIgnoreCase)))
+            // All groups in the active tab are saved together, even when the operator changed tabs within COMMON.
+            if (section == EN_SETTING_TAB.Option)
+            {
+                var saved = _settingManager.LoadSection(section);
                 publishWapage = SelectedGroup.Equals("ALIGN", StringComparison.OrdinalIgnoreCase) ||
-                    ST_WAPAGE_SELECTION.Read(parameters).Used != ST_WAPAGE_SELECTION.Read(_settingManager.LoadSection(section)).Used;
+                    parameters.Any(edit => edit.Use && (CSettingManager.IsWapageToleranceKey(edit.Key) ||
+                        edit.Key.Equals(CSettingManager.AlignCameraResolutionKey, StringComparison.OrdinalIgnoreCase) ||
+                        edit.Key.Equals(ST_WAPAGE_SELECTION.UseKey, StringComparison.OrdinalIgnoreCase)) &&
+                        saved.FirstOrDefault(p => p.Key.Equals(edit.Key, StringComparison.OrdinalIgnoreCase))?.Value != edit.Value);
+            }
             publishDistortion = _settingManager.NeedsDistortionTransfer(section, SelectedGroup, parameters);
             if (publishWapage || publishDistortion)
                 transferWarning = await _settingManager.SaveAlignOptions(section, parameters, publishWapage, publishDistortion);

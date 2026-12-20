@@ -42,7 +42,8 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
         var nextContext = new ST_MONITOR_POLLING_CONTEXT(NormalizeTab(selectedTab), Math.Clamp(laserNumber, 0, HeadCount - 1), Math.Clamp(attenuatorNumber, 0, HeadCount - 1), Math.Clamp(betNumber, 0, HeadCount - 1), NormalizeMelsecGroup(melsecGroup));
         lock (_contextLock)
         {
-            _context = nextContext;
+            // Repeating a selection must not invalidate the frame being prepared for that same context.
+            if (_context != nextContext) _context = nextContext;
         }
     }
 

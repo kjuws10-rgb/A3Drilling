@@ -281,6 +281,15 @@
                                     <DataTrigger Binding="{Binding IsEnabled}" Value="False">
                                         <Setter Property="Opacity" Value="0.45" />
                                     </DataTrigger>
+                                    <MultiDataTrigger>
+                                        <MultiDataTrigger.Conditions>
+                                            <Condition Binding="{Binding DataContext.IsAutoNavigation, RelativeSource={RelativeSource AncestorType=ListBox}}" Value="True" />
+                                            <Condition Binding="{Binding IsEnabled}" Value="False" />
+                                        </MultiDataTrigger.Conditions>
+                                        <Setter Property="IsEnabled" Value="False" />
+                                        <Setter Property="Focusable" Value="False" />
+                                        <Setter Property="IsHitTestVisible" Value="False" />
+                                    </MultiDataTrigger>
                                     <Trigger Property="IsSelected" Value="True">
                                         <Setter Property="Background" Value="{DynamicResource MenuItemSelectedBackgroundBrush}" />
                                         <Setter Property="Foreground" Value="{DynamicResource MenuItemSelectedTextBrush}" />

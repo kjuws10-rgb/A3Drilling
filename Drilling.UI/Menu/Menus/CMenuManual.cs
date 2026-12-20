@@ -1105,9 +1105,8 @@
             if (_stageDisplayTimer?.IsEnabled != true || !IsScannerWorkspace || !IsManualStageReviewTab) return;
             try
             {
-                // Simulation already has a dedicated animation timer.
-                if (_powerMeasurePanel?.StageMotion is { IsSimulation: false } panel)
-                    panel.Refresh();
+                // The simulation animation stops at rest. Keep observing connection mode changes.
+                _powerMeasurePanel?.StageMotion.Refresh();
                 if (IsManualMofTab)
                     RefreshMofSignals();
             }

@@ -214,6 +214,9 @@
     public sealed record ST_WAPAGE_ALIGNBASE_POINT(string Label, string VisionId, string BaseId, string RangeId)
     {
         public int Camera { get; init; }
+        public required string Axis { get; init; }
+        public string ToleranceKey => CSettingManager.WapageToleranceKey(Camera, Axis);
+        public string RangeAddress => $"W{0x80A0 + (Axis == "Y" ? 8 : 0) + (Camera - 1) * 2:X}";
     }
 
     // A complete published frame. The UI never reads the PLC or an editable recipe to display a run.
@@ -291,9 +294,7 @@
             _tolerance = CAlignOffsetTolerance.Parse(op.GetValueOrDefault(CAlignOffsetTolerance.SettingKey, "0.5"));
             var selection = ST_WAPAGE_SELECTION.Read(option);
             selection.Validate();
-            var pixels = selection.Used
-                ? CAlignWapageService.ToPixels(Read(op, CSettingManager.WapageAlignBaseToleranceKey), Read(op, CSettingManager.AlignCameraResolutionKey))
-                : 0;
+            var ranges = CAlignWapageService.ReadRanges(option, selection);
             _ = new CAlignInterpolation(Keys(), Names(_groups).Where(name => name.StartsWith("DK", StringComparison.Ordinal)).ToArray());
             var rp = _recipe.Parameters.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
             foreach (var key in ParameterKeys(_groups)) _ = Read(rp, key);
@@ -310,9 +311,12 @@
             // @흐름 [Wapage] 조건분리 - 선택 CAM의 Vision/Base/Range만 사용한다. 일반 Distortion의 AK 4개와 선택 DK는 유지한다.
             _io.Validate(ParameterKeys(_groups).Select(ResultId).ToArray(), false);
             var cameras = string.Join(",", Enumerable.Range(1, 4).Where(selection.Enabled));
-            var wapage = selection.Used ? $"CAM={cameras}; Range={pixels:0.####} pixel" : "OFF";
+            var wapage = selection.Used
+                ? $"CAM={cameras}; Range(pixel) " + string.Join(", ", CAlignWapageService.SelectedPoints(selection)
+                    .Select(p => $"{p.Axis}{p.Camera}={ranges[p.RangeId]:0.####}"))
+                : "OFF";
             Log($"측정 조건 동결 · Recipe={_recipe.Name}; Groups={string.Join(",", _groups)}; Count={_groups.Length}; Wapage={wapage}; " + string.Join(",", _stageYPositions.Select((position, index) => $"DK{index}={position:0.####} mm")));
-            await _io.PrepareDistortion(selection, pixels, _groups, _stageYPositions, token).ConfigureAwait(false);
+            await _io.PrepareDistortion(selection, ranges, _groups, _stageYPositions, token).ConfigureAwait(false);
             Log($"Wapage {wapage} · Distortion Count/Index/Stage Y 기록 및 읽기 확인 완료");
         }
         public async Task LoadResults(CancellationToken token)
@@ -385,7 +389,7 @@
             var axis = index < 4 ? "X" : "Y";
             var camera = index % 4 + 1;
             return new ST_WAPAGE_ALIGNBASE_POINT($"CAM{camera} {axis} → {axis}{camera}", $"SVID_FINEALN_CAM{camera}_GLS_RESULT_{axis}",
-                $"PROCESS_WAPAGE_ALIGNBASE_{axis}{camera}", $"PROCESS_WAPAGE_ALIGNBASE_RAGNE_{axis}{camera}") { Camera = camera };
+                $"PROCESS_WAPAGE_ALIGNBASE_{axis}{camera}", $"PROCESS_WAPAGE_ALIGNBASE_RAGNE_{axis}{camera}") { Camera = camera, Axis = axis };
         }).ToArray();
 
         // @보호 [Wapage] 요청직렬화 - 화면별 서비스 인스턴스가 달라도 같은 PLC 조건을 동시에 변경할 수 없다.
@@ -409,6 +413,30 @@
                 throw new InvalidOperationException("Align 분해능은 양수, Wapage 허용범위는 0 이상의 유한한 값이어야 합니다.");
             return toleranceMm / resolution;
         }
+        // COMMON stores mm per axis. The MELSEC driver applies its own fixed-point scale once.
+        public static IReadOnlyDictionary<string, double> ReadRanges(IReadOnlyList<ST_SYSTEM_PARAMETER> options, ST_WAPAGE_SELECTION selection)
+        {
+            selection.Validate();
+            var ranges = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            if (!selection.Used) return ranges;
+            double ReadNumber(string key)
+            {
+                var text = options.FirstOrDefault(p => p.Use && p.Key.Equals(key, StringComparison.OrdinalIgnoreCase))?.Value;
+                return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && double.IsFinite(number)
+                    ? number : throw new InvalidOperationException($"COMMON > ALIGN의 {key} 값을 확인하세요.");
+            }
+            var resolution = ReadNumber(CSettingManager.AlignCameraResolutionKey);
+            if (resolution <= 0) throw new InvalidOperationException("Align Camera Resolution은 0보다 커야 합니다.");
+            foreach (var p in SelectedPoints(selection))
+            {
+                var mm = ReadNumber(p.ToleranceKey);
+                if (mm < 0 || Math.Round(mm / resolution * 10000, MidpointRounding.AwayFromZero) > int.MaxValue)
+                    throw new InvalidOperationException($"CAM{p.Camera} {p.Axis} Range(mm)는 0 이상이며 MELSEC 전송 범위 안이어야 합니다.");
+                ranges.Add(p.RangeId, ToPixels(mm, resolution));
+            }
+            return ranges;
+        }
+
         public static ST_WAPAGE_ALIGNBASE_POINT[] SelectedPoints(ST_WAPAGE_SELECTION selection) =>
             Points.Where(point => selection.Enabled(point.Camera)).ToArray();
         private static ST_WAPAGE_ALIGNBASE_POINT[] RequiredPoints(ST_WAPAGE_SELECTION selection)
@@ -478,15 +506,19 @@
                 throw new InvalidOperationException("선택한 CAM의 Vision X/Y 값을 먼저 Load해 주세요.");
             return points.Select(point => (point.BaseId, vision[point.VisionId])).ToArray();
         }
-        private static (string Id, double Value)[] RangeValues(ST_WAPAGE_ALIGNBASE_POINT[] points, double pixels)
+        private static (string Id, double Value)[] RangeValues(ST_WAPAGE_ALIGNBASE_POINT[] points, IReadOnlyDictionary<string, double> ranges)
         {
-            if (!double.IsFinite(pixels) || pixels < 0) throw new InvalidOperationException("Wapage Range는 0 이상의 유한한 pixel 값이어야 합니다.");
-            return points.Select(point => (point.RangeId, pixels)).ToArray();
+            return points.Select(p =>
+            {
+                if (!ranges.TryGetValue(p.RangeId, out var pixels) || !double.IsFinite(pixels) || pixels < 0)
+                    throw new InvalidOperationException($"CAM{p.Camera} {p.Axis} Range 설정을 확인하세요.");
+                return (p.RangeId, pixels);
+            }).ToArray();
         }
         public Task<IReadOnlyDictionary<string, double>> SetBase(ST_WAPAGE_SELECTION selection, IReadOnlyDictionary<string, double> vision, CancellationToken token = default)
             => Commit(selection, BaseValues(RequiredPoints(selection), vision), token);
-        public Task<IReadOnlyDictionary<string, double>> SetRange(ST_WAPAGE_SELECTION selection, double pixels, CancellationToken token = default)
-            => Commit(selection, RangeValues(RequiredPoints(selection), pixels), token);
+        public Task<IReadOnlyDictionary<string, double>> SetRange(ST_WAPAGE_SELECTION selection, IReadOnlyDictionary<string, double> ranges, CancellationToken token = default)
+            => Commit(selection, RangeValues(RequiredPoints(selection), ranges), token);
         public Task Publish(ST_WAPAGE_SELECTION selection, CancellationToken token = default) => Commit(selection, [], token);
 
         // Main, Setting and AUTO use the same seven PLC fields. AK is always included
@@ -524,7 +556,7 @@
         public Task PublishDistortion(IReadOnlyCollection<int> groups, IReadOnlyList<double> stageYPositions, CancellationToken token = default) =>
             Write(DistortionValues(groups, stageYPositions), token, "Distortion");
 
-        internal async Task PrepareDistortion(ST_WAPAGE_SELECTION selection, double pixels, IReadOnlyCollection<int> groups,
+        internal async Task PrepareDistortion(ST_WAPAGE_SELECTION selection, IReadOnlyDictionary<string, double> ranges, IReadOnlyCollection<int> groups,
             IReadOnlyList<double> stageYPositions, CancellationToken token)
         {
             selection.Validate();
@@ -534,7 +566,7 @@
                 var points = RequiredPoints(selection);
                 var vision = await ReadValues(points.Select(point => point.VisionId).ToArray(), token).ConfigureAwait(false);
                 control.AddRange(BaseValues(points, vision));
-                control.AddRange(RangeValues(points, pixels));
+                control.AddRange(RangeValues(points, ranges));
             }
             await Commit(selection, control.ToArray(), token).ConfigureAwait(false);
         }
@@ -557,6 +589,18 @@
                 var alias = map.Values.FirstOrDefault(other => other.Use && other != row && CMelsec.OverlapsWords(row, other));
                 if (alias is not null)
                     throw new InvalidOperationException($"{row.Id}({address})와 {alias.Id}({alias.Address})의 MELSEC 영역이 겹칩니다.");
+            }
+
+            foreach (var (id, value) in data)
+            {
+                var point = Points.FirstOrDefault(p => p.RangeId == id);
+                if (point is null) continue;
+                var row = map[id];
+                if (!row.Address.Equals(point.RangeAddress, StringComparison.OrdinalIgnoreCase) ||
+                    row.DeviceNo != map[global].DeviceNo || row.Length != 2 || row.ReadScale != 0.0001 || row.WriteScale != 10000 ||
+                    map.Values.Any(other => other.Use && other != row && CMelsec.OverlapsWords(row, other)))
+                    throw new InvalidOperationException($"CAM{point.Camera} {point.Axis} Range 매핑을 확인하세요. {point.RangeAddress} / 2 Word / ×10000");
+                _ = ExpectedValue(row, value);
             }
 
             await Write([(global, 0)], token).ConfigureAwait(false);

@@ -50,7 +50,6 @@ namespace Drilling.UI
         private const string PmUnlockPasswordKey = "PM_UNLOCK_PASSWORD";
         private static readonly IReadOnlyList<EN_MENU> OperatorMenus = [EN_MENU.Main, EN_MENU.Manual, EN_MENU.Recipe, EN_MENU.Setting, EN_MENU.Correction, EN_MENU.Alarm, EN_MENU.Monitor, EN_MENU.Pm];
         private static bool IsAutoMenu(EN_MENU menu) => menu is EN_MENU.Main or EN_MENU.Alarm;
-        private readonly CMenuItem[] _operatorMenuItems;
         private static readonly IReadOnlyList<EN_EQP_MODULE> HeaderModules = [
             EN_EQP_MODULE.Automation1, 
             EN_EQP_MODULE.Vision, 
@@ -184,8 +183,7 @@ namespace Drilling.UI
                 return new CMenuItem(menu, GetMenuDisplayName(menu));
             }
 
-            _operatorMenuItems = OperatorMenus.Select(BuildCMenuItem).ToArray();
-            Menus = new ObservableCollection<CMenuItem>(_operatorMenuItems);
+            Menus = new ObservableCollection<CMenuItem>(OperatorMenus.Select(BuildCMenuItem));
             _selectedMenu = Menus[0];
             _navigationSelectedMenu = _selectedMenu;
             ApplyMenuAccessForOperationMode();
@@ -313,6 +311,8 @@ namespace Drilling.UI
 
         private void StopDisplayAndManualRequests()
         {
+            _signalTimer?.Stop();
+            _signalTimer = null;
             lock (_screenBuildSync)
             {
                 _screenBuildCts.Cancel();
@@ -433,6 +433,9 @@ namespace Drilling.UI
                 _ = RefreshCurrentScreen();
             }
         }
+
+        public bool IsAutoNavigation { get; private set; }
+        public event EventHandler? IsAutoNavigationChanged;
 
         public CMenuItem? NavigationSelectedMenu
         {
@@ -1000,21 +1003,19 @@ namespace Drilling.UI
 
         private void ApplyMenuAccessForOperationMode()
         {
-            // Keep MAIN and ALARM in the same collection so WPF preserves the
-            // current selection when switching modes. Reuse the original items on return.
             bool auto = _operationMode == EN_SYSTEM_MODE.Auto;
-            for (int i = 0; i < _operatorMenuItems.Length; i++)
+            foreach (var menu in Menus)
             {
-                var menu = _operatorMenuItems[i];
-                // In MANUAL, dimmed PM-locked items still open the unlock prompt.
+                // MANUAL PM lock dims the items but keeps the unlock prompt clickable.
                 menu.IsEnabled = !auto && _pmLockStatus.IsLocked
                     ? menu.Menu == EN_MENU.Pm
                     : CanAccessMenu(menu.Menu);
-                if (auto && !IsAutoMenu(menu.Menu))
-                    Menus.Remove(menu);
-                else if (!auto && (i >= Menus.Count || Menus[i] != menu))
-                    Menus.Insert(i, menu);
             }
+
+            if (IsAutoNavigation == auto)
+                return;
+            IsAutoNavigation = auto;
+            IsAutoNavigationChanged?.Invoke(this, EventArgs.Empty);
         }
 
         private void RefreshOperationModeAccess()
@@ -2503,8 +2504,20 @@ namespace Drilling.UI
             }
         }
 
+        private DispatcherTimer? _signalTimer;
         private void StartClock()
         {
+            // Keep card feedback independent of scanner/recipe updates and of the AUTO control loop.
+            _signalTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(100) };
+            _signalTimer.Tick += (_, _) =>
+            {
+                if (_signalTimer is null || SelectedMenu.Menu != EN_MENU.Main || CurrentScreen?.MainOperating is not { } main)
+                    return;
+                try { main.RefreshSignalIndicators(); }
+                catch (Exception error) { ReportMainLiveStatusError(error); }
+            };
+            _signalTimer.Start();
+
             var timer = new DispatcherTimer
             {
                 Interval = TimeSpan.FromSeconds(1)

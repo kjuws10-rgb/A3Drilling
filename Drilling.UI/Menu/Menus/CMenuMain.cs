@@ -135,15 +135,23 @@
             }
         }
 
-        private void RefreshSequenceStatus(ST_STATION_PROCESS_STATUS snapshot)
+        // Display-only refresh. This never polls equipment, opens a recipe or changes an action.
+        internal void RefreshSignalIndicators() => RefreshSignalIndicators(stationManager.GetStatus());
+
+        private void RefreshSignalIndicators(ST_STATION_PROCESS_STATUS snapshot)
         {
-            var values = interfaceManager.Melsec.GetCachedSnapshot(out var map);
+            var values = interfaceManager.Melsec.GetCachedSnapshot(CMainSequenceStatus.SignalIds, out var map);
             var connections = interfaceManager.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec).ToDictionary(device => device.Number, device => device.IsSimulation ? EN_COMM_STATE.Simulation : device.ConnectionState);
             SequenceStatus.Refresh(values, map, connections, snapshot.SequenceActions, snapshot.StageRequest);
-            SequenceStatus.RefreshZeroLine(snapshot.ZeroLinePrewait, snapshot.ZeroLine);
             if (_selectedParameterTabKey == ParameterTabProtectWindow)
                 ProtectWindow.RefreshSignals(values, map, connections);
             RunOptions.UpdateReviewAble(ReadReviewAble(values.GetValueOrDefault("HANDSHAKE_PRC_REVIEW_ABLE")));
+        }
+
+        private void RefreshSequenceStatus(ST_STATION_PROCESS_STATUS snapshot)
+        {
+            RefreshSignalIndicators(snapshot);
+            SequenceStatus.RefreshZeroLine(snapshot.ZeroLinePrewait, snapshot.ZeroLine);
             SequenceStatus.OpenReviewMonitor = OpenReviewMonitor;
             SequenceStatus.OpenPowerMeasureMonitor = OpenPowerMeasureMonitor;
             SequenceStatus.OpenZeroLineResults = OpenZeroLineResults;
@@ -3188,8 +3196,10 @@
     }
 
     /// <summary>One ordered signal/action flow, using shared communication and execution snapshots.</summary>
-    public sealed class CMainSequenceStatus
+    public sealed class CMainSequenceStatus : INotifyPropertyChanged
     {
+        public event PropertyChangedEventHandler? PropertyChanged;
+        private IReadOnlyList<ST_MELSEC_MAP_DATA>? _sourceMap;
         private string _selectedKey = "DO_READY";
         private (string Cycle, string Scenario)? _lastAutoScenario;
         private IReadOnlyDictionary<string, ST_MELSEC_CACHED_VALUE> _values = new Dictionary<string, ST_MELSEC_CACHED_VALUE>();
@@ -3260,7 +3270,12 @@
         )
         {
             _values = values;
-            _map = map.ToDictionary(row => row.Id, StringComparer.OrdinalIgnoreCase);
+            // CMelsec replaces the read-only map instance on reload.
+            if (!ReferenceEquals(_sourceMap, map))
+            {
+                _map = map.ToDictionary(row => row.Id, StringComparer.OrdinalIgnoreCase);
+                _sourceMap = map;
+            }
             _connections = connections;
             _actions = actions ?? new Dictionary<string, ST_SEQUENCE_ACTION_STATUS>();
             FollowAutoScenario(stageRequest);
@@ -3337,6 +3352,8 @@
             RefreshTabs();
             CardsChanged?.Invoke(this, EventArgs.Empty);
             FlowRowsChanged?.Invoke(this, EventArgs.Empty);
+            PropertyChanged?.Invoke(this, new(nameof(Cards)));
+            PropertyChanged?.Invoke(this, new(nameof(FlowRows)));
         }
 
         private static bool CanShareFlowRow(CMainSequenceCard first, CMainSequenceCard next)
@@ -3502,6 +3519,21 @@
             A("IOF_SIGNALS_CLEAR", "Stage 신호 해제 확인 및 요청·응답 초기화")
         ])
         ];
+
+        // Include inactive tabs so their activity markers and a newly selected tab use the same sample.
+        private static readonly Dictionary<string, Step> SignalSteps = Scenarios.SelectMany(s => s.Steps)
+            .Where(step => step.IsSignal).DistinctBy(step => step.Id, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(step => step.Id, StringComparer.OrdinalIgnoreCase);
+        internal static readonly string[] SignalIds = SignalSteps.Keys
+            .Concat([CMainProtectWindowPanel.CurrentCountId, CMainProtectWindowPanel.TrayCountId,
+                CMainProtectWindowPanel.RequestId, CMainProtectWindowPanel.CompleteId, "HANDSHAKE_PRC_REVIEW_ABLE"])
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+
+        // Monitor and the sequence cards must agree on the meaning of scaled values and busy bits.
+        internal static string? SignalState(string id, double number) =>
+            SignalSteps.TryGetValue(id, out var step)
+                ? CMainSequenceCard.ClassifySignal(number, step.RunningMask, step.EqualsOne)
+                : null;
     }
 
     public sealed record CMainSequenceRow(CMainSequenceCard? Stage, CMainSequenceCard? Process, bool StageFirst)
@@ -3509,8 +3541,9 @@
         public string Arrow => Stage is not null && Process is not null ? StageFirst ? "→" : "←" : "";
     }
 
-    public sealed class CMainSequenceTab(string key, string name) : CBindingBase
+    public sealed class CMainSequenceTab(string key, string name) : INotifyPropertyChanged
     {
+        public event PropertyChangedEventHandler? PropertyChanged;
         private static readonly Brush RunningGreen = CStatusBrush.Frozen(0x2E, 0x8B, 0x57);
         private bool _isSelected;
         private bool _isBlinking;
@@ -3528,18 +3561,25 @@
             if (_isSelected == selected && _isBlinking == blinking)
                 return;
             var blinkChanged = _isBlinking != blinking;
+            var selectionChanged = _isSelected != selected;
             _isSelected = selected;
             _isBlinking = blinking;
-            OnPropertyChanged(nameof(BackgroundBrush));
-            OnPropertyChanged(nameof(BorderBrush));
+            if (selectionChanged) PropertyChanged?.Invoke(this, new(nameof(IsSelected)));
+            PropertyChanged?.Invoke(this, new(nameof(BackgroundBrush)));
+            PropertyChanged?.Invoke(this, new(nameof(BorderBrush)));
             if (blinkChanged)
+            {
+                PropertyChanged?.Invoke(this, new(nameof(IsBlinking)));
                 IsBlinkingChanged?.Invoke(this, EventArgs.Empty);
+            }
         }
     }
 
     public sealed class CMainSequenceCard(string id, string title, string owner, bool isSignal, int order, bool compact = false,
-        int runningMask = 0, bool equalsOne = false) : CBindingBase
+        int runningMask = 0, bool equalsOne = false) : INotifyPropertyChanged
     {
+        public event PropertyChangedEventHandler? PropertyChanged;
+        private void OnPropertyChanged(string property) => PropertyChanged?.Invoke(this, new(property));
         private static readonly Brush Yellow = CStatusBrush.Frozen(0xFF, 0xD9, 0x66);
         private static readonly Brush Green = CStatusBrush.Frozen(0x2E, 0x8B, 0x57);
         private static readonly Brush Red = CStatusBrush.Frozen(0xE6, 0x21, 0x21);
@@ -3572,8 +3612,8 @@
         public string State => _state;
         public string Detail => _detail;
         public bool IsBlinking => State == "RUNNING";
-        public Brush StateBrush => State is "ON" or "RUNNING" or "DONE" ? Green : State is "OFF" or "WAIT" ? Yellow : Red;
-        public Brush TextBrush => State is "OFF" or "WAIT" ? Brushes.Black : Brushes.White;
+        public Brush StateBrush => State is "ON" or "RUNNING" or "DONE" ? Green : State is "OFF" or "WAIT" or "WAIT DATA" ? Yellow : Red;
+        public Brush TextBrush => State is "OFF" or "WAIT" or "WAIT DATA" ? Brushes.Black : Brushes.White;
 
         internal void RefreshSignal(ST_MELSEC_MAP_DATA? row, ST_MELSEC_CACHED_VALUE? value, bool connected)
         {
@@ -3602,6 +3642,11 @@
             double number;
             try { number = value.Value is null ? double.NaN : Convert.ToDouble(value.Value, CultureInfo.InvariantCulture); }
             catch (Exception exception) when (exception is FormatException or InvalidCastException or OverflowException) { return "ERROR"; }
+            return ClassifySignal(number, runningMask, equalsOne);
+        }
+
+        internal static string ClassifySignal(double number, int runningMask = 0, bool equalsOne = false)
+        {
             if (!double.IsFinite(number)) return "ERROR";
             // The MCC busy WORD is unscaled; other bits must never imply Align activity.
             // Available/complete use already-scaled equality to 1, as in Manual MOF.
@@ -3627,14 +3672,23 @@
 
         private void Apply(string state, string detail)
         {
-            if (SetProperty(ref _state, state, nameof(State)))
+            var stateChanged = _state != state;
+            var detailChanged = _detail != detail;
+            var wasBlinking = IsBlinking;
+            _state = state;
+            _detail = detail;
+            if (stateChanged)
             {
+                OnPropertyChanged(nameof(State));
                 OnPropertyChanged(nameof(StateBrush));
                 OnPropertyChanged(nameof(TextBrush));
-                IsBlinkingChanged?.Invoke(this, EventArgs.Empty);
+                if (wasBlinking != IsBlinking)
+                {
+                    OnPropertyChanged(nameof(IsBlinking));
+                    IsBlinkingChanged?.Invoke(this, EventArgs.Empty);
+                }
             }
-
-            SetProperty(ref _detail, detail, nameof(Detail));
+            if (detailChanged) OnPropertyChanged(nameof(Detail));
         }
     }
 

@@ -7639,7 +7639,9 @@ namespace Drilling.UI.Menu.Menus
                 if (sample is { IsValid: true })
                 {
                     var value = FormatFeedback(sample.Value);
-                    UpdateReadValue(value, value == "ERR" && _type != EN_MELSEC_DATA_TYPE.String ? "ERROR" : lastOnly ? "LAST" : "OK");
+                    // Two distinct signal states can round to the same displayed number.
+                    UpdateReadValue(value, value == "ERR" && _type != EN_MELSEC_DATA_TYPE.String ? "ERROR" : lastOnly ? "LAST" : "OK",
+                        !Equals(previous?.Value, sample.Value));
                 }
                 else
                 {
@@ -7669,7 +7671,7 @@ namespace Drilling.UI.Menu.Menus
             _ => "ERR"
         };
 
-        private void UpdateReadValue(string value, string state)
+        private void UpdateReadValue(string value, string state, bool sampleChanged = false)
         {
             var valueChanged = SetProperty(ref _readValue, value, nameof(ReadValue));
             var stateChanged = SetProperty(ref _state, state, nameof(State));
@@ -7678,7 +7680,7 @@ namespace Drilling.UI.Menu.Menus
                 OnPropertyChanged(nameof(StateBrush));
             }
 
-            if (valueChanged || stateChanged)
+            if (valueChanged || stateChanged || sampleChanged)
             {
                 OnPropertyChanged(nameof(ValueBrush));
             }
@@ -7751,8 +7753,29 @@ namespace Drilling.UI.Menu.Menus
         {
             get
             {
-                return State is "ERROR" or "OFFLINE" or "STALE" ? CStatusBrush.Offline
-                    : string.IsNullOrWhiteSpace(ReadValue) || ReadValue == "-" ? CStatusBrush.Muted : CStatusBrush.Simul;
+                if (State != "OK") return StateBrush;
+                // Use the unrounded cache value. OK in the State column describes communication only.
+                var number = _sample?.Value is bool bit ? (bit ? 1d : 0d) : CMelsecCachePresentation.NumericValue(_sample?.Value);
+                if (Id.Equals("OPTIC_EQ_RUN_ABLE", StringComparison.OrdinalIgnoreCase))
+                    return number == 101 ? CStatusBrush.Online : CStatusBrush.Offline;
+
+                if (Id.Equals("OPTIC_ALIVE", StringComparison.OrdinalIgnoreCase))
+                    return number switch { 0 => CStatusBrush.Wait, 1 or 10000 => CStatusBrush.Online, _ => CStatusBrush.Offline };
+
+                var signal = CMainSequenceStatus.SignalState(Id, number);
+                if (signal is null && (_type == EN_MELSEC_DATA_TYPE.Bit ||
+                    Id.StartsWith("HANDSHAKE_", StringComparison.OrdinalIgnoreCase) ||
+                    Id.Equals(CMelsec.ProcessAliveId, StringComparison.OrdinalIgnoreCase) ||
+                    Id.Equals(CMainProtectWindowPanel.RequestId, StringComparison.OrdinalIgnoreCase) ||
+                    Id.Equals(CMainProtectWindowPanel.CompleteId, StringComparison.OrdinalIgnoreCase)))
+                    signal = CMainSequenceCard.ClassifySignal(number);
+                return signal switch
+                {
+                    "ON" or "RUNNING" => CStatusBrush.Online,
+                    "OFF" => CStatusBrush.Wait,
+                    "ERROR" => CStatusBrush.Offline,
+                    _ => CStatusBrush.Simul // Preserve the existing numeric readout for positions, counts and text.
+                };
             }
         }
     }

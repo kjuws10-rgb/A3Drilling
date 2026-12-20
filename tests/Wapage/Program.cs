@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using Drilling.Common.Correction;
 using Drilling.Common.Interface;
@@ -5,7 +6,7 @@ using Drilling.Common.Managers;
 using Drilling.File.JHMI;
 using Selection = Drilling.Common.Managers.ST_WAPAGE_SELECTION;
 
-// dotnet run --project tests/Wapage [-- <Config directory with 12.18.1 defaults>]
+// dotnet run --project tests/Wapage [-- <Config directory with 12.20.10 defaults>]
 // All writes go to the dictionary below or a newly created temporary directory.
 static void Check(bool ok, string scenario)
 {
@@ -66,6 +67,11 @@ try
     var setting = new CSettingFile(temp.FullName);
     var manager = new CSettingManager(setting, null!, null!);
     var options = setting.Load(EN_SETTING_TAB.Option);
+    var points = CAlignWapageService.Points;
+    Check(points.Count == 8 && points.Select(p => p.ToleranceKey).Distinct().Count() == 8, "Eight CAM axis settings");
+    Check(points.All(p => options.Single(o => o.Key == p.ToleranceKey) is { Use: true, Show: true, Unit: "mm", Group: "ALIGN" }),
+        "Eight visible ALIGN tolerances in mm");
+    Check(!options.Any(p => p.Show && p.Key == CSettingManager.WapageAlignBaseToleranceKey), "Hide common tolerance");
     Check(Selection.Read(options) == new Selection(false, 15), "Default OFF / stored CAM1-4");
     Check(ids.All(id => options.Single(p => p.Key == id).Show == (id == global)), "Setting visibility");
     var saved = options.Where(p => ids.Contains(p.Key)).Select(p => p with
@@ -87,6 +93,41 @@ try
     await Reject(() => { manager.SaveSection(EN_SETTING_TAB.Option, empty); return Task.CompletedTask; }, "No CAM selected while enabled");
     Check(Selection.Read(setting.Load(EN_SETTING_TAB.Option)) == new Selection(true, 5), "Rejected save does not change file");
     Check(unrelated.SequenceEqual(UnrelatedRows()), "Preserve unrelated config");
+
+    // Legacy form and stored value can differ. Loading must not rewrite the user's files.
+    var oldRoot = Directory.CreateDirectory(Path.Combine(temp.FullName, "legacy"));
+    var oldForm = Path.Combine(oldRoot.FullName, "JHMI_SETTING.csv");
+    var oldPath = Path.Combine(oldRoot.CreateSubdirectory("Setting").FullName, "Setting.csv");
+    const string shared = CSettingManager.WapageAlignBaseToleranceKey;
+    File.WriteAllLines(oldForm, [
+        "TAB,GROUP,NAME,DISPLAY NAME,DATA TYPE,UNIT,SHOW,USE,VALUE,MIN,MAX,DESCRIPTION",
+        $"OPTION,ALIGN,{shared},Legacy tolerance,DOUBLE,mm,1,1,0.08,0,0,Legacy"]);
+    File.WriteAllLines(oldPath, ["TAB,NAME,VALUE", "OPTION,UNRELATED,keep"]);
+    var legacyManager = new CSettingManager(new CSettingFile(oldRoot.FullName), null!, null!);
+    ST_SYSTEM_PARAMETER[] OldRanges() => legacyManager.ReloadSection(EN_SETTING_TAB.Option)
+        .Where(p => CSettingManager.IsWapageToleranceKey(p.Key)).ToArray();
+    Check(OldRanges() is { Length: 8 } initial && initial.All(p => p.Value == "0.08"), "Custom form default without stored value");
+    File.AppendAllLines(oldPath, [$"OPTION,{shared},0.05"]);
+    var beforeLoad = File.ReadAllBytes(oldPath);
+    var beforeForm = File.ReadAllBytes(oldForm);
+    Check(OldRanges().All(p => p.Value == "0.05") && beforeLoad.SequenceEqual(File.ReadAllBytes(oldPath)), "Legacy 0.05 mm read only");
+    var x2 = CSettingManager.WapageToleranceKey(2, "X");
+    var y3 = CSettingManager.WapageToleranceKey(3, "Y");
+    File.AppendAllLines(oldPath, [$"OPTION,{x2},0.022"]);
+    var edit = OldRanges().Single(p => p.Key == y3);
+    legacyManager.SaveSection(EN_SETTING_TAB.Option, [edit with { Value = "0.073" }]);
+    Check(OldRanges().All(p => p.Value == (p.Key == x2 ? "0.022" : p.Key == y3 ? "0.073" : "0.05")),
+        "Partial edit keeps explicit axes and inherited mm");
+    var afterSave = File.ReadAllLines(oldPath);
+    Check(afterSave.Contains("OPTION,UNRELATED,keep") && afterSave.Contains($"OPTION,{shared},0.05") &&
+        beforeForm.SequenceEqual(File.ReadAllBytes(oldForm)), "Preserve legacy and unrelated settings");
+    foreach (var invalid in new[] { "-0.01", "1000000", "NaN" })
+    {
+        await Reject(() => { legacyManager.SaveSection(EN_SETTING_TAB.Option, [edit with { Value = invalid }]); return Task.CompletedTask; },
+            $"Invalid tolerance save {invalid}");
+        Check(afterSave.SequenceEqual(File.ReadAllLines(oldPath)), "Rejected range save does not change settings");
+    }
+    Console.WriteLine("PASS Wapage legacy default, stored tolerance, partial override and preservation");
 
     var memory = new Dictionary<string, int>();
     var writes = new List<(string Id, int Raw)>();
@@ -110,7 +151,29 @@ try
     using var guard = CAlignWapageService.Enter();
     await Reject(() => { using var other = CAlignWapageService.Enter(); return Task.CompletedTask; }, "Concurrent editor");
     var prepare = typeof(CAlignWapageService).GetMethod("PrepareDistortion", BindingFlags.Instance | BindingFlags.NonPublic)!;
-    var points = CAlignWapageService.Points;
+    Task Auto(Selection selection, IReadOnlyDictionary<string, double> ranges) =>
+        (Task)prepare.Invoke(io, [selection, ranges, new[] { 0, 2 }, new[] { 930d, 730d, 530d }, CancellationToken.None])!;
+    const string resolution = CSettingManager.AlignCameraResolutionKey;
+    const decimal mmPerPixel = 0.00345m;
+    var mm = new Dictionary<string, decimal> { [resolution] = mmPerPixel };
+    var rawRanges = new Dictionary<string, int>();
+    for (int i = 0; i < 8; i++)
+    {
+        var camera = i % 4 + 1;
+        var axis = i < 4 ? "X" : "Y";
+        var point = points.Single(p => p.Camera == camera && p.Axis == axis);
+        var key = $"{shared}_CAM{camera}_{axis}";
+        var address = $"W{0x80A0 + i * 2:X}";
+        var row = rows[point.RangeId];
+        Check(point.ToleranceKey == key && point.RangeId == $"PROCESS_WAPAGE_ALIGNBASE_RAGNE_{axis}{camera}" &&
+            row.Address == address && row.Length == 2 && row.ReadScale == 0.0001 && row.WriteScale == 10000,
+            $"CAM{camera} {axis} → {address}");
+        mm[key] = (i + 1) * 0.011m;
+        rawRanges[point.RangeId] = (int)Math.Round(mm[key] / mmPerPixel * 10000m, MidpointRounding.AwayFromZero);
+    }
+    var axisOptions = options.Where(p => mm.ContainsKey(p.Key))
+        .Select(p => p with { Value = mm[p.Key].ToString(CultureInfo.InvariantCulture) }).ToArray();
+    Check(axisOptions.Length == 9 && rawRanges.Values.Distinct().Count() == 8, "Distinct ranges + resolution");
     foreach (var enabled in new[] { false, true })
     for (int mask = 0; mask <= 15; mask++)
     {
@@ -121,10 +184,17 @@ try
         if (enabled && mask == 0)
         {
             await Reject(() => io.Publish(selection), "Empty CAM set");
+            await Reject(() => Task.FromResult(CAlignWapageService.ReadRanges(axisOptions, selection)), "Empty selection range");
+            await Reject(() => Auto(selection, new Dictionary<string, double>()), "Empty AUTO CAM set");
+            await Reject(() => io.SetRange(selection, new Dictionary<string, double>()), "Empty manual CAM set");
             Check(writes.Count == 0, "Empty selection must not write");
             continue;
         }
-        await (Task)prepare.Invoke(io, [selection, 25d, new[] { 0, 2 }, new[] { 930d, 730d, 530d }, CancellationToken.None])!;
+        var selected = points.Where(p => selection.Enabled(p.Camera)).ToArray();
+        var ranges = CAlignWapageService.ReadRanges(axisOptions, selection);
+        Check(ranges.Count == selected.Length && selected.All(p =>
+            Math.Abs(ranges[p.RangeId] - (double)(mm[p.ToleranceKey] / mmPerPixel)) < 1e-10), "Selected axis mm → pixels");
+        await Auto(selection, ranges);
         Check(writes.First() == (global, 0) && (!enabled || writes.Last() == (global, 10000)), "Global enable order");
         Check(memory["PROCESS_DISTORTION_COUNT"] == 20000, "Independent Distortion");
         for (int index = 0; index < 5; index++)
@@ -137,16 +207,31 @@ try
             bool active = enabled && (mask & (1 << (point.Camera - 1))) != 0;
             Check(reads.Contains(point.VisionId) == active && memory.ContainsKey(point.BaseId) == active &&
                 memory.ContainsKey(point.RangeId) == active, $"CAM {point.Camera} mask {mask}");
-            if (active) Check(memory[point.BaseId] == 12345 && memory[point.RangeId] == 250000, "X/Y + range");
+            if (active) Check(memory[point.BaseId] == 12345 && memory[point.RangeId] == rawRanges[point.RangeId], "AUTO X/Y + range");
         }
-        if (!enabled) continue;
+        writes.Clear();
+        reads.Clear();
+        if (!enabled)
+        {
+            await Reject(() => io.SetRange(selection, ranges), "Manual range while OFF");
+            Check(writes.Count == 0 && reads.Count == 0, "Manual OFF has no I/O");
+            continue;
+        }
         var loaded = await io.Load(selection);
-        var selected = points.Where(p => selection.Enabled(p.Camera)).ToArray();
         Check(loaded.Count == selected.Length * 3, "Manual load");
         await io.SetBase(selection, selected.ToDictionary(p => p.VisionId, p => loaded[p.VisionId]), default);
-        await io.SetRange(selection, CAlignWapageService.ToPixels(0.1, 0.004), default);
         Check(points.Where(p => !selection.Enabled(p.Camera)).All(p => !reads.Contains(p.VisionId) &&
             !memory.ContainsKey(p.BaseId) && !memory.ContainsKey(p.RangeId)), "Skip unselected CAMs");
+        memory.Clear();
+        writes.Clear();
+        reads.Clear();
+        var result = await io.SetRange(selection, ranges);
+        Check(writes.First() == (global, 0) && writes.Last() == (global, 10000) && writes.Count == 6 + selected.Length,
+            "Manual Range writes flags plus selected axes only");
+        Check(selected.All(p => memory[p.RangeId] == rawRanges[p.RangeId] && reads.Contains(p.RangeId) &&
+            Math.Abs(result[p.RangeId] - rawRanges[p.RangeId] / 10000d) < 1e-9), "Manual X/Y readback");
+        Check(points.Where(p => !selection.Enabled(p.Camera)).All(p =>
+            !reads.Contains(p.RangeId) && !memory.ContainsKey(p.RangeId)), "Manual skip unselected range");
     }
 
     writes.Clear();
@@ -177,6 +262,49 @@ try
 
     var choice = new Selection(true, 5);
     writes.Clear();
+    var validRanges = CAlignWapageService.ReadRanges(axisOptions, choice);
+    var lastId = points.Single(p => p.Camera == 3 && p.Axis == "Y").RangeId;
+    var last = rows[lastId];
+    ST_SYSTEM_PARAMETER[] ReplaceOption(string key, string value) =>
+        axisOptions.Select(p => p.Key == key ? p with { Value = value } : p).ToArray();
+    Task ReadOptions(ST_SYSTEM_PARAMETER[] values) => Task.FromResult(CAlignWapageService.ReadRanges(values, choice));
+    await Reject(() => ReadOptions(axisOptions.Where(p => p.Key != y3).ToArray()), "Missing CAM3 Y");
+    await Reject(() => ReadOptions(axisOptions.Where(p => p.Key != resolution).ToArray()), "Missing resolution");
+    await Reject(() => ReadOptions(ReplaceOption(resolution, "0")), "Zero resolution");
+    await Reject(() => ReadOptions(ReplaceOption(y3, "-0.001")), "Negative mm");
+    await Reject(() => ReadOptions(ReplaceOption(y3, "Infinity")), "Non-finite mm");
+    await Reject(() => ReadOptions(ReplaceOption(y3, "1000")), "Raw Int32 overflow after mm conversion");
+    Check(CAlignWapageService.ReadRanges(ReplaceOption(y3, "0"), choice)[lastId] == 0, "Zero mm allowed");
+    Check(CAlignWapageService.ReadRanges(ReplaceOption(x2, "-1"), choice).Count == 4, "Ignored unselected CAM2");
+    async Task RejectRange(IReadOnlyDictionary<string, double> ranges, string reason)
+    {
+        await Reject(() => io.SetRange(choice, ranges), "Manual " + reason);
+        await Reject(() => Auto(choice, ranges), "AUTO " + reason);
+        Check(writes.Count == 0, "Invalid range must not partially write: " + reason);
+    }
+    var partial = new Dictionary<string, double>(validRanges);
+    partial.Remove(lastId);
+    await RejectRange(partial, "incomplete axis values");
+    foreach (var invalid in new[] { -1d, double.NaN, double.PositiveInfinity, 214748.3648d })
+        await RejectRange(new Dictionary<string, double>(validRanges) { [lastId] = invalid }, "invalid pixels");
+    foreach (var invalid in new[] { last with { Address = "W80B0" }, last with { Length = 1 }, last with { Use = false },
+        last with { ReadScale = 1 }, last with { WriteScale = 1 }, last with { Direction = EN_MELSEC_DIRECTION.In } })
+    {
+        rows[lastId] = invalid;
+        await RejectRange(validRanges, "invalid range map");
+    }
+    rows.Remove(lastId);
+    await RejectRange(validRanges, "missing range map");
+    rows[lastId] = last;
+    rows.Add("OVERLAP", last with { Id = "OVERLAP", Address = "W80AD" });
+    await RejectRange(validRanges, "CAM3 Y second word collision");
+    rows.Remove("OVERLAP");
+    mismatch = lastId;
+    await Reject(() => io.SetRange(choice, validRanges), "Range readback mismatch");
+    Check(memory[global] == 0 && !writes.Contains((global, 10000)), "Do not enable after invalid Range readback");
+    mismatch = null;
+    writes.Clear();
+    Console.WriteLine("PASS Wapage eight independent axes, range map, missing data, limits and readback");
     var original = rows[global];
     foreach (var bad in new[] { original with { Length = 1 }, original with { Address = "W8080" }, original with { WriteScale = 1 }, original with { Use = false } })
     {
