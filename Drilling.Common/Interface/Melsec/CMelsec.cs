@@ -3151,8 +3151,6 @@ namespace Drilling.Common.Interface
         private void SetItemState(PollItem item, EN_MELSEC_CACHE_STATE state, string message)
         {
             var id = NormalizeId(item.Data.Id);
-            if (id == _opticAliveId)
-                _opticAlive.Reset();
             if (id == _opticRunAbleId)
                 _opticFaultRevision++;
             if (!_cachedValues.TryGetValue(id, out var previous) ||
@@ -3277,7 +3275,7 @@ namespace Drilling.Common.Interface
                         && Stopwatch.GetElapsedTime(_lastMonitorPoll).TotalMilliseconds >= MonitorServiceIntervalMs
                         && FindPendingMonitorBlock(now) is { } pending)
                     {
-                        // 지연된 OPTIC 표본은 화면 요청보다 먼저 수신한다. 유효성 판정과 타임아웃은 그대로 둔다.
+                        // 지연된 OPTIC 표본은 화면 요청보다 먼저 수신한다.
                         selected = LateOpticBlock(_opticAliveId, now) ?? LateOpticBlock(_opticRunAbleId, now) ?? pending;
                         if (selected != block)
                             _nextPollBlock = index;
@@ -3328,7 +3326,6 @@ namespace Drilling.Common.Interface
 
                 var started = Stopwatch.GetTimestamp();
                 var words = ReadWords(first, selected.Address, selected.WordCount, CancellationToken.None, suppressLog: true);
-                var receivedMs = Environment.TickCount64;
                 var received = Stopwatch.GetTimestamp();
                 var updatedAt = DateTimeOffset.UtcNow;
                 var cycle = ReadCycleNo;
@@ -3347,9 +3344,6 @@ namespace Drilling.Common.Interface
                             && (previousQuality != EN_MELSEC_CACHE_STATE.Valid || !Equals(previous?.Value, pair.Value)))
                             NotifyStageChange();
                         _cachedValues[id] = new(id, pair.Value, EN_MELSEC_CACHE_STATE.Valid, updatedAt, cycle, "");
-                        // @통신 [MELSEC] OPTIC 수신 - 새 폴링 응답만 ALIVE 표본으로 사용한다. 화면 조회는 제외한다.
-                        if (id == _opticAliveId)
-                            ObserveOpticAlive(pair.Item, pair.Value, receivedMs, IsSimulation(connection));
                         if (id == _opticRunAbleId && (pair.Value is not 101 || previousQuality == EN_MELSEC_CACHE_STATE.Stale))
                             _opticFaultRevision++;
                         if (!selected.MonitorOnly)

@@ -107,7 +107,6 @@ namespace Drilling.UI
         private EN_SYSTEM_MODE _operationMode = EN_SYSTEM_MODE.Manual;
         private EN_AUTO_CYCLE_STATE _autoCycleState = EN_AUTO_CYCLE_STATE.Ready;
         private bool _isAutoSequenceInitializing;
-        private bool _opticRunAlarmPending;
         private CancellationTokenSource? _autoCycleCts;
         private TaskCompletionSource<bool>? _autoCycleCompletion;
         private EN_UI_THEME _currentTheme = EN_UI_THEME.Light;
@@ -821,26 +820,9 @@ namespace Drilling.UI
 
         private void FinishOpticAuto()
         {
-            if (!_stationManager.StageRequests.LeaveOpticAuto()) return;
-            _opticRunAlarmPending = true;
-            ReportOpticRunAlarm();
-            if (_opticRunAlarmPending)
-                CRecipeConfirmDialog.ShowWarning("OPTIC W400A · AUTO 해제", StatusMessage);
-        }
-
-        private void ReportOpticRunAlarm()
-        {
-            const string id = "OPTIC_EQ_RUN_UNABLE";
-            // The catalog may still be loading. Never substitute another alarm or a HEAVY stop.
-            if (!_alarmManager.GetDefinitionsSnapshot().Rows.Any(row => row is { Code: 1320, Level: "LIGHT" }
-                && row.Id.Equals(id, StringComparison.OrdinalIgnoreCase)))
-            {
-                StatusMessage = "OPTIC W400A Run Able 이상 · 알람 목록 1320 LIGHT 등록 확인 필요";
-                return;
-            }
-            _alarmManager.SetAlarm(id);
-            _opticRunAlarmPending = false;
-            StatusMessage = "OPTIC W400A Run Able 이상으로 AUTO 해제 · MANUAL";
+            // AUTO 종료 상태는 정리하되 W400A 이탈은 상태 표시로만 안내한다.
+            if (_stationManager.StageRequests.LeaveOpticAuto())
+                StatusMessage = "OPTIC W400A Run Able 이상으로 AUTO 해제 · MANUAL";
         }
 
         private async Task InitializeAutoSequence()
@@ -2485,8 +2467,6 @@ namespace Drilling.UI
                 {
                     CurrentDateText = DateTime.Now.ToString("yyyy-MM-dd");
                     CurrentTimeText = DateTime.Now.ToString("HH:mm:ss");
-                    if (_opticRunAlarmPending)
-                        ReportOpticRunAlarm();
                     if (_operationMode == EN_SYSTEM_MODE.Auto)
                     {
                         var requests = _stationManager.StageRequests;

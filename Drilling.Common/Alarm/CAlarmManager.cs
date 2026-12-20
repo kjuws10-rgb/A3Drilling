@@ -434,21 +434,13 @@
             CAutomationManager automation, 
             Func<ST_DEVICE_STATUS> readDeviceSnapshot, 
             CInterLockManager interLocks,
-            Action<Exception>? reportError = null,
-            Func<bool>? consumeOpticAliveAlarm = null
+            Action<Exception>? reportError = null
         )
         {
             EnsureDefinitionsRequested();
             ArgumentNullException.ThrowIfNull(readDeviceSnapshot);
             var temperatures = new CScannerTemperatureAlarmMonitor(this, settings, automation);
             StartMonitoringChecks([token =>
-            {
-                // @알람 [OPTIC] 화면이 열리지 않아도 감시한다. 중복 방지와 이력, RESET은 공통 알람 정책을 따른다.
-                token.ThrowIfCancellationRequested();
-                if (consumeOpticAliveAlarm?.Invoke() == true)
-                    SetAlarm("OPTIC_ALIVE_TIMEOUT");
-                return null;
-            }, token =>
             {
                 token.ThrowIfCancellationRequested();
                 temperatures.Check();

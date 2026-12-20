@@ -78,52 +78,33 @@ static class Program
     // Optional argument: path to the matching Config folder. Tests never update that folder.
     static async Task VerifyOpticAlarm(string? config)
     {
-        const string id = "OPTIC_ALIVE_TIMEOUT";
-        const string runId = "OPTIC_EQ_RUN_UNABLE";
+        static bool IsOpticAlarm(ST_ALARM_DEFINITION row) =>
+            row.Code is 1319 or 1320 || row.Id.Equals("OPTIC_ALIVE_TIMEOUT", StringComparison.OrdinalIgnoreCase) ||
+            row.Id.Equals("OPTIC_EQ_RUN_UNABLE", StringComparison.OrdinalIgnoreCase);
+        const string testId = "TEST";
         var temp = System.IO.Directory.CreateTempSubdirectory("optic-alarm-");
         try
         {
             var catalog = new CAlarmListFile(temp.FullName);
             System.IO.File.WriteAllText(catalog.FilePath,
                 "CODE,GROUP,ID,LEVEL,CAUSE,SOLUTION,CIM_ADRESS\n1,TEST,TEST,LIGHT,test,test,\n");
-            var defaults = catalog.Load();
-            var fallback = defaults.Single(r => r.Id == id);
-            var runFallback = defaults.Single(r => r.Id == runId);
-            Require(runFallback is { Code: 1320, Group: "OPTIC", Level: "LIGHT" }, "W400A legacy fallback");
+            Require(!catalog.Load().Any(IsOpticAlarm), "Do not inject OPTIC alarms into legacy catalogs");
             if (config != null)
-            {
-                catalog = new CAlarmListFile(config);
-                Require(System.IO.File.ReadLines(catalog.FilePath).Count(line => line.StartsWith($"1319,OPTIC,{id},LIGHT,")) == 1,
-                    "Config alarm entry");
-                Require(System.IO.File.ReadLines(catalog.FilePath).Count(line => line.StartsWith($"1320,OPTIC,{runId},LIGHT,")) == 1,
-                    "W400A Config alarm entry");
-                var configured = catalog.Load();
-                Require(configured.Single(r => r.Id == id) == fallback && configured.Single(r => r.Id == runId) == runFallback,
-                    "Config and legacy defaults differ");
-            }
+                Require(!new CAlarmListFile(config).Load().Any(IsOpticAlarm), "Unexpected OPTIC alarm in Config");
+            Console.WriteLine("PASS no OPTIC alarms 1319 or 1320 in catalog");
+
             var history = new History();
             var alarms = new CAlarmManager(history);
             alarms.InitializeDefinitions(catalog);
-            Require(alarms.SetAlarm(id) && !alarms.SetAlarm(id), "Suppress duplicate ALIVE alarms");
-            Require(alarms.CurAlarm.Single() is { Code: 1319, Severity: EN_ALARM_LEVEL.Warning }, "ALIVE level");
+            Require(alarms.SetAlarm(testId) && !alarms.SetAlarm(testId), "Suppress duplicate test alarms");
+            Require(alarms.CurAlarm.Single() is { Id: testId, Code: 1, Severity: EN_ALARM_LEVEL.Warning }, "Test warning level");
             await alarms.FlushHistoryAsync();
-            Require(history.Count == 1, "Duplicate ALIVE history");
+            Require(history.Count == 1, "Duplicate test alarm history");
             alarms.Reset();
-            Require(alarms.CurAlarm.Count == 0 && alarms.SetAlarm(id), "Re-arm on RESET");
+            Require(alarms.CurAlarm.Count == 0 && alarms.SetAlarm(testId), "Re-arm test alarm on RESET");
             await alarms.FlushHistoryAsync();
-            Require(history.Count == 2, "Record recurrence");
-            Console.WriteLine("PASS OPTIC_ALIVE_TIMEOUT 1319 LIGHT, catalog, deduplication, history and RESET");
-
-            Require(alarms.SetAlarm(runId) && !alarms.SetAlarm(runId), "Suppress duplicate W400A alarms");
-            Require(alarms.CurAlarm.Count == 2 && alarms.CurAlarm.Single(a => a.Id == runId) is
-                { Code: 1320, Severity: EN_ALARM_LEVEL.Warning }, "W400A is independent of ALIVE");
-            await alarms.FlushHistoryAsync();
-            Require(history.Count == 3, "Duplicate W400A history");
-            alarms.Reset();
-            Require(alarms.CurAlarm.Count == 0 && alarms.SetAlarm(runId), "Re-arm W400A on RESET");
-            await alarms.FlushHistoryAsync();
-            Require(history.Count == 4 && alarms.CurAlarm.Single().Id == runId, "Standalone W400A recurrence");
-            Console.WriteLine("PASS OPTIC_EQ_RUN_UNABLE 1320 LIGHT, independent history, deduplication and RESET");
+            Require(history.Count == 2 && alarms.CurAlarm.Single().Id == testId, "Test alarm recurrence");
+            Console.WriteLine("PASS LIGHT test alarm history, deduplication and RESET");
         }
         finally { temp.Delete(true); }
     }

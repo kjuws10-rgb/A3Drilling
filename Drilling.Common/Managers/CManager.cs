@@ -269,7 +269,7 @@ public sealed class CManager
         _alarmManager.EnsureDefinitionsRequested();
         _alarmMotorSnapshots.Start();
         _alarmManager.StartMonitoring(_settingManager, _automationManager, ReadAlarmDeviceSnapshot, _interLockManager,
-            exception => CProgramOpenLog.Write("ALARM_MONITOR_FAILED", exception), _interfaceManager.Melsec.ConsumeOpticAliveAlarm);
+            exception => CProgramOpenLog.Write("ALARM_MONITOR_FAILED", exception));
     }
 
     public async Task StopBackgroundMonitoring()
