@@ -2289,7 +2289,26 @@
                 open.Activate(); return;
             }
             var panel = new CMainDistortionResultsPanel();
-            void Refresh() => panel.Apply(stationManager?.StageRequests.DistortionSnapshot);
+            void Refresh()
+            {
+                var id = selectedRecipeIdProvider()?.Trim();
+                if (string.IsNullOrEmpty(id))
+                {
+                    panel.Apply(null);
+                    return;
+                }
+
+                // The 250 ms UI timer only consumes published frames and the selected recipe's cache.
+                var requests = stationManager?.StageRequests;
+                var live = requests?.Status.Scenario == "DISTORTION" && requests.IsRunning ? requests.DistortionSnapshot : null;
+                if (live is not null && live.Recipe.Id.Equals(id, StringComparison.OrdinalIgnoreCase))
+                    panel.Apply(live);
+                else
+                {
+                    var saved = recipeManager.GetSavedDistortion(id);
+                    panel.Apply(saved is not null && saved.Recipe.Id.Equals(id, StringComparison.OrdinalIgnoreCase) ? saved : null, isSaved: true);
+                }
+            }
             Refresh();
             var layout = new System.Windows.Controls.DockPanel { Margin = new Thickness(12) };
             var banner = new System.Windows.Controls.StackPanel { Margin = new Thickness(4, 0, 4, 10) };
@@ -2395,16 +2414,19 @@
     public sealed class CMainDistortionResultsPanel : INotifyPropertyChanged
     {
         private ST_DISTORTION_MEASUREMENT_SNAPSHOT? _shown;
+        private bool _showingSaved;
         public event PropertyChangedEventHandler? PropertyChanged;
         public CAlignDistortionPanel Preview { get; } = new();
         public string Header { get; private set; } = "AUTO Distortion · 측정 결과";
         public string Status { get; private set; } = "측정 결과 대기";
-        public void Apply(ST_DISTORTION_MEASUREMENT_SNAPSHOT? frame)
+        public void Apply(ST_DISTORTION_MEASUREMENT_SNAPSHOT? frame, bool isSaved = false)
         {
-            if (ReferenceEquals(frame, _shown)) return;
-            if (frame is null || frame.RunId != _shown?.RunId)
+            if (ReferenceEquals(frame, _shown) && isSaved == _showingSaved) return;
+            if (frame is null || _shown is null || frame.RunId != _shown.RunId || isSaved != _showingSaved ||
+                !frame.Recipe.Id.Equals(_shown.Recipe.Id, StringComparison.OrdinalIgnoreCase))
                 Preview.Update(null); // A new Glass cannot inherit a previous Glass's LastLoad.
             _shown = frame;
+            _showingSaved = isSaved;
             if (frame is null)
             {
                 Header = "AUTO Distortion · 측정 결과";
@@ -2412,12 +2434,17 @@
             }
             else
             {
-                Preview.Update(frame.Recipe, frame.StageYPositions, frame.AlignKeyMargins);
-                for (var index = 0; index < Preview.DkSelections.Count; index++)
-                    Preview.DkSelections[index].IsSelected = frame.Groups.Contains(index);
-                if (frame.LoadedAt is { } at)
-                    Preview.ApplyLastLoad(frame.Recipe.Id, frame.LastLoads, at, Preview.LoadParameterKeys);
-                Header = $"Recipe : {frame.Recipe.Name}    |    Glass ID : {frame.GlassId}";
+                Preview.Update(frame.Recipe with { SavedDistortion = isSaved ? frame : null }, frame.StageYPositions, frame.AlignKeyMargins);
+                if (!isSaved)
+                {
+                    for (var index = 0; index < Preview.DkSelections.Count; index++)
+                        Preview.DkSelections[index].IsSelected = frame.Groups.Contains(index);
+                    if (frame.LoadedAt is { } at)
+                        Preview.ApplyLastLoad(frame.Recipe.Id, frame.LastLoads, at, Preview.LoadParameterKeys, frame.IsSimulation);
+                }
+                var source = !isSaved ? "실시간" : frame.IsLegacy ? "구버전 저장본" : "저장본";
+                var glass = string.IsNullOrWhiteSpace(frame.GlassId) ? "-" : frame.GlassId;
+                Header = $"{source}{(frame.IsSimulation ? " · SIM" : "")}    |    Recipe : {frame.Recipe.Name}    |    Glass ID : {glass}";
                 Status = $"Group : {(frame.Groups.Count == 0 ? "AK Only" : string.Join(", ", frame.Groups))}    |    Last Load : {frame.LoadedAt?.ToString("yyMMdd-HH:mm:ss", CultureInfo.InvariantCulture) ?? "측정값 취득 대기"}    |    오차 : Base−Load (mm)";
             }
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));

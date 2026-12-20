@@ -1,6 +1,7 @@
 namespace Drilling.Common.Managers
 {
     using Drilling.Common.Alarm;
+    using Drilling.Common.Correction;
     using Drilling.Common.Recipe;
     using Drilling.Common.Interface;
     using Drilling.Common.InterLock;
@@ -91,23 +92,32 @@ namespace Drilling.Common.Managers
             catch (Exception error) { System.Diagnostics.Trace.TraceError("Recipe parameter history refresh failed after commit: " + error); }
             return saved;
         }, token);
-        public Task<ST_RECIPE_DEFINITION> SaveAlignOffsetsIfUnchanged(ST_RECIPE_DEFINITION expected, IReadOnlyList<ST_ALIGN_SHOT_OFFSET> offsets, CancellationToken token = default) => WithRecipeOperation(async () =>
+        // Distortion reads only the measurement inputs. Never publish that subset as a machining recipe.
+        public Task<ST_RECIPE_DEFINITION?> LoadDistortionInputs(string id, CancellationToken token) =>
+            WithRecipeOperation(() => recipeFile is IDistortionRecipeStore store
+                ? store.LoadDistortionInputs(id, token) : recipeFile.Find(id, token), token);
+
+        public ST_DISTORTION_MEASUREMENT_SNAPSHOT? GetSavedDistortion(string recipeId)
         {
-            // @보호 [레시피] Align동시변경 - Distortion 측정 중 Recipe가 바뀌면 오래된 기준으로 Align Offset을 저장하지 않는다.
-            var current = await recipeFile.Find(expected.Id, token).ConfigureAwait(false) ?? throw new InvalidOperationException("현재 레시피가 없습니다.");
-            var before = expected.Parameters.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
-            var now = current.Parameters.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
-            before.Remove("CURRENT_PROCESS_COUNT"); now.Remove("CURRENT_PROCESS_COUNT");
-            if (before.Count != now.Count || before.Any(p => !now.TryGetValue(p.Key, out var value) || value != p.Value))
-                throw new InvalidOperationException("Distortion 측정 중 레시피가 변경되었습니다. 기존 보정값을 유지합니다.");
-            var updated = CAlignShotOffsetData.Apply(current, offsets);
-            await recipeFile.Save(updated, token).ConfigureAwait(false);
-            var saved = await recipeFile.Find(expected.Id, CancellationToken.None).ConfigureAwait(false) ?? throw new IOException("Align Offset 저장 후 레시피를 다시 읽지 못했습니다.");
-            UpdateCachedRecipe(saved);
-            try { await LoadHistoryCore(true, CancellationToken.None).ConfigureAwait(false); }
-            catch (Exception error) { System.Diagnostics.Trace.TraceError("Align Offset history refresh failed after commit: " + error); }
-            return saved;
-        }, token);
+            lock (_cacheLock)
+                return _recipeCache?.FirstOrDefault(recipe =>
+                    recipe.Id.Equals(recipeId, StringComparison.OrdinalIgnoreCase))?.SavedDistortion;
+        }
+
+        public Task<ST_RECIPE_DEFINITION> SaveDistortion(ST_RECIPE_DEFINITION expected,
+            ST_ALIGN_OFFSET_LOG entry, CAlignOffsetLogFileBase audit, CancellationToken token = default) =>
+            WithRecipeOperation(async () =>
+            {
+                if (recipeFile is not IDistortionRecipeStore store)
+                    throw new InvalidOperationException("현재 저장소에서 Distortion 저장을 지원하지 않습니다.");
+                var saved = await store.SaveDistortion(expected, entry, audit, token).ConfigureAwait(false);
+                // Commit is complete. Even if STOP arrives now, the cache must match the next startup.
+                UpdateCachedRecipe(saved);
+                await _historyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                try { _historyCache = null; }
+                finally { _historyGate.Release(); }
+                return saved;
+            }, token);
 
         // Merge only calibration angles into the latest Recipe under the existing operation gate.
         public Task SavePowerMeasureAngles(string recipeId, IReadOnlyDictionary<int, double> angles, CancellationToken token = default) => WithRecipeOperation(async () =>
@@ -293,7 +303,7 @@ namespace Drilling.Common.Managers
                 {
                     if (cachedRecipe.Id.Equals(oldRecipeId, StringComparison.OrdinalIgnoreCase))
                     {
-                        recipes.Add(CloneRecipe(cachedRecipe with { Id = newRecipeId, Name = newRecipeId }));
+                        recipes.Add(CloneRecipe(cachedRecipe with { Id = newRecipeId, Name = newRecipeId, SavedDistortion = null }));
                         continue;
                     }
 
@@ -337,6 +347,13 @@ namespace Drilling.Common.Managers
     }
 
     public sealed record ST_RECIPE_COMPANION_FOLDER(string SourceName, string TargetName);
+    public interface IDistortionRecipeStore
+    {
+        Task<ST_RECIPE_DEFINITION?> LoadDistortionInputs(string id, CancellationToken token);
+        Task<ST_RECIPE_DEFINITION> SaveDistortion(ST_RECIPE_DEFINITION expected,
+            ST_ALIGN_OFFSET_LOG entry, CAlignOffsetLogFileBase audit, CancellationToken token);
+    }
+
     /// <summary>Optional file-store capability for recipe-owned companion folders.</summary>
     public interface IRecipeCopyStore
     {
@@ -384,7 +401,13 @@ namespace Drilling.Common.Managers
         string Tab = "", 
         string Group = ""
     );
-    public sealed record ST_RECIPE_DEFINITION(string Id, string Name, IReadOnlyList<ST_RECIPE_PARAMETER> Parameters, IReadOnlyList<ST_RECIPE_HISTORY> History);
+    public sealed record ST_RECIPE_DEFINITION(string Id, string Name, IReadOnlyList<ST_RECIPE_PARAMETER> Parameters, IReadOnlyList<ST_RECIPE_HISTORY> History)
+    {
+        [System.Text.Json.Serialization.JsonIgnore]
+        public ST_DISTORTION_MEASUREMENT_SNAPSHOT? SavedDistortion { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore]
+        public string? DistortionRevision { get; init; }
+    }
     public sealed record ST_RECIPE_FORM_ITEM(
         string Tab, 
         string Group, 

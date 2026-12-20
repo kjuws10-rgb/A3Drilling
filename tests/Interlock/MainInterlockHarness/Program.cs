@@ -7,6 +7,11 @@ static class Program
 {
     static async Task Main(string[] args)
     {
+        if (args is ["--distortion-save"])
+        {
+            await DistortionSaveTests.Run();
+            return;
+        }
         var items = Enumerable.Range(1, 8).SelectMany(head => new[]
         {
             Check(head, $"H{head:00} Laser ON"),

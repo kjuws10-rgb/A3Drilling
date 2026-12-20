@@ -1879,27 +1879,10 @@ namespace Drilling.UI
 
         private static Dictionary<string, string> CreateProcessParameters(ST_RECIPE_DEFINITION? recipe, string glassId, string lotId, double shiftOffsetX, double shiftOffsetY)
         {
-            bool HasRecipeParameterKey(global::Drilling.Common.Managers.ST_RECIPE_PARAMETER parameter)
-            {
-                return !string.IsNullOrWhiteSpace(parameter.Key);
-            }
-
-            string SelectKey(global::Drilling.Common.Managers.ST_RECIPE_PARAMETER parameter)
-            {
-                return parameter.Key;
-            }
-
-            string SelectRecipeParameterGroupKey(global::System.Linq.IGrouping<string, global::Drilling.Common.Managers.ST_RECIPE_PARAMETER> group)
-            {
-                return group.Key;
-            }
-
-            string SelectValue(global::System.Linq.IGrouping<string, global::Drilling.Common.Managers.ST_RECIPE_PARAMETER> group)
-            {
-                return group.Last().Value;
-            }
-
-            var parameters = recipe?.Parameters.Where(HasRecipeParameterKey).GroupBy(SelectKey, StringComparer.OrdinalIgnoreCase).ToDictionary(SelectRecipeParameterGroupKey, SelectValue, StringComparer.OrdinalIgnoreCase) ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var parameters = new Dictionary<string, string>(recipe?.Parameters.Count ?? 0, StringComparer.OrdinalIgnoreCase);
+            if (recipe != null)
+                foreach (var item in recipe.Parameters)
+                    if (!string.IsNullOrWhiteSpace(item.Key)) parameters[item.Key] = item.Value;
             parameters["GlassId"] = glassId;
             parameters["LotId"] = lotId;
             parameters[ShiftOffsetXKey] = shiftOffsetX.ToString("0.000000", CultureInfo.InvariantCulture);
@@ -3481,7 +3464,7 @@ namespace Drilling.UI
         private ST_STAGE_DISTORTION_ACTIONS CreateAutoDistortionActions()
         {
             _autoDistortion = new(_interfaceManager, _manager.Setting(), _recipeManager,
-                new Drilling.File.Correction.CAlignOffsetLogFile(_manager.ConfigRoot), CreateStageProcessRequestCore,
+                new Drilling.File.Correction.CAlignOffsetLogFile(_manager.ConfigRoot), token => CreateStageProcessRequestCore(token, identityOnly: true),
                 text => _manager.Log().WriteSequence("INFO", "DISTORTION", text,
                     $"Cycle={_stationManager.StageRequests.LogCycleId}; Glass={_autoDistortion?.GlassId}; Recipe={_selectedRecipeId}"));
             return new(_autoDistortion.Prepare, _autoDistortion.LoadResults, _autoDistortion.Calculate, _autoDistortion.Save)
@@ -3498,7 +3481,7 @@ namespace Drilling.UI
         }
 
         // Capture identity/conditions only. No UI operation or direct device read.
-        private async Task<ST_STAGE_PROCESS_REQUEST> CreateStageProcessRequestCore(CancellationToken token)
+        private async Task<ST_STAGE_PROCESS_REQUEST> CreateStageProcessRequestCore(CancellationToken token, bool identityOnly = false)
         {
             var recipeId = _selectedRecipeId;
             var recipes = await _recipeManager.LoadRecipes(token).ConfigureAwait(false);
@@ -3509,7 +3492,8 @@ namespace Drilling.UI
                 product = null;
             var glassId = string.IsNullOrWhiteSpace(product?.GlassId) ? $"{(IsSimulationEnvironment ? "SIM" : "DUMMY")}_{now:yyyyMMdd_HHmmssfff}" : product.GlassId;
             var lotId = product?.LotId?.Trim() ?? "";
-            var parameters = CreateProcessParameters(recipe, glassId, lotId, 0, 0);
+            // Distortion captures identity only. DoReady resolves the newly saved offsets once.
+            var parameters = identityOnly ? new Dictionary<string, string>() : CreateProcessParameters(recipe, glassId, lotId, 0, 0);
             // TODO: replace the existing local product identity fallback when Stage Glass/Lot mapping is agreed.
             return new($"AUTO-{now:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}", recipe.Id, glassId, lotId, parameters);
         }

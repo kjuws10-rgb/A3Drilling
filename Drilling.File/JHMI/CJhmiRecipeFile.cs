@@ -13,7 +13,7 @@
     using Drilling.File.Parser;
     using System.Text;
 
-    public sealed partial class CJhmiRecipeFile(string configRoot) : CRecipeFileBase, IRecipeCopyStore
+    public sealed partial class CJhmiRecipeFile(string configRoot) : CRecipeFileBase, IRecipeCopyStore, IDistortionRecipeStore
     {
 #region 공유 상태·초기값
         private static readonly HashSet<string> CellScopedTemplateNames = new(StringComparer.OrdinalIgnoreCase)
@@ -204,6 +204,14 @@
 
                 expectedValues[CreateKey(item.Tab, item.Name)] = value;
                 lines.Add(FormatRecipeLine(item.Tab, item.Name, value));
+            }
+
+            // Keep the latest measurement through ordinary edits. Restore validates its recipe and
+            // coordinates again, so a changed Base, layout or Align table cannot revive stale values.
+            if (recipeExists && oldValues.TryGetValue(CreateKey("DEFAULT", DistortionStateKey), out var state))
+            {
+                lines.Add(FormatRecipeLine("DEFAULT", DistortionStateKey, state));
+                expectedValues[CreateKey("DEFAULT", DistortionStateKey)] = state;
             }
 
             foreach (var parameter in cellScopedParameters)
@@ -440,7 +448,8 @@
             }
         }
 
-        private ST_RECIPE_DEFINITION? LoadRecipe(string path, IReadOnlyList<ST_RECIPE_FORM_ITEM> formItems, CancellationToken cancellationToken)
+        private ST_RECIPE_DEFINITION? LoadRecipe(string path, IReadOnlyList<ST_RECIPE_FORM_ITEM> formItems, CancellationToken cancellationToken,
+            IReadOnlyList<ST_RECIPE_VALUE>? source = null, bool recipeOnly = false)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var recipeId = Path.GetFileNameWithoutExtension(path);
@@ -449,23 +458,12 @@
                 return null;
             }
 
-            var recipeValues = ReadRecipeValues(path, cancellationToken);
-            string SelectGroupKey(global::Drilling.Common.Managers.ST_RECIPE_VALUE item)
-            {
-                return CreateKey(item.Tab, item.Name);
-            }
-
-            string SelectKey(global::System.Linq.IGrouping<string, global::Drilling.Common.Managers.ST_RECIPE_VALUE> group)
-            {
-                return group.Key;
-            }
-
-            string SelectValue(global::System.Linq.IGrouping<string, global::Drilling.Common.Managers.ST_RECIPE_VALUE> group)
-            {
-                return group.Last().Value;
-            }
-
-            var values = recipeValues.GroupBy(SelectGroupKey, StringComparer.OrdinalIgnoreCase).ToDictionary(SelectKey, SelectValue, StringComparer.OrdinalIgnoreCase);
+            var recipeValues = source ?? ReadRecipeValues(path, cancellationToken);
+            // Cell rows are decoded below. Do not also group every Shot into the form dictionary.
+            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in recipeValues)
+                if (!item.Tab.Equals("CELL", StringComparison.OrdinalIgnoreCase) || !IsCellScopedKey(item.Name))
+                    values[CreateKey(item.Tab, item.Name)] = item.Value;
             cancellationToken.ThrowIfCancellationRequested();
             var recipeName = GetValue(values, "DEFAULT", "RECIPE_NAME", recipeId);
             bool IsUse(global::Drilling.Common.Managers.ST_RECIPE_FORM_ITEM item)
@@ -585,8 +583,13 @@
                 parameterKeys.Add(normalizedScopedKey);
             }
 
-            var history = _logManager.ReadRecipeRecent(recipeName, recipeId);
-            return new ST_RECIPE_DEFINITION(recipeId, recipeName, parameters.ToArray(), history);
+            var recipe = new ST_RECIPE_DEFINITION(recipeId, recipeName, parameters.ToArray(),
+                recipeOnly ? [] : _logManager.ReadRecipeRecent(recipeName, recipeId));
+            if (recipeOnly) return recipe;
+            var restored = values.TryGetValue(CreateKey("DEFAULT", DistortionStateKey), out var state)
+                ? RestoreDistortion(recipe, state)
+                : Drilling.File.Correction.CLegacyDistortionRestore.TryRead(_configRoot, recipe, cancellationToken);
+            return recipe with { SavedDistortion = restored };
         }
 
         private static bool IsCellScopedKey(string key)
@@ -627,13 +630,15 @@
         private static IReadOnlyDictionary<int, ST_SHOT_GROUP_PATTERN_BOUNDS> CalculateActiveShotGroupBoundsByCell(IReadOnlyList<ST_RECIPE_PARAMETER> parameters, int activeCellCount)
         {
             var modelTypeCount = Math.Clamp(ReadPositiveInt(parameters, "CELL_MODEL_TYPE_COUNT"), 1, CRecipeModelPixelCountReader.MaximumCellModelTypeCount);
-            var processPitch = ReadPositiveInt(parameters, "PITCH");
+            var sharedPitch = ReadPositiveInt(parameters, "PITCH");
             var splitBeamCount = ReadPositiveInt(parameters, "SPLITED_BEAM_COUNT");
             var boundsByModel = new Dictionary<int, ST_SHOT_GROUP_PATTERN_BOUNDS>(modelTypeCount);
             for (var modelType = 1; modelType <= modelTypeCount; modelType++)
             {
                 var pixelCountX = ReadPositiveInt(parameters, $"MODEL{modelType}_NUM_OF_PIXEL_X");
                 var pixelCountY = ReadPositiveInt(parameters, $"MODEL{modelType}_NUM_OF_PIXEL_Y");
+                var processPitch = ReadPositiveInt(parameters, $"MODEL{modelType}_PITCH");
+                if (processPitch <= 0) processPitch = sharedPitch;
                 boundsByModel[modelType] = pixelCountX <= 0 || pixelCountY <= 0 || processPitch <= 0 || splitBeamCount <= 0 ? new ST_SHOT_GROUP_PATTERN_BOUNDS(false, 0, 0) : new ST_SHOT_GROUP_PATTERN_BOUNDS(true, pixelCountX / processPitch, pixelCountY / processPitch);
             }
 
@@ -783,6 +788,12 @@
             return null;
         }
 
+        private static readonly (string Suffix, string DisplayName)[] ShotFields =
+        [
+            ("_RECIPE_OFFSET_X", "Recipe Offset X"), ("_RECIPE_OFFSET_Y", "Recipe Offset Y"),
+            ("_ALIGN_OFFSET_X", "Align Offset X"), ("_ALIGN_OFFSET_Y", "Align Offset Y")
+        ];
+
         private static bool TryGetShotGroupOverrideMetadata(string parameterName, out string shotGroupName, out int column, out int row, out string displayName, out string unit, out double min, out double max)
         {
             shotGroupName = "";
@@ -793,19 +804,13 @@
             min = 0.0;
             max = 0.0;
             var normalized = parameterName.Trim().ToUpperInvariant();
-            var fields = new[]
-            {
-                (Suffix: "_RECIPE_OFFSET_X", DisplayName: "Recipe Offset X"),
-                (Suffix: "_RECIPE_OFFSET_Y", DisplayName: "Recipe Offset Y"),
-                (Suffix: "_ALIGN_OFFSET_X", DisplayName: "Align Offset X"),
-                (Suffix: "_ALIGN_OFFSET_Y", DisplayName: "Align Offset Y")
-            };
-            bool MatchesItem((string Suffix, string DisplayName) candidate)
-            {
-                return normalized.EndsWith(candidate.Suffix, StringComparison.Ordinal);
-            }
-
-            var field = fields.FirstOrDefault(MatchesItem);
+            var field = (Suffix: "", DisplayName: "");
+            foreach (var candidate in ShotFields)
+                if (normalized.EndsWith(candidate.Suffix, StringComparison.Ordinal))
+                {
+                    field = candidate;
+                    break;
+                }
             if (string.IsNullOrWhiteSpace(field.Suffix))
             {
                 return false;
@@ -895,7 +900,7 @@
             }
 
             var values = new List<ST_RECIPE_VALUE>();
-            foreach (var line in CCsvParser.ReadLines(path))
+            foreach (var line in RecipeLines(path))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (string.IsNullOrWhiteSpace(line))
@@ -915,6 +920,13 @@
 
         private static ST_RECIPE_VALUE? ParseRecipeLine(string line)
         {
+            // The common three-field form has no quotes, embedded commas or extra columns.
+            if (line.StartsWith("CELL,CELL", StringComparison.Ordinal) && !line.Contains('"'))
+            {
+                var end = line.IndexOf(',', 5);
+                if (end > 5 && end == line.LastIndexOf(','))
+                    return new ST_RECIPE_VALUE("CELL", line[5..end], line[(end + 1)..], []);
+            }
             var fields = SplitCsvLine(line);
             if (fields.Count < 3)
             {

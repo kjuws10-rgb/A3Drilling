@@ -93,6 +93,32 @@ internal static class CCsvParser
         WriteLines(path, lines);
     }
 
+    // A fixed schema needs no pre-scan for extra headers. Consume each row before
+    // requesting the next one so the producer may reuse its row buffer.
+    internal static void WriteFixedColumns(string path, IReadOnlyList<string> headers,
+        IEnumerable<IReadOnlyDictionary<string, string>> rows)
+    {
+        WriteLines(path, Lines());
+
+        IEnumerable<string> Lines()
+        {
+            var columns = Enumerable.Range(0, headers.Count).ToDictionary(i => headers[i], StringComparer.Ordinal);
+            var fields = new string[headers.Count];
+            yield return string.Join(",", headers.Select(Escape));
+            foreach (var row in rows)
+            {
+                Array.Fill(fields, string.Empty);
+                foreach (var (key, value) in row)
+                {
+                    if (!columns.TryGetValue(key, out var column))
+                        throw new InvalidDataException($"Unexpected CSV column: {key}");
+                    fields[column] = Escape(value);
+                }
+                yield return string.Join(",", fields);
+            }
+        }
+    }
+
     public static void Append(
         string path,
         IReadOnlyList<string> headers,
@@ -425,7 +451,7 @@ internal static class CCsvParser
         return row.Where(ShouldIncludeItem).ToDictionary(SelectKey, SelectValue, StringComparer.OrdinalIgnoreCase);
     }
 
-    private static List<string> ParseLine(string line, string path, int lineNo)
+    internal static List<string> ParseLine(string line, string path, int lineNo)
     {
         var fields = new List<string>();
         var value = new StringBuilder();

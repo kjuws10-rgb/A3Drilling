@@ -72,7 +72,7 @@ public sealed class CDefaultOffsetLogFile(string configRoot)
 
 public sealed class CAlignOffsetLogFile(string configRoot) : CAlignOffsetLogFileBase
 {
-    private static readonly string[] Headers =
+    internal static readonly string[] Headers =
     [
 
         "RECIPE_NAME", 
@@ -111,6 +111,19 @@ public sealed class CAlignOffsetLogFile(string configRoot) : CAlignOffsetLogFile
     public override Task<string> Save(ST_ALIGN_OFFSET_LOG entry, CancellationToken cancellationToken = default)
         => Task.Run(() => SaveCore(entry, cancellationToken), cancellationToken);
 
+    public override void DiscardUncommitted(string path)
+    {
+        // Only undo the unique file returned by this Save if recipe replacement failed.
+        try
+        {
+            var file = new FileInfo(path);
+            if (file.Directory?.Parent?.FullName.Equals(RootPath, StringComparison.OrdinalIgnoreCase) == true &&
+                file.Extension.Equals(".csv", StringComparison.OrdinalIgnoreCase))
+                file.Delete();
+        }
+        catch (Exception error) { System.Diagnostics.Trace.TraceError("Uncommitted Align audit: " + error); }
+    }
+
     private string SaveCore(ST_ALIGN_OFFSET_LOG entry, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -118,15 +131,30 @@ public sealed class CAlignOffsetLogFile(string configRoot) : CAlignOffsetLogFile
         var name = entry.ChangedAt.ToString("yyMMdd_HHmmss", CultureInfo.InvariantCulture);
         var path = Path.Combine(directory, name + ".csv");
         var temporaryPath = Path.Combine(directory, $".{Guid.NewGuid():N}.tmp");
-        var calculated = (entry.CalculatedOffsets.Count > 0 ? entry.CalculatedOffsets : entry.Shots)
-            .ToDictionary(shot => (shot.CellNo, shot.ShotName));
-        var excluded = entry.ExcludedOffsets.Select(shot => (shot.CellNo, shot.ShotName)).ToHashSet();
+        // AUTO applies the calculated list as-is. Only manual partial application
+        // needs a separate lookup to distinguish calculated and retained offsets.
+        var direct = entry.CalculatedOffsets.Count == 0 || ReferenceEquals(entry.CalculatedOffsets, entry.Shots);
+        var calculated = new Dictionary<(int CellNo, string ShotName), ST_ALIGN_SHOT_OFFSET>(direct ? 0 : entry.CalculatedOffsets.Count);
+        if (!direct)
+        {
+            foreach (var shot in entry.CalculatedOffsets)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                calculated.Add((shot.CellNo, shot.ShotName), shot);
+            }
+        }
+        var excluded = new HashSet<(int CellNo, string ShotName)>();
+        foreach (var shot in entry.ExcludedOffsets)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            excluded.Add((shot.CellNo, shot.ShotName));
+        }
         try
         {
-            CCsvParser.Write(temporaryPath, Headers, Rows());
-            cancellationToken.ThrowIfCancellationRequested();
+            CCsvParser.WriteFixedColumns(temporaryPath, Headers, Rows());
             for (var duplicate = 1; ; duplicate++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 try { System.IO.File.Move(temporaryPath, path); return path; }
                 catch (IOException) when (System.IO.File.Exists(path))
                 {
@@ -145,7 +173,8 @@ public sealed class CAlignOffsetLogFile(string configRoot) : CAlignOffsetLogFile
             foreach (var key in entry.Keys)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var row = CommonRow("KEY", key.DesignX, key.DesignY, key.OffsetX, key.OffsetY);
+                var row = CommonRow("KEY");
+                SetCoordinates(row, key.DesignX, key.DesignY, key.OffsetX, key.OffsetY);
                 row["KEY_NAME"] = key.Name;
                 row["INCLUDED"] = key.Included ? "1" : "0";
                 row["BASE_X_MM"] = Number(key.BaseX);
@@ -156,23 +185,27 @@ public sealed class CAlignOffsetLogFile(string configRoot) : CAlignOffsetLogFile
                 row["BASE_LOAD_Y_MM"] = Number(key.BaseY - key.LastLoadY);
                 yield return row;
             }
+            if (entry.Shots.Count == 0) yield break;
+            var seen = direct ? new HashSet<(int CellNo, string ShotName)>(entry.Shots.Count) : null;
+            var shotRow = CommonRow("SHOT");
             foreach (var shot in entry.Shots)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var row = CommonRow("SHOT", shot.DesignX, shot.DesignY, shot.X, shot.Y);
-                row["CELL_NO"] = shot.CellNo.ToString(CultureInfo.InvariantCulture);
-                row["SHOT_NAME"] = shot.ShotName;
-                row["APPLY_STATUS"] = entry.IsInit ? "INIT" : excluded.Contains((shot.CellNo, shot.ShotName)) ? "EXCLUDED_KEEP" : "APPLIED";
-                if (calculated.TryGetValue((shot.CellNo, shot.ShotName), out var result))
-                {
-                    row["CALCULATED_OFFSET_X_MM"] = Number(result.X);
-                    row["CALCULATED_OFFSET_Y_MM"] = Number(result.Y);
-                }
-                yield return row;
+                var id = (shot.CellNo, shot.ShotName);
+                if (seen is not null && !seen.Add(id))
+                    throw new ArgumentException($"Duplicate Align Offset: Cell{shot.CellNo} / {shot.ShotName}");
+                SetCoordinates(shotRow, shot.DesignX, shot.DesignY, shot.X, shot.Y);
+                shotRow["CELL_NO"] = shot.CellNo.ToString(CultureInfo.InvariantCulture);
+                shotRow["SHOT_NAME"] = shot.ShotName;
+                shotRow["APPLY_STATUS"] = entry.IsInit ? "INIT" : excluded.Contains(id) ? "EXCLUDED_KEEP" : "APPLIED";
+                var result = direct ? null : calculated.GetValueOrDefault(id);
+                shotRow["CALCULATED_OFFSET_X_MM"] = direct ? shotRow["OFFSET_X_MM"] : Number(result?.X);
+                shotRow["CALCULATED_OFFSET_Y_MM"] = direct ? shotRow["OFFSET_Y_MM"] : Number(result?.Y);
+                yield return shotRow;
             }
         }
 
-        Dictionary<string, string> CommonRow(string type, double x, double y, double? offsetX, double? offsetY) => new()
+        Dictionary<string, string> CommonRow(string type) => new()
         {
             ["RECIPE_NAME"] = entry.RecipeName,
             ["ACTION"] = entry.IsInit ? "Init" : "Apply",
@@ -181,16 +214,22 @@ public sealed class CAlignOffsetLogFile(string configRoot) : CAlignOffsetLogFile
             ["LAST_LOAD_TIME"] = entry.LastLoadedAt?.ToString("O", CultureInfo.InvariantCulture) ?? "",
             ["SOURCE"] = entry.LastLoadedAt is null ? "NOT_LOADED" : entry.IsSimulation ? "SIMULATION" : "MELSEC",
             ["TOLERANCE_MM"] = Number(entry.Tolerance),
-            ["ROW_TYPE"] = type,
-            ["DESIGN_X_MM"] = Number(x), ["DESIGN_Y_MM"] = Number(y),
-            // These are the persisted design-coordinate offsets, without head-direction conversion.
-            ["OFFSET_X_MM"] = Number(offsetX), ["OFFSET_Y_MM"] = Number(offsetY)
+            ["ROW_TYPE"] = type
         };
+
+        static void SetCoordinates(Dictionary<string, string> row, double x, double y, double? offsetX, double? offsetY)
+        {
+            row["DESIGN_X_MM"] = Number(x);
+            row["DESIGN_Y_MM"] = Number(y);
+            // These are the persisted design-coordinate offsets, without head-direction conversion.
+            row["OFFSET_X_MM"] = Number(offsetX);
+            row["OFFSET_Y_MM"] = Number(offsetY);
+        }
     }
 
     private static string Number(double? value) => value is { } number ? CAlignShotOffsetData.FormatValue(number) : "";
 
-    private static string SafeRecipeName(string name)
+    internal static string SafeRecipeName(string name)
     {
         var invalid = Path.GetInvalidFileNameChars();
         var result = new string(name.Select(character => invalid.Contains(character) || char.IsControl(character) ? '_' : character).ToArray())

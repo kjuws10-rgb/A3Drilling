@@ -143,6 +143,10 @@
         IReadOnlyList<ST_ALIGN_SHOT_OFFSET> Shots
     )
     {
+        public string GlassId { get; init; } = "";
+        public Guid RunId { get; init; }
+        public IReadOnlyList<double> StageYPositions { get; init; } = [];
+        public ST_ALIGN_KEY_MARGINS AlignKeyMargins { get; init; }
         public double? Tolerance { get; init; }
         public IReadOnlyList<ST_ALIGN_SHOT_OFFSET> CalculatedOffsets { get; init; } = [];
         public IReadOnlyList<ST_ALIGN_SHOT_OFFSET> ExcludedOffsets { get; init; } = [];
@@ -151,6 +155,7 @@
     public abstract class CAlignOffsetLogFileBase
     {
         public abstract Task<string> Save(ST_ALIGN_OFFSET_LOG entry, CancellationToken cancellationToken = default);
+        public virtual void DiscardUncommitted(string path) { }
     }
 
     public sealed record ST_ALIGN_OFFSET_TOLERANCE_CHECK(double Tolerance, int TotalShots, IReadOnlyList<ST_ALIGN_SHOT_OFFSET> ExceededShots)
@@ -224,6 +229,8 @@
         IReadOnlyList<int> Groups, IReadOnlyDictionary<string, double> LastLoads, DateTimeOffset? LoadedAt)
     {
         public IReadOnlyList<double> StageYPositions { get; init; } = [];
+        public bool IsSimulation { get; init; }
+        public bool IsLegacy { get; init; }
         public ST_ALIGN_KEY_MARGINS AlignKeyMargins { get; init; } = new(
             CAlignKeyMarginSettings.DefaultMarginX,
             CAlignKeyMarginSettings.DefaultMarginY);
@@ -284,8 +291,9 @@
             // @흐름 [얼라인왜곡] 조건동결 - Recipe, DK 그룹, Stage 위치, AK Margin, Tolerance를 측정 전에 고정한다.
             Volatile.Write(ref _snapshot, null);
             _pending = null; _results = null; _offsets = null; _model = null; _loadedAt = null; _saved = false;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
             _input = await capture(token).ConfigureAwait(false);
-            _recipe = await recipes.RefreshRecipe(_input.RecipeId, token).ConfigureAwait(false) ?? throw new InvalidOperationException("Distortion 레시피를 찾을 수 없습니다.");
+            _recipe = await recipes.LoadDistortionInputs(_input.RecipeId, token).ConfigureAwait(false) ?? throw new InvalidOperationException("Distortion 레시피를 찾을 수 없습니다.");
             var option = settings.LoadSection(EN_SETTING_TAB.Option).ToArray();
             _alignKeyMargins = CAlignKeyMarginSettings.Read(option);
             _stageYPositions = Array.AsReadOnly(CAlignKeyGeometry.ReadStagePositions(settings.LoadSection(EN_SETTING_TAB.Motor)));
@@ -306,7 +314,8 @@
                 new System.Collections.ObjectModel.ReadOnlyDictionary<string, double>(new Dictionary<string, double>()), null)
             {
                 StageYPositions = _stageYPositions,
-                AlignKeyMargins = _alignKeyMargins
+                AlignKeyMargins = _alignKeyMargins,
+                IsSimulation = interfaces.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec).Any(device => device.IsSimulation)
             });
             // @흐름 [Wapage] 조건분리 - 선택 CAM의 Vision/Base/Range만 사용한다. 일반 Distortion의 AK 4개와 선택 DK는 유지한다.
             _io.Validate(ParameterKeys(_groups).Select(ResultId).ToArray(), false);
@@ -316,8 +325,10 @@
                     .Select(p => $"{p.Axis}{p.Camera}={ranges[p.RangeId]:0.####}"))
                 : "OFF";
             Log($"측정 조건 동결 · Recipe={_recipe.Name}; Groups={string.Join(",", _groups)}; Count={_groups.Length}; Wapage={wapage}; " + string.Join(",", _stageYPositions.Select((position, index) => $"DK{index}={position:0.####} mm")));
+            Log($"측정 조건 준비 완료 · {watch.ElapsedMilliseconds} ms · MELSEC 전송 시작");
+            watch.Restart();
             await _io.PrepareDistortion(selection, ranges, _groups, _stageYPositions, token).ConfigureAwait(false);
-            Log($"Wapage {wapage} · Distortion Count/Index/Stage Y 기록 및 읽기 확인 완료");
+            Log($"Wapage {wapage} · Distortion Count/Index/Stage Y 기록 및 읽기 확인 완료 · {watch.ElapsedMilliseconds} ms");
         }
         public async Task LoadResults(CancellationToken token)
         {
@@ -349,7 +360,7 @@
             if (_recipe is null || _input is null || _model is null || _offsets is null || _results is null)
                 throw new InvalidOperationException("Distortion 보정 계산이 완료되지 않았습니다.");
             // @파일 [얼라인왜곡] 저장 - 준비 때 읽은 Recipe가 변경되지 않았을 때만 Offset과 감사 로그를 같은 측정 스냅샷으로 남긴다.
-            var saved = await recipes.SaveAlignOffsetsIfUnchanged(_recipe, _offsets, token).ConfigureAwait(false);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
             var selected = Names(_groups).ToHashSet(StringComparer.Ordinal);
             var p = _recipe.Parameters.ToDictionary(item => item.Key, item => item.Value, StringComparer.OrdinalIgnoreCase);
             double? OptionalBase(string name, string axis) => p.TryGetValue($"ALIGNBASE_{name}_{axis}", out var text) && double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value) ? value : null;
@@ -361,13 +372,23 @@
                     _results.GetValueOrDefault($"ALIGNBASE_{key.Name}_Y", double.NaN) is var y && double.IsFinite(y) ? y : null, delta?.X, delta?.Y);
             }).ToArray();
             var simulation = interfaces.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec).Any(device => device.IsSimulation);
-            var path = await audit.Save(new(_recipe.Id, _recipe.Name, false, DateTimeOffset.Now, _loadedAt, simulation, keyLog, _offsets) { Tolerance = _tolerance, CalculatedOffsets = _offsets }, token).ConfigureAwait(false);
+            var entry = new ST_ALIGN_OFFSET_LOG(_recipe.Id, _recipe.Name, false, DateTimeOffset.Now, _loadedAt, simulation, keyLog, _offsets)
+            {
+                Tolerance = _tolerance, CalculatedOffsets = _offsets, GlassId = GlassId,
+                RunId = Snapshot?.RunId ?? Guid.NewGuid(), StageYPositions = _stageYPositions, AlignKeyMargins = _alignKeyMargins
+            };
+            Log($"보정 저장 시작 · {_offsets.Count} Shot · Recipe={_recipe.Name}");
+            var saved = await recipes.SaveDistortion(_recipe, entry, audit, token).ConfigureAwait(false);
+            Log($"레시피 및 이력 저장 완료 · {watch.ElapsedMilliseconds} ms");
             var parameters = new Dictionary<string, string>(_input.Parameters, StringComparer.OrdinalIgnoreCase);
             foreach (var key in parameters.Keys.Where(CAlignShotOffsetData.IsParameterKey).ToArray()) parameters.Remove(key);
-            foreach (var item in saved.Parameters.Where(item => CAlignShotOffsetData.IsParameterKey(item.Key))) parameters[item.Key] = item.Value;
+            // The live request factory rebuilds parameters from the committed cache at DoReady.
+            // Full requests supplied by other callers still get both axes immediately.
+            if (_input.Parameters.Count != 0)
+                foreach (var item in saved.Parameters.Where(item => CAlignShotOffsetData.IsParameterKey(item.Key))) parameters[item.Key] = item.Value;
             Interlocked.Exchange(ref _pending, _input with { Parameters = parameters });
             _saved = true;
-            Log($"이번 Glass Align Offset 갱신 완료 · {_offsets.Count} Shot · Audit={path}");
+            Log($"이번 Glass Align Offset 갱신 완료 · {_offsets.Count} Shot · {watch.ElapsedMilliseconds} ms");
         }
         public ST_STAGE_PROCESS_REQUEST? TakePreparedRequest(string recipeId)
         {

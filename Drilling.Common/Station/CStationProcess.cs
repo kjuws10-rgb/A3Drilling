@@ -5199,7 +5199,7 @@
                 _tpmOutputsOwned = false;
                 _distortionActions = distortion;
                 _distortionOutputsOwned = false;
-                _distortionNeedsDoReady = false;
+                // AUTO 재진입 시에도 저장 시도 전의 스크립트는 정상 DoReady 재생성 전까지 사용하지 않는다.
                 _worker = Task.Run(() => Run(prepare, buildUpload, zero, runTasks, _stop.Token));
             }
         }
@@ -5514,17 +5514,20 @@
         private async Task Action(string id, Func<CancellationToken, Task> action, CancellationToken token, TimeSpan? timeout = null, bool resetToWaitingOnSuccess = false)
         {
             var elapsed = Stopwatch.StartNew();
-            LogEvent($"ACTION_BEGIN {id}; TimeoutMs={(timeout ?? TimeSpan.FromMinutes(2)).TotalMilliseconds}");
+            var deadline = timeout ?? TimeSpan.FromMinutes(2);
+            LogEvent($"ACTION_BEGIN {id}; TimeoutMs={deadline.TotalMilliseconds}");
             try
             {
                 EnsureOpticAuto(token);
                 await actions.RunAsync(id, async () =>
                 {
                     using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    limit.CancelAfter(timeout ?? TimeSpan.FromMinutes(2));
+                    limit.CancelAfter(deadline);
+                    var distortionSaved = false;
                     try
                     {
                         await action(limit.Token).ConfigureAwait(false);
+                        distortionSaved = id == CSequenceActionIds.DistortionSave;
                         limit.Token.ThrowIfCancellationRequested();
                         await ReadCurrentSignals(limit.Token).ConfigureAwait(false);
                     }
@@ -5532,7 +5535,16 @@
                     {
                         if (error is CSequenceSignalCanceledException wait)
                             throw CSequenceFailureException.Signal(wait.Scenario, wait.Signal, true, error);
+                        if (id == CSequenceActionIds.DistortionSave)
+                        {
+                            var phase = distortionSaved ? "보정 저장 완료 후 Stage 신호 재확인 중" : "보정 저장 중";
+                            throw new TimeoutException($"{phase} 7단계 제한시간 {deadline.TotalSeconds:0.###}초 초과", error);
+                        }
                         throw new TimeoutException($"Sequence action timed out: {id}.");
+                    }
+                    catch (Exception error) when (distortionSaved && !token.IsCancellationRequested)
+                    {
+                        throw new InvalidOperationException("보정 저장 완료 후 Stage 신호 재확인 실패. MELSEC 통신 상태를 확인하세요.", error);
                     }
 
                 }, resetToWaitingOnSuccess).ConfigureAwait(false);
@@ -5894,9 +5906,9 @@
             await Action(CSequenceActionIds.DistortionLoad, work.Load, token).ConfigureAwait(false);
             Set("DISTORTION_CALCULATE", "Calculating design-coordinate Base-LastLoad Lagrange offsets and tolerance checks.");
             await Action(CSequenceActionIds.DistortionCalculate, work.Calculate, token).ConfigureAwait(false);
+            _distortionNeedsDoReady = true;
             Set("DISTORTION_SAVE", "Replacing this Glass's Align Offsets and saving the audit record.");
             await Action(CSequenceActionIds.DistortionSave, work.Save, token).ConfigureAwait(false);
-            _distortionNeedsDoReady = true;
             await WriteConfirmed(PrcDistortionComplete, 1, token).ConfigureAwait(false);
             Set("DISTORTION_SIGNALS_CLEAR", "Correction saved; completing the Distortion signal reset handshake.");
             await Action(CSequenceActionIds.DistortionSignalsClear, async ct =>
