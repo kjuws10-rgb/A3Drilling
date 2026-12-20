@@ -4145,10 +4145,12 @@
         private async Task ResetProcessMofFeedback(ST_PROCESS_MODEL model, CancellationToken token)
         {
             var targets = ProcessMofTargets(model, _lastScript);
+            var tolerance = _settingManager.GetMofZeroTolerance(token);
             var watch = Stopwatch.StartNew();
-            await _automationManager.ZeroProcessMofFeedback(targets, token).ConfigureAwait(false);
-            AddProcessLog("INFO", "MOF_ZERO", $"초기화 및 0 확인 완료 · {watch.ElapsedMilliseconds} ms · " +
-                string.Join(", ", targets.Select(t => $"A{t.Controller}/T{t.Task} {t.Axis}")));
+            var counts = await _automationManager.ZeroProcessMofFeedback(targets, token, tolerance).ConfigureAwait(false);
+            AddProcessLog("INFO", "MOF_ZERO", $"초기화 확인 완료 · 허용 ±{tolerance} count · {watch.ElapsedMilliseconds} ms · " +
+                string.Join(", ", counts.OrderBy(p => p.Key.Controller).ThenBy(p => p.Key.Task)
+                    .Select(p => $"A{p.Key.Controller}/T{p.Key.Task} {p.Key.Axis}={p.Value:G9}")));
         }
 
         private async Task RunStageTasks(CancellationToken token)
@@ -5798,7 +5800,7 @@
                 await Action(CSequenceActionIds.ProcessZeroPrepare, zeroLine.Prepare, token).ConfigureAwait(false);
             }
 
-            Set("PROCESS_MOF_ZERO", "Resetting active MOF auxiliary counters immediately and verifying zero.");
+            Set("PROCESS_MOF_ZERO", "Resetting active MOF auxiliary counters immediately and checking the configured count tolerance.");
             await Action(CSequenceActionIds.ProcessMofZero, zero, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             // Register ownership before issuing RUN: an accepted command can lose its acknowledgement.

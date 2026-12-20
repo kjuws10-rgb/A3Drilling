@@ -1,6 +1,7 @@
 namespace Drilling.Common.Managers
 {
     using System.Globalization;
+    using Drilling.Common.Automation;
     using Drilling.Common.Review;
     using Drilling.Common.Correction;
     using Drilling.Common.Interface;
@@ -14,6 +15,9 @@ namespace Drilling.Common.Managers
 
     public sealed class CSettingManager(CSettingFileBase settingFile, CInterfaceFileBase interfaceFile, CInterfaceManager interfaceManager)
     {
+        public const string MofZeroToleranceKey = "MOF_ZERO_TOLERANCE_COUNT";
+        public const int DefaultMofZeroTolerance = 5;
+        public const int MaxMofZeroTolerance = CProcessMofZeroOperation.MaximumToleranceCounts;
         public const string AutoRunMofLaserKey = "AUTORUN_MOF_LASER_ON_OFF";
         public const string ManualMofShiftOffsetRangeKey = "MANUAL_MOF_SHIFT_OFFSET_RANGE";
         public const string ReviewCameraResolutionKey = "Review_Camera_Resolution";
@@ -104,6 +108,25 @@ namespace Drilling.Common.Managers
                 // 단일 항목 변경 시 캐시의 다른 설정값을 파일에 덮어쓰지 않는다.
                 SaveSection(section, [target with { Value = value }], cancellationToken);
             }
+        }
+
+        public int GetMofZeroTolerance(CancellationToken token = default)
+        {
+            var options = LoadSection(EN_SETTING_TAB.Option, token);
+            try { return ReadMofZeroTolerance(options); }
+            // Sequence alarm 1223 displays operation failures. Only surface this controlled message.
+            catch (InvalidDataException error) { throw new InvalidOperationException(error.Message, error); }
+        }
+
+        private static int ReadMofZeroTolerance(IReadOnlyList<ST_SYSTEM_PARAMETER> options)
+        {
+            var item = options.SingleOrDefault(p => p.Key.Equals(MofZeroToleranceKey, StringComparison.OrdinalIgnoreCase));
+            // Legacy forms receive the built-in row. A disabled row must never relax the check.
+            if (item is null || !item.Use) return 0;
+            if (!int.TryParse(item.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var counts) ||
+                counts is < 0 or > MaxMofZeroTolerance)
+                throw new InvalidDataException($"MOF Zero Tolerance는 0~{MaxMofZeroTolerance} 사이 정수(count)로 설정하세요.");
+            return counts;
         }
 
         public int GetVisionMaxHoleCountPerLine()
@@ -203,6 +226,7 @@ namespace Drilling.Common.Managers
                         p => string.IsNullOrWhiteSpace(p.Key) ? p.Name : p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
                     var merged = stored.Select(p => p.Use && edits.TryGetValue(p.Key, out var value)
                         ? p with { Value = value } : p).ToArray();
+                    _ = ReadMofZeroTolerance(merged);
                     var shiftRange = merged.FirstOrDefault(p => p.Key.Equals(ManualMofShiftOffsetRangeKey, StringComparison.OrdinalIgnoreCase));
                     if (shiftRange is not null && !CManualMofShiftOffset.TryParseRange(shiftRange.Value, out _))
                         throw new InvalidDataException(CManualMofShiftOffset.InvalidRangeMessage);

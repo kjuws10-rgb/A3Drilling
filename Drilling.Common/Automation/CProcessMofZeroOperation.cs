@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 
 namespace Drilling.Common.Automation;
@@ -9,9 +10,15 @@ public sealed class CProcessMofZeroOperation(
 {
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(10);
 
-    public async Task Execute(IEnumerable<ST_MOF_ZERO_TARGET> targets, CancellationToken token = default)
+    public const int MaximumToleranceCounts = 5;
+    public int ToleranceCounts { get; init; }
+
+    public async Task<IReadOnlyDictionary<ST_MOF_ZERO_TARGET, double>> Execute(
+        IEnumerable<ST_MOF_ZERO_TARGET> targets, CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
+        if (ToleranceCounts is < 0 or > MaximumToleranceCounts)
+            throw new ArgumentOutOfRangeException(nameof(ToleranceCounts));
         // Validate the complete plan before issuing the first command. A shared encoder is reset once.
         var axes = targets.Select(t => t with { Axis = t.Axis?.Trim() ?? "" }).ToArray();
         if (axes.Length == 0) throw new InvalidOperationException("MOF 초기화 대상 축이 없습니다.");
@@ -20,17 +27,36 @@ public sealed class CProcessMofZeroOperation(
             if (axis.Controller < 0 || axis.Task < 1 || !CAutomationManager.IsAxisNameOnlyIdentifier(axis.Axis))
                 throw new InvalidOperationException($"MOF 대상 오류 A{axis.Controller}/T{axis.Task} {axis.Axis}");
         }
-        var groups = axes.DistinctBy(t => (t.Controller, t.Axis.ToUpperInvariant()))
-            .GroupBy(t => t.Controller).Select(g => g.ToArray()).ToArray();
+        var unique = axes.DistinctBy(t => (t.Controller, t.Axis.ToUpperInvariant())).ToArray();
+        var groups = unique.GroupBy(t => t.Controller).Select(g => g.ToArray()).ToArray();
 
+        var confirmed = new ConcurrentDictionary<ST_MOF_ZERO_TARGET, double>();
         using var timeout = new CancellationTokenSource(Timeout);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token, timeout.Token);
         var ct = stop.Token;
-        // One ordered writer per controller. No verification until all controllers acknowledged.
-        await Task.WhenAll(groups.Select(group => ExecuteGroup(group, verify: false))).ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
-        await Task.WhenAll(groups.Select(group => ExecuteGroup(group, verify: true))).ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
+        string? lastOutside = null;
+        try
+        {
+            // Do not poll or re-zero a drive while other controllers acknowledge the reset.
+            await Task.WhenAll(groups.Select(group => ExecuteGroup(group, verify: false))).ConfigureAwait(false);
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                // A previously accepted axis may have moved while another controller was pending.
+                // Replace every reading on every pass. Only a complete pass can release Task RUN.
+                await Task.WhenAll(groups.Select(group => ExecuteGroup(group, verify: true))).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                var pending = unique.FirstOrDefault(t => Math.Abs(confirmed[t]) > ToleranceCounts);
+                if (pending is null) return confirmed;
+                lastOutside = $"MOF 0 확인 (마지막 {confirmed[pending]:G9}, 허용 ±{ToleranceCounts} count) " +
+                    $"A{pending.Controller}/T{pending.Task} {pending.Axis}";
+                await Task.Delay(50, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException ex) when (timeout.IsCancellationRequested && !token.IsCancellationRequested)
+        {
+            throw new TimeoutException($"{lastOutside ?? "MOF 0 확인"} · {Timeout.TotalSeconds:0.###}초 초과", ex);
+        }
 
         async Task ExecuteGroup(ST_MOF_ZERO_TARGET[] group, bool verify)
         {
@@ -52,28 +78,19 @@ public sealed class CProcessMofZeroOperation(
                 }
 
                 var names = group.Select(t => t.Axis).ToArray();
-                while (true)
+                ct.ThrowIfCancellationRequested();
+                var values = await readGroup(target.Controller, names, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                if (values.Count != group.Length)
+                    throw new InvalidOperationException($"피드백 {values.Count}/{group.Length}축 수신");
+                for (int i = 0; i < values.Count; i++)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    var values = await readGroup(target.Controller, names, ct).ConfigureAwait(false);
-                    ct.ThrowIfCancellationRequested();
-                    if (values.Count != group.Length)
-                        throw new InvalidOperationException($"피드백 {values.Count}/{group.Length}축 수신");
-                    int pending = -1;
-                    for (int i = 0; i < values.Count; i++)
-                    {
-                        target = group[i];
-                        if (!double.IsFinite(values[i])) throw new InvalidOperationException("유효하지 않은 카운트");
-                        if (pending < 0 && values[i] != 0) pending = i;
-                    }
-                    if (pending < 0) return;
-                    // An update can lag the ACK. Only read again, never send another reset.
-                    target = group[pending];
-                    phase = $"0 확인 (마지막 {values[pending]:G9})";
-                    await Task.Delay(50, ct).ConfigureAwait(false);
+                    target = group[i];
+                    if (!double.IsFinite(values[i])) throw new InvalidOperationException("유효하지 않은 카운트");
+                    confirmed[target] = values[i];
                 }
             }
-            catch (OperationCanceledException ex) when (timeout.IsCancellationRequested && !token.IsCancellationRequested)
+            catch (OperationCanceledException ex) when (timeout.IsCancellationRequested && !token.IsCancellationRequested && lastOutside is null)
             {
                 throw new TimeoutException($"{Context()} · {Timeout.TotalSeconds:0.###}초 초과", ex);
             }
@@ -88,10 +105,11 @@ public sealed class CProcessMofZeroOperation(
 
 public partial class CAutomationManager
 {
-    public Task ZeroProcessMofFeedback(IEnumerable<ST_MOF_ZERO_TARGET> targets, CancellationToken token) =>
+    public Task<IReadOnlyDictionary<ST_MOF_ZERO_TARGET, double>> ZeroProcessMofFeedback(
+        IEnumerable<ST_MOF_ZERO_TARGET> targets, CancellationToken token, int toleranceCounts) =>
         new CProcessMofZeroOperation(
             (axis, ct) => SetAuxiliaryFeedbackZero(axis.Axis, axis.Task, axis.Controller, ct),
-            ReadProcessAuxiliaryGroup).Execute(targets, token);
+            ReadProcessAuxiliaryGroup) { ToleranceCounts = toleranceCounts }.Execute(targets, token);
 
     private async Task<IReadOnlyList<double>> ReadProcessAuxiliaryGroup(int controller, IReadOnlyList<string> axes,
         CancellationToken token)

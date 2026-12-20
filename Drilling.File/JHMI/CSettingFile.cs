@@ -370,6 +370,10 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
 
     private static IEnumerable<ST_SETTING_FORM_ITEM> CreateScannerFormItems()
     {
+        yield return new("OPTION", "SCANNER", CSettingManager.MofZeroToleranceKey, "MOF Zero Tolerance",
+            EN_RECIPE_DATA_TYPE.Int, "count", true, true,
+            CSettingManager.DefaultMofZeroTolerance.ToString(CultureInfo.InvariantCulture), 0, CSettingManager.MaxMofZeroTolerance,
+            "MOF 가공 전 초기화 후 허용할 축별 잔류 카운트의 절댓값입니다. 5는 -5~+5 허용. 0은 정확히 0만 허용.", 84);
         for (var headNo = 1; headNo <= 8; headNo++)
         {
             yield return new ST_SETTING_FORM_ITEM(
