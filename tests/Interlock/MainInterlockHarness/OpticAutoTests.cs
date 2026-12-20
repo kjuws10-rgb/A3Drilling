@@ -28,7 +28,7 @@ internal static class OpticAutoTests
         await CheckCycle(Scenario.CleanupRetry, doReady: true);
         await CheckCycle(Scenario.Stop, doReady: false);
         Console.WriteLine("PASS OPTIC AUTO entry, wait, ProcessOnly, DoReady, delayed fault, recovery, STOP");
-        Console.WriteLine("PASS OPTIC sustained loss, result failure, cleanup retry, INIT protection and completion ordering");
+        Console.WriteLine("PASS OPTIC sustained loss, single permit-loss log, result failure, cleanup retry, INIT protection and completion ordering");
     }
 
     private static void StartCycle(CStageRequestSequence sequence)
@@ -38,6 +38,19 @@ internal static class OpticAutoTests
     }
 
     private static async Task CheckCycle(Scenario scenario, bool doReady)
+    {
+        int permitLosses = 0;
+        await RunCycle(scenario, doReady, message =>
+        {
+            // Raw Stage logs include a Cycle= prefix. Both the worker and UI can check the same loss.
+            if (message.Contains(" OPTIC_PERMIT_LOST ", StringComparison.Ordinal))
+                Interlocked.Increment(ref permitLosses);
+        });
+        int expected = scenario == Scenario.Normal ? 0 : 1;
+        Require(permitLosses == expected, $"{scenario}: expected {expected} OPTIC_PERMIT_LOST events, got {permitLosses}");
+    }
+
+    private static async Task RunCycle(Scenario scenario, bool doReady, Action<string> log)
     {
         // Only the real Stage sequence worker accesses these simulated handshake words.
         var words = new Dictionary<string, int>
@@ -78,7 +91,7 @@ internal static class OpticAutoTests
         var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bool deferred = scenario is Scenario.Fault or Scenario.RecoveredBetweenChecks or Scenario.Sustained;
         bool saveError = scenario is Scenario.ResultError or Scenario.CleanupRetry;
-        var sequence = new CStageRequestSequence(Read, Write, new(), _ => { },
+        var sequence = new CStageRequestSequence(Read, Write, new(), log,
             stopTasks: _ =>
             {
                 if (++stops == 1 && scenario == Scenario.CleanupRetry)
@@ -144,7 +157,7 @@ internal static class OpticAutoTests
             if (scenario is Scenario.Fault or Scenario.Sustained || saveError)
             {
                 Volatile.Write(ref permit, 1);
-                Require(!sequence.CheckOpticAuto(), "no immediate alarm during machining");
+                Require(!sequence.CheckOpticAuto(), "defer AUTO exit during machining");
             }
             if (scenario is Scenario.Fault or Scenario.RecoveredBetweenChecks) Volatile.Write(ref permit, 2);
             finish.SetResult();
@@ -158,17 +171,17 @@ internal static class OpticAutoTests
                     Require(sequence.NeedsCleanup && !sequence.LeaveOpticAuto(), "no premature handover");
                     Require(await sequence.StopAsync() && stops == 2, "cleanup retry");
                 }
-                Require(sequence.LeaveOpticAuto() && !sequence.LeaveOpticAuto(), "pending alarm after failed process");
+                Require(sequence.LeaveOpticAuto() && !sequence.LeaveOpticAuto(), "latched permit loss after failed process");
                 return;
             }
             await release.Task.WaitAsync(deadline.Token);
             Require(results == 1 && completes == 1 && words[PrcProcessComplete] == 0 && words[PrcProcessStart] == 0 &&
-                words[PrcProcessAble] == 0 && published == 0 && !sequence.CheckOpticAuto(), "finish handshake before alarm");
+                words[PrcProcessAble] == 0 && published == 0 && !sequence.CheckOpticAuto(), "finish handshake before AUTO exit");
             released.SetResult();
             await Until(() => deferred ? !sequence.IsRunning : sequence.Status.State == "WAIT_DOREADY");
             Require(sequence.CheckOpticAuto() == deferred && published == 1 && failures == 0, "fault state after release");
             Require(await sequence.StopAsync() && releases == 1 && starts == 1 && stops == 0, "no restart or extra STOP");
-            Require(sequence.LeaveOpticAuto() == deferred && !sequence.LeaveOpticAuto(), "consume pending alarm once");
+            Require(sequence.LeaveOpticAuto() == deferred && !sequence.LeaveOpticAuto(), "consume latched permit loss once");
         }
         finally { await sequence.StopAsync(); }
     }

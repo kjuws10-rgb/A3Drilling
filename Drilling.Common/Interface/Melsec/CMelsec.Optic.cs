@@ -7,6 +7,32 @@ public sealed partial class CMelsec
     private readonly HashSet<string> _opticRunAbleIds = new(StringComparer.OrdinalIgnoreCase);
     // AUTO 진입 시점의 번호와 비교한다. 0을 수신한 뒤 101로 돌아와도 중간 이탈을 놓치지 않는다.
     private long _opticFaultRevision;
+    private string _lastOpticFault = "";
+
+    // _pollLock 안에서 이탈 번호와 근거를 함께 갱신한다. 다음 정상 수신도 직전 이탈을 지우지 않는다.
+    private void RecordOpticFault(string reason)
+    {
+        _opticFaultRevision++;
+        _lastOpticFault = reason;
+    }
+
+    internal string DescribeOpticLoss()
+    {
+        lock (_pollLock)
+        {
+            var current = CurrentOpticRunAble();
+            if (current is null) return "맵 미설정";
+            if (current is { IsValid: true, Value: 101 }) return $"현재 101 · 직전 {_lastOpticFault}";
+            if (current.IsValid) return $"수신값 {current.Value}";
+            return current.State switch
+            {
+                EN_MELSEC_CACHE_STATE.Stale => "수신 지연 (STALE)",
+                EN_MELSEC_CACHE_STATE.Offline => "통신 끊김 (OFFLINE)",
+                EN_MELSEC_CACHE_STATE.Pending => "수신 대기 (PENDING)",
+                _ => $"수신 오류 · {current.ErrorMessage}"
+            };
+        }
+    }
     private string? _opticAliveId;
     private string? _opticRunAbleId;
 
@@ -33,7 +59,7 @@ public sealed partial class CMelsec
             return valid ? NormalizeId(row.Id) : null;
         }
 
-        _opticFaultRevision++;
+        RecordOpticFault("맵 변경");
         _opticAliveId = Match(items.Where(item => At(item, 0x4000)).ToArray());
         var runInputs = items.Where(item => At(item, 0x400A)).ToArray();
         _opticRunAbleId = Match(runInputs);
@@ -48,7 +74,7 @@ public sealed partial class CMelsec
         if (deviceNo != OpticDeviceNo) return;
         lock (_pollLock)
         {
-            _opticFaultRevision++;
+            RecordOpticFault("통신 끊김");
             // On link loss discard the previous 101. The next valid W400A read is sufficient.
             if (_opticRunAbleId is { } id && _cachedValues.TryGetValue(id, out var previous) && previous.IsValid)
                 _cachedValues[id] = previous with { Value = null, State = EN_MELSEC_CACHE_STATE.Error,

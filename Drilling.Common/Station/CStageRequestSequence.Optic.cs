@@ -23,7 +23,18 @@ public sealed partial class CStageRequestSequence
     }
 
     private bool LatchOpticFault((bool Able, long FaultRevision) sample)
-        => _opticLost |= !sample.Able || sample.FaultRevision != _opticBaseline;
+    {
+        if (_opticLost || sample.Able && sample.FaultRevision == _opticBaseline)
+            return _opticLost;
+
+        _opticLost = true;
+        string reason = sample.Able ? "정상 복귀 전 이탈" : "운전 허가 없음";
+        try { reason = _describeOpticLoss?.Invoke() ?? reason; }
+        catch (Exception) { /* 진단 실패가 운전 허가 해제에 영향을 주지 않도록 한다. */ }
+        var action = _opticProcessCommitted ? "가공 정리 후 AUTO 해제" : "AUTO 해제";
+        LogEvent($"OPTIC_PERMIT_LOST W400A {reason} · {action}");
+        return true;
+    }
 
     public bool CheckOpticAuto() => CheckOpticAuto(commitProcess: false);
 

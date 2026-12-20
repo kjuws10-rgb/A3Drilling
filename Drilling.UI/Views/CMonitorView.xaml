@@ -2973,7 +2973,7 @@
                                     BorderBrush="{DynamicResource ButtonPrimaryBorderBrush}" />
                             <TextBlock Grid.Column="3"
                                        Text="{Binding CurrentScreen.Monitor.MelsecReceiveStatus}"
-                                       ToolTip="Latest receipt in this group. Hover a row for its receive time and status."
+                                       ToolTip="AUTO에서는 정기 수신값을 표시합니다. LAST는 단발 주소의 마지막 수신값, WAIT는 수신 대기입니다. 행에 마우스를 올리면 수신 시각이 표시됩니다."
                                        HorizontalAlignment="Right"
                                        VerticalAlignment="Center"
                                        Margin="12,0,0,0"

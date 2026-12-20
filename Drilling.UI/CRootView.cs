@@ -785,6 +785,8 @@ namespace Drilling.UI
                     await WaitForInitialProcessModelPreparation(CancellationToken.None);
                     if (!await CheckAutoModeInterlocks(warn))
                         return;
+                    if (_menus.TryGetValue(EN_MENU.Monitor, out var monitorMenu) && monitorMenu is CMenuMonitor monitor)
+                        monitor.CancelMelsecRefresh();
                     _stationManager.StartStageRequests(CreateStageProcessRequest, CreateAutoReviewActions(), CreateAutoPowerActions(), CreateAutoDistortionActions());
                 }
                 else if (!await _stationManager.StageRequests.StopAsync())

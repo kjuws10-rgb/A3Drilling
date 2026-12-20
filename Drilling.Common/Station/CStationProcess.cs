@@ -4026,7 +4026,8 @@
                 .Select(id => _interfaceManager.Melsec.RefreshCachedValueAsync(id, token))),
             _interfaceManager.Melsec.ReadOpticAutoPermit,
             onProcessReleased: () => SetStationState(EN_STATION_STATE.Complete, EN_PROCESS_STEP.Completed,
-                EN_SCRIPT_STATUS.Completed, "Stage Process handshake completed and tasks released.")
+                EN_SCRIPT_STATUS.Completed, "Stage Process handshake completed and tasks released."),
+            describeOpticLoss: _interfaceManager.Melsec.DescribeOpticLoss
         );
         private string DescribeSequenceSignal(string id)
         {
@@ -5114,9 +5115,11 @@
         Func<string, string>? describeSignal = null,
         Func<IReadOnlyList<string>, CancellationToken, Task>? refreshSignals = null,
         Func<(bool Able, long FaultRevision)>? readOpticPermit = null,
-        System.Action? onProcessReleased = null
+        System.Action? onProcessReleased = null,
+        Func<string>? describeOpticLoss = null
     )
     {
+        private readonly Func<string>? _describeOpticLoss = describeOpticLoss;
         private readonly Func<(bool Able, long FaultRevision)>? _readOpticPermit = readOpticPermit;
         public const string StgAble = "HANDSHAKE_STG_DOREADY_ABLE";
         public const string StgStart = "HANDSHAKE_STG_DOREADY_START";

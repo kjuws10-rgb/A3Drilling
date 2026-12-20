@@ -75,10 +75,73 @@ internal static class MonitorGroupTests
             throw new InvalidOperationException("Old response published after map reload");
         plc.DeInitialize();
         Console.WriteLine("PASS: MELSEC selected group, common rows, adjacent IOF isolation, ALL, shared reads, cancellation, map reload");
+
+        await VerifyAutoPermit(Row("OPTIC_EQ_RUN_ABLE", "OPTIC", "W400A", poll: 200),
+            Row("PROCESS_WAPAGE_USED", "WAPAGE", "W8070", rw: true));
     }
+
+    private static async Task VerifyAutoPermit(ST_MELSEC_MAP_DATA optic, ST_MELSEC_MAP_DATA display)
+    {
+        using var api = new GroupApi();
+        using var plc = new CMelsec(new CInterfaceManager(), map: [optic, display], melsecNetApi: api);
+        plc.Initialize();
+        plc.Open();
+        await plc.RefreshMonitorAsync(true, "ALL", CancellationToken.None);
+        var permit = plc.ReadOpticAutoPermit();
+        if (!permit.Able || plc.GetCachedValue(display.Id)?.IsValid != true)
+            throw new InvalidOperationException("Expected W400A=101 and a readable monitor row");
+
+        // Tab entry runs a full refresh, while the periodic display refresh only asks for RW rows.
+        foreach (var full in new[] { true, false })
+        {
+            api.DisplayError = full ? DisplayFailure.ReturnCode : DisplayFailure.ShortRead;
+            try
+            {
+                await plc.RefreshMonitorAsync(full, full ? "ALL" : "WAPAGE", CancellationToken.None);
+                throw new InvalidOperationException($"Monitor did not report {api.DisplayError}");
+            }
+            catch (IOException) { }
+            if (plc.GetCachedValue(display.Id) is not { State: EN_MELSEC_CACHE_STATE.Error, Value: null })
+                throw new InvalidOperationException("The failed display row must not retain old data");
+            if (!plc.IsCommunicationAvailable || plc.ReadOpticAutoPermit() != permit)
+                throw new InvalidOperationException($"Monitor {api.DisplayError} invalidated AUTO despite W400A=101");
+            api.DisplayError = DisplayFailure.None;
+            await plc.RefreshMonitorAsync(false, "WAPAGE", CancellationToken.None);
+            if (plc.GetCachedValue(display.Id)?.IsValid != true || plc.ReadOpticAutoPermit() != permit)
+                throw new InvalidOperationException("Monitor recovery changed the AUTO fault revision");
+        }
+
+        // Reading the actual permit is a control read, even when requested from the monitor.
+        api.OpticError = true;
+        try
+        {
+            await plc.RefreshMonitorAsync(true, "OPTIC", CancellationToken.None);
+            throw new InvalidOperationException("Failed W400A read was not reported");
+        }
+        catch (IOException) { }
+        var failed = plc.ReadOpticAutoPermit();
+        if (failed.Able || failed.FaultRevision == permit.FaultRevision)
+            throw new InvalidOperationException("W400A failure must revoke AUTO and discard the previous 101");
+        api.OpticError = false;
+        await plc.RefreshCachedValueAsync(optic.Id);
+        var recovered = plc.ReadOpticAutoPermit();
+        if (!recovered.Able || recovered.FaultRevision == permit.FaultRevision)
+            throw new InvalidOperationException("W400A recovery must not erase an actual AUTO fault");
+        api.RunAble = 0;
+        await plc.RefreshCachedValueAsync(optic.Id);
+        var denied = plc.ReadOpticAutoPermit();
+        if (denied.Able || denied.FaultRevision == recovered.FaultRevision)
+            throw new InvalidOperationException("A real W400A zero must still revoke AUTO");
+        Console.WriteLine("PASS: display return code and short read isolated, W400A failure, recovery and zero still detected");
+    }
+
+    private enum DisplayFailure { None, ReturnCode, ShortRead }
 
     private sealed class GroupApi : CMelsecNetApi, IDisposable
     {
+        public volatile DisplayFailure DisplayError;
+        public volatile bool OpticError;
+        public volatile short RunAble = 101;
         public readonly ConcurrentQueue<int> Reads = new();
         public readonly ManualResetEventSlim Started = new(false), Resume = new(true);
         public override int Open(short channelNo, out int path) { path = 1; return 0; }
@@ -89,6 +152,16 @@ internal static class MonitorGroupTests
         {
             if (size != 4) throw new InvalidOperationException("Read across unrelated groups");
             Reads.Enqueue(deviceNo);
+            if (deviceNo == 0x400A)
+            {
+                if (OpticError) return -1;
+                data[0] = RunAble;
+            }
+            if (deviceNo == 0x8070)
+            {
+                if (DisplayError == DisplayFailure.ReturnCode) return -1;
+                if (DisplayError == DisplayFailure.ShortRead) size = 2;
+            }
             if (!Resume.IsSet)
             {
                 Started.Set();

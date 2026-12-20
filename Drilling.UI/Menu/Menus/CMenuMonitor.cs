@@ -45,7 +45,7 @@ namespace Drilling.UI.Menu.Menus
         private readonly Action<string> _setStatusMessage;
         private readonly Action _refreshShellStatus;
         private readonly Func<Task> _refreshCurrentScreen;
-        private readonly Func<bool> _canExecuteMonitorWriteCommand;
+        private readonly Func<bool> _isManualMode;
         private readonly CMonitorStatusPollingService _statusPollingService;
         private readonly Dictionary<string, string> _operationFieldValues = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _melsecWriteValues = new(StringComparer.OrdinalIgnoreCase);
@@ -262,7 +262,7 @@ namespace Drilling.UI.Menu.Menus
             _setStatusMessage = setStatusMessage;
             _refreshShellStatus = refreshShellStatus;
             _refreshCurrentScreen = refreshCurrentScreen;
-            _canExecuteMonitorWriteCommand = canExecuteMonitorWriteCommand;
+            _isManualMode = canExecuteMonitorWriteCommand;
             _statusPollingService = new CMonitorStatusPollingService(_interfaceManager, _motionManager);
             _statusPollingService.MelsecSnapshotReady += QueueMelsecFrame;
             async void SelectTabCallback(object? parameter)
@@ -786,6 +786,9 @@ namespace Drilling.UI.Menu.Menus
                 StopMelsecRefresh();
             _statusPollingService.SetActive(active && !IsLogViewer);
         }
+
+        // AUTO 시작 시 Manual에서 대기 중인 화면 전용 읽기만 취소한다.
+        internal void CancelMelsecRefresh() => _melsecRefresh?.Cancel();
 
         private void StopMelsecRefresh()
         {
@@ -1378,7 +1381,7 @@ namespace Drilling.UI.Menu.Menus
 
         private bool EnsureMonitorWriteCommandAllowed(string actionName)
         {
-            if (_canExecuteMonitorWriteCommand())
+            if (_isManualMode())
             {
                 return true;
             }
@@ -3185,7 +3188,21 @@ namespace Drilling.UI.Menu.Menus
 
         private async Task RefreshMelsecValuesAsync(bool full, bool manual = false)
         {
-            if (!_melsecTabActive || (_melsecRefresh != null && !full))
+            if (!_melsecTabActive)
+                return;
+
+            // AUTO의 탭 진입, 그룹 변경, REFRESH 및 주기 갱신은 수신 중인 데이터만 표시한다.
+            // 화면의 대량 읽기가 Stage 제어와 같은 MELSEC 작업자를 점유하지 않게 한다.
+            if (!_isManualMode())
+            {
+                CancelMelsecRefresh();
+                if (full)
+                    _statusPollingService.RequestMelsecSnapshot();
+                if (manual)
+                    _setStatusMessage("AUTO · 정기 수신값과 단발 주소의 마지막 수신값을 표시합니다.");
+                return;
+            }
+            if (_melsecRefresh != null && !full)
                 return;
 
             _melsecRefresh?.Cancel();
@@ -4750,7 +4767,7 @@ namespace Drilling.UI.Menu.Menus
                     MelsecWriteValue(data),
                     MelsecRowState(data),
                     data.Description
-                );
+                ) { IsOnDemand = CMelsec.IsOnDemandRow(data) };
             }
 
             return rows.OrderBy(SelectGroup, StringComparer.OrdinalIgnoreCase).ThenBy(SelectDeviceNo).ThenBy(SelectId, StringComparer.OrdinalIgnoreCase).Select(BuildMonitor).ToArray();
@@ -4776,19 +4793,21 @@ namespace Drilling.UI.Menu.Menus
         private void UpdateMelsecReadValues(IReadOnlyDictionary<string, ST_MELSEC_CACHED_VALUE> values)
         {
             DateTimeOffset? latest = null;
-            int ok = 0, waiting = 0, stale = 0, errors = 0;
+            bool auto = !_isManualMode();
+            int ok = 0, waiting = 0, stale = 0, errors = 0, last = 0;
             foreach (var row in MelsecRows)
             {
                 if (!row.CanRead || row.State == "DISABLED")
                     continue;
 
                 values.TryGetValue(row.Id, out var sample);
-                row.ApplySample(sample);
+                row.ApplySample(sample, auto && row.IsOnDemand);
                 if (sample?.UpdatedAt is { } time && (latest is null || time > latest))
                     latest = time;
                 switch (row.State)
                 {
                     case "OK": ok++; break;
+                    case "LAST": last++; break;
                     case "WAIT": waiting++; break;
                     case "STALE": stale++; break;
                     default: errors++; break;
@@ -4796,7 +4815,8 @@ namespace Drilling.UI.Menu.Menus
             }
 
             var stamp = latest is { } rx ? $"{rx.ToLocalTime():HH:mm:ss.fff}  ({ST_MONITOR_MELSEC_ROW.AgeText(rx)})" : "—";
-            SetMelsecReceiveStatus($"RX {stamp}     OK {ok}    WAIT {waiting}    STALE {stale}    ERR {errors}");
+            var mode = auto ? $"AUTO · LAST {last}    " : "";
+            SetMelsecReceiveStatus($"{mode}RX {stamp}     OK {ok}    WAIT {waiting}    STALE {stale}    ERR {errors}");
         }
 
         private void SaveMelsecWriteValues()
@@ -7529,6 +7549,8 @@ namespace Drilling.UI.Menu.Menus
         private string _state;
         private readonly EN_MELSEC_DATA_TYPE _type;
         private ST_MELSEC_CACHED_VALUE? _sample;
+        internal bool IsOnDemand { get; init; }
+        private bool _lastOnly;
         public ST_MONITOR_MELSEC_ROW(
             string id, 
             string group, 
@@ -7591,7 +7613,8 @@ namespace Drilling.UI.Menu.Menus
                     ? $"RX {time.ToLocalTime():yyyy-MM-dd HH:mm:ss.fff}  ({AgeText(time)})"
                     : "RX —";
                 var reason = string.IsNullOrWhiteSpace(_sample?.ErrorMessage) ? "" : $"\n{_sample.ErrorMessage}";
-                return $"{Id}  ·  {State}\n{received}{reason}\n{Description}".TrimEnd();
+                var mode = _lastOnly ? "\nAUTO · 단발 주소는 추가 조회 없이 마지막 수신값만 표시합니다." : "";
+                return $"{Id}  ·  {State}\n{received}{mode}{reason}\n{Description}".TrimEnd();
             }
         }
 
@@ -7602,19 +7625,21 @@ namespace Drilling.UI.Menu.Menus
         }
 
         // Keep the original row and pending user input. Reformat only changed feedback.
-        internal void ApplySample(ST_MELSEC_CACHED_VALUE? sample)
+        internal void ApplySample(ST_MELSEC_CACHED_VALUE? sample, bool lastOnly = false)
         {
             var previous = _sample;
-            if (ReferenceEquals(previous, sample))
+            bool modeChanged = _lastOnly != lastOnly;
+            if (!modeChanged && ReferenceEquals(previous, sample))
                 return;
 
             _sample = sample;
-            if (previous?.State != sample?.State || !Equals(previous?.Value, sample?.Value))
+            _lastOnly = lastOnly;
+            if (modeChanged || previous?.State != sample?.State || !Equals(previous?.Value, sample?.Value))
             {
                 if (sample is { IsValid: true })
                 {
                     var value = FormatFeedback(sample.Value);
-                    UpdateReadValue(value, value == "ERR" && _type != EN_MELSEC_DATA_TYPE.String ? "ERROR" : "OK");
+                    UpdateReadValue(value, value == "ERR" && _type != EN_MELSEC_DATA_TYPE.String ? "ERROR" : lastOnly ? "LAST" : "OK");
                 }
                 else
                 {

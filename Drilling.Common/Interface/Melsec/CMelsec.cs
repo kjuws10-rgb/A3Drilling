@@ -1762,7 +1762,7 @@ namespace Drilling.Common.Interface
             }
         }
 
-        private ushort[] ReadWords(ST_MELSEC_MAP_DATA data, ST_MELSEC_ADDRESS address, int wordCount, CancellationToken cancellationToken, bool suppressLog = false, string logSource = "DIRECT")
+        private ushort[] ReadWords(ST_MELSEC_MAP_DATA data, ST_MELSEC_ADDRESS address, int wordCount, CancellationToken cancellationToken, bool suppressLog = false, string logSource = "DIRECT", bool monitorOnly = false)
         {
             if (wordCount <= 0 || wordCount > ushort.MaxValue)
             {
@@ -1828,8 +1828,11 @@ namespace Drilling.Common.Interface
 
             if (returnCode != 0)
             {
-                RegisterReadFailure(returnCode, data.DeviceNo);
                 IOException exception = CreateMelsecNetReturnCodeException("mdReceiveEx", returnCode, interfaceData, option, path, requestedSize);
+                // 표시 전용 블록은 해당 주소에 오류를 남기고 실제 제어 입력을 재확인한다.
+                // ReadWordNoLog 및 제어 입력의 수신 실패는 기존 장치 오류로 처리한다.
+                if (monitorOnly) throw exception;
+                RegisterReadFailure(returnCode, data.DeviceNo);
                 if (suppressLog)
                 {
                     _interfaceManager.UpdateMelsecCommunicationState(interfaceData.Number, false, "mdReceiveEx", "", exception.Message);
@@ -1844,8 +1847,9 @@ namespace Drilling.Common.Interface
 
             if (actualSize != requestedSize)
             {
-                RegisterReadFailure(-5, data.DeviceNo);
                 string message = "mdReceiveEx size mismatch. RequestedSize=" + requestedSize.ToString(CultureInfo.InvariantCulture) + ", ActualSize=" + actualSize.ToString(CultureInfo.InvariantCulture);
+                if (monitorOnly) throw new IOException(message + " / " + FormatMap(data));
+                RegisterReadFailure(-5, data.DeviceNo);
                 if (suppressLog)
                 {
                     _interfaceManager.UpdateMelsecCommunicationState(interfaceData.Number, false, "mdReceiveEx", "", message);
@@ -2571,6 +2575,9 @@ namespace Drilling.Common.Interface
         private static bool IsIofPositionId(string id) => id.StartsWith("IOF_POS_ARRAY_", StringComparison.OrdinalIgnoreCase)
             && int.TryParse(id[14..], NumberStyles.None, CultureInfo.InvariantCulture, out var index) && index is >= 1 and <= 500;
 
+        public static bool IsOnDemandRow(ST_MELSEC_MAP_DATA row) =>
+            row.PollMs == 0 && IsOnDemandValueId(NormalizeId(row.Id));
+
         private static bool IsOnDemandValueId(string id) => IsIofPositionId(id)
             || id is "HANDSHAKE_STG_DISTORTION_ABLE" or "HANDSHAKE_STG_DISTORTION_COMPLETE"
             || id is "PROCESS_WAPAGE_USED" or "PROCESS_WAPAGE_CAM1_USED" or "PROCESS_WAPAGE_CAM2_USED"
@@ -2901,7 +2908,7 @@ namespace Drilling.Common.Interface
                     var address = ParseAddress(row.Address);
                     _ = checked(address.Number + count - 1);
                     var item = new PollItem(row, address, count, row.PollMs > 0 ? row.PollMs : DefaultPollingIntervalMs);
-                    if (IsOnDemandValueId(id) && row.PollMs == 0)
+                    if (IsOnDemandRow(row))
                     {
                         entries[id] = new(id, null, EN_MELSEC_CACHE_STATE.Pending, null, 0, "Read on demand: waiting for an explicit read.");
                         if (!IsSimulationOnlyRoute(row))
@@ -3152,7 +3159,7 @@ namespace Drilling.Common.Interface
         {
             var id = NormalizeId(item.Data.Id);
             if (id == _opticRunAbleId)
-                _opticFaultRevision++;
+                RecordOpticFault(message);
             if (!_cachedValues.TryGetValue(id, out var previous) ||
                 (previous.State == state && previous.ErrorMessage == message && previous.Value is null))
                 return;
@@ -3325,7 +3332,8 @@ namespace Drilling.Common.Interface
                 }
 
                 var started = Stopwatch.GetTimestamp();
-                var words = ReadWords(first, selected.Address, selected.WordCount, CancellationToken.None, suppressLog: true);
+                var words = ReadWords(first, selected.Address, selected.WordCount, CancellationToken.None,
+                    suppressLog: true, monitorOnly: selected.MonitorOnly);
                 var received = Stopwatch.GetTimestamp();
                 var updatedAt = DateTimeOffset.UtcNow;
                 var cycle = ReadCycleNo;
@@ -3345,7 +3353,7 @@ namespace Drilling.Common.Interface
                             NotifyStageChange();
                         _cachedValues[id] = new(id, pair.Value, EN_MELSEC_CACHE_STATE.Valid, updatedAt, cycle, "");
                         if (id == _opticRunAbleId && (pair.Value is not 101 || previousQuality == EN_MELSEC_CACHE_STATE.Stale))
-                            _opticFaultRevision++;
+                            RecordOpticFault(pair.Value is 101 ? "수신 지연 (STALE)" : $"수신값 {pair.Value}");
                         if (!selected.MonitorOnly)
                             SaveReadSnapshot(id, pair.Value);
                     }
@@ -3382,6 +3390,10 @@ namespace Drilling.Common.Interface
                 {
                     // @보호 [MELSEC] 조회 실패 - 추가 표시 주소의 오류를 장치 전체의 제어 신호에 전파하지 않는다.
                     SetBlockState(block, state, message);
+                    // 조회 주소 오류와 실제 통신 두절을 구분한다. 재확인도 정식 폴링 경로를 사용한다.
+                    if (block.DeviceNo == OpticDeviceNo && _opticRunAbleId is { } id &&
+                        _pollBlockById.TryGetValue(id, out var permit))
+                        RequestPollingBlock(permit);
                     return;
                 }
                 var retryAt = DateTimeOffset.UtcNow.AddMilliseconds(PollingFailureBackoffMs);
