@@ -2883,12 +2883,15 @@ namespace Drilling.Common.Interface
             throw new TimeoutException($"MELSEC fresh feedback timed out: {id}.");
         }
 
+        private static long PollStaleMs(int intervalMs) => Math.Max(1000L, (long)intervalMs * 3);
+
         private ST_MELSEC_CACHED_VALUE WithPollingFreshness(string id, ST_MELSEC_CACHED_VALUE sample, DateTimeOffset now)
         {
             if (IsOnDemandValueId(id) && !_pollBlockById.ContainsKey(id))
                 return sample; // Last explicit readback, not live motion/safety feedback.
             var interval = _pollBlockById.TryGetValue(id, out var block) ? block.IntervalMs : DefaultPollingIntervalMs;
-            if (sample.IsValid && sample.UpdatedAt is { } updated && now - updated > TimeSpan.FromMilliseconds(Math.Max(1000L, (long)interval * 3)))
+            if (sample.IsValid && sample.UpdatedAt is { } updated &&
+                (id == _opticRunAbleId ? OpticAge(updated, now) : now - updated).TotalMilliseconds > PollStaleMs(interval))
                 return sample with
                 {
                     Value = null,
@@ -3283,6 +3286,9 @@ namespace Drilling.Common.Interface
                         break;
                     }
                 }
+                // W400A must not wait for a monitor request or a full ordinary polling round.
+                // Retain explicit readback priority, device backoff and a single I/O owner.
+                selected ??= LateOpticBlock(_opticRunAbleId, now);
                 if (selected is null && _controlPollStreak < 3)
                     foreach (var block in _pollBlocks)
                         if (block.IsControl && PollDue(block, now)
@@ -3303,7 +3309,7 @@ namespace Drilling.Common.Interface
                         && FindPendingMonitorBlock(now) is { } pending)
                     {
                         // 지연된 OPTIC 표본은 화면 요청보다 먼저 수신한다.
-                        selected = LateOpticBlock(_opticAliveId, now) ?? LateOpticBlock(_opticRunAbleId, now) ?? pending;
+                        selected = LateOpticBlock(_opticAliveId, now) ?? pending;
                         if (selected != block)
                             _nextPollBlock = index;
                         break;
@@ -3372,8 +3378,8 @@ namespace Drilling.Common.Interface
                             && (previousQuality != EN_MELSEC_CACHE_STATE.Valid || !Equals(previous?.Value, pair.Value)))
                             NotifyStageChange();
                         _cachedValues[id] = new(id, pair.Value, EN_MELSEC_CACHE_STATE.Valid, updatedAt, cycle, "");
-                        if (id == _opticRunAbleId && (pair.Value is not 101 || previousQuality == EN_MELSEC_CACHE_STATE.Stale))
-                            RecordOpticFault(pair.Value is 101 ? "수신 지연 (STALE)" : $"수신값 {pair.Value}");
+                        if (id == _opticRunAbleId)
+                            ObserveOpticRead(previous, pair.Value, updatedAt, received, selected.IntervalMs);
                         if (!selected.MonitorOnly)
                             SaveReadSnapshot(id, pair.Value);
                     }

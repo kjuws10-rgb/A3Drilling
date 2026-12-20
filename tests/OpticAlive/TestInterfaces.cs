@@ -20,6 +20,27 @@ namespace Drilling.Common.Interface
         public IReadOnlyDictionary<string, double> GetStageMotionSimulationFeedback(int number) => new Dictionary<string, double>();
     }
 
+    public sealed partial class CMelsec
+    {
+        // @시뮬 [MELSEC] 응답대기 - 가짜 표시 수신 중 이전 표본과 다음 조회 시각만 조정하고 실제 폴링으로 복구한다.
+        internal long AgePollForTest(string id, int ageMs, bool firstInRotation = false)
+        {
+            lock (_pollLock)
+            {
+                var block = _pollBlockById[id];
+                var sample = _cachedValues[id];
+                if (block.IsReading || !sample.IsValid)
+                    throw new InvalidOperationException($"Need a completed poll before aging {id}");
+                var last = DateTimeOffset.UtcNow.AddMilliseconds(-ageMs);
+                _cachedValues[id] = sample with { UpdatedAt = last };
+                block.LastReadAt = last;
+                block.NextReadAt = last.AddMilliseconds(block.IntervalMs);
+                if (firstInRotation) _nextPollBlock = _pollBlocks.IndexOf(block);
+                return sample.ReadCycleNo;
+            }
+        }
+    }
+
     internal sealed class MemoryApi : CMelsecNetApi
     {
         public volatile short Alive;

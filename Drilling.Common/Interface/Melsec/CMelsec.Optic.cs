@@ -1,4 +1,10 @@
+using System.Diagnostics;
+
 namespace Drilling.Common.Interface;
+
+// RetryAgeMs describes a short gap after a valid 101. It is never a permit to start work.
+public readonly record struct ST_OPTIC_AUTO_PERMIT(
+    bool Able, long FaultRevision, long DelayRevision = 0, int? RetryAgeMs = null);
 
 public sealed partial class CMelsec
 {
@@ -7,6 +13,9 @@ public sealed partial class CMelsec
     private readonly HashSet<string> _opticRunAbleIds = new(StringComparer.OrdinalIgnoreCase);
     // AUTO 진입 시점의 번호와 비교한다. 0을 수신한 뒤 101로 돌아와도 중간 이탈을 놓치지 않는다.
     private long _opticFaultRevision;
+    private long _opticDelayRevision;
+    private long _lastOpticReceive;
+    private const int OpticRecheckMs = 1000;
     private string _lastOpticFault = "";
 
     // _pollLock 안에서 이탈 번호와 근거를 함께 갱신한다. 다음 정상 수신도 직전 이탈을 지우지 않는다.
@@ -26,6 +35,8 @@ public sealed partial class CMelsec
             if (current.IsValid) return $"수신값 {current.Value}";
             return current.State switch
             {
+                EN_MELSEC_CACHE_STATE.Stale when _opticRunAbleId is { } id && _cachedValues.TryGetValue(id, out var last)
+                    && last.UpdatedAt is { } at => $"수신 지연 (STALE) · 마지막 수신 후 {OpticAge(at, DateTimeOffset.UtcNow).TotalMilliseconds:F0} ms",
                 EN_MELSEC_CACHE_STATE.Stale => "수신 지연 (STALE)",
                 EN_MELSEC_CACHE_STATE.Offline => "통신 끊김 (OFFLINE)",
                 EN_MELSEC_CACHE_STATE.Pending => "수신 대기 (PENDING)",
@@ -60,6 +71,7 @@ public sealed partial class CMelsec
         }
 
         RecordOpticFault("맵 변경");
+        _lastOpticReceive = 0;
         _opticAliveId = Match(items.Where(item => At(item, 0x4000)).ToArray());
         var runInputs = items.Where(item => At(item, 0x400A)).ToArray();
         _opticRunAbleId = Match(runInputs);
@@ -82,10 +94,57 @@ public sealed partial class CMelsec
         }
     }
 
-    internal (bool Able, long FaultRevision) ReadOpticAutoPermit()
+    // Called under _pollLock. A wall-clock correction must not prolong an idle hold.
+    private TimeSpan OpticAge(DateTimeOffset last, DateTimeOffset now)
+    {
+        var elapsed = _lastOpticReceive == 0 ? TimeSpan.Zero : Stopwatch.GetElapsedTime(_lastOpticReceive);
+        return now - last > elapsed ? now - last : elapsed;
+    }
+
+    private void ObserveOpticRead(ST_MELSEC_CACHED_VALUE? previous, object value,
+        DateTimeOffset now, long received, int intervalMs)
+    {
+        // Use the same deadline even when the worker and UI both missed the gap.
+        if (value is not 101)
+            RecordOpticFault($"수신값 {value}");
+        else if (previous is { IsValid: true, Value: 101, UpdatedAt: { } last })
+        {
+            var gap = OpticAge(last, now).TotalMilliseconds;
+            var staleMs = PollStaleMs(intervalMs);
+            if (gap >= staleMs + OpticRecheckMs)
+                RecordOpticFault($"수신 지연 (STALE) · 수신 간격 {gap:F0} ms");
+            else if (gap > staleMs)
+            {
+                _opticDelayRevision++;
+                _lastOpticFault = $"수신 지연 (STALE) · 수신 간격 {gap:F0} ms";
+            }
+        }
+        _lastOpticReceive = received;
+    }
+
+    internal ST_OPTIC_AUTO_PERMIT ReadOpticAutoPermit()
     {
         lock (_pollLock)
-            return (CurrentOpticRunAble() is { IsValid: true, Value: 101 }, _opticFaultRevision);
+        {
+            var current = CurrentOpticRunAble();
+            int? retryAge = null;
+            // Only age-derived STALE can be retried. Explicit failures discard the stored value.
+            if (current?.State == EN_MELSEC_CACHE_STATE.Stale && _opticRunAbleId is { } id
+                && _cachedValues[id] is { IsValid: true, Value: 101, UpdatedAt: { } last }
+                && _pollBlockById.TryGetValue(id, out var block)
+                && _acceptRequests && !IsPaused && ThreadState == Drilling.Common.Threading.EN_CTRL_THREAD_STATE.Running
+                && _interfaceManager.IsConnect(EN_EQP_MODULE.Melsec, OpticDeviceNo))
+            {
+                var now = DateTimeOffset.UtcNow;
+                var age = OpticAge(last, now).TotalMilliseconds;
+                if (age < PollStaleMs(block.IntervalMs) + OpticRecheckMs)
+                {
+                    retryAge = (int)age;
+                    if (PollDue(block, now)) RequestPollingBlock(block);
+                }
+            }
+            return new(current is { IsValid: true, Value: 101 }, _opticFaultRevision, _opticDelayRevision, retryAge);
+        }
     }
 
     internal ST_MELSEC_CACHED_VALUE? GetOpticRunAble()

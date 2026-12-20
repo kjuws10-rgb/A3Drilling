@@ -4375,7 +4375,8 @@
                 return;
             _zeroLinePrewait ??= new(_interfaceManager, _recipeManager, _settingManager,
                 () => StageRequests.IsRunning && StageRequests.Status.State is not ("STOPPING" or "ERROR" or "STOPPED"),
-                selectedRecipe, message => AddProcessLog("INFO", "ZERO_LINE_PREWAIT", message));
+                selectedRecipe, message => AddProcessLog("INFO", "ZERO_LINE_PREWAIT", message),
+                () => StageRequests.CanStartPrewait());
             _zeroLinePrewait.Start();
         }
 
@@ -5114,13 +5115,13 @@
         ST_STAGE_ZERO_LINE_ACTIONS? zeroLine = null, 
         Func<string, string>? describeSignal = null,
         Func<IReadOnlyList<string>, CancellationToken, Task>? refreshSignals = null,
-        Func<(bool Able, long FaultRevision)>? readOpticPermit = null,
+        Func<ST_OPTIC_AUTO_PERMIT>? readOpticPermit = null,
         System.Action? onProcessReleased = null,
         Func<string>? describeOpticLoss = null
     )
     {
         private readonly Func<string>? _describeOpticLoss = describeOpticLoss;
-        private readonly Func<(bool Able, long FaultRevision)>? _readOpticPermit = readOpticPermit;
+        private readonly Func<ST_OPTIC_AUTO_PERMIT>? _readOpticPermit = readOpticPermit;
         public const string StgAble = "HANDSHAKE_STG_DOREADY_ABLE";
         public const string StgStart = "HANDSHAKE_STG_DOREADY_START";
         public const string StgComplete = "HANDSHAKE_STG_DOREADY_COMPLETE";
@@ -5249,8 +5250,13 @@
                     var processOnly = false;
                     while (true)
                     {
-                        EnsureOpticAuto(token);
-                        var sample = ReadSignals();
+                        // Do not consume Stage requests or initialize outputs from an expired permit.
+                        if (!CheckStagePermit(token, OpticGate.WaitForStage))
+                        {
+                            await Task.Delay(50, token).ConfigureAwait(false);
+                            continue;
+                        }
+                        var sample = ReadIdleSignals();
                         // Synchronize only a requested group (or our retained high output).
                         // Inactive groups never gate another request or acquire output ownership.
                         var candidates = new[] { "TPM", "REVIEW", "DISTORTION", "DOREADY", "PROCESS" }.Where(scenario =>
@@ -5263,8 +5269,11 @@
                             ?? candidates.FirstOrDefault(scenario => TrySignal(sample, InputsFor(scenario)[0], out var able) && able == 1)
                             ?? candidates.FirstOrDefault(scenario => !_initializedOutputs.Contains(scenario)
                                 && OutputsFor(scenario).Any(id => TrySignal(sample, id, out var value) && value == 1));
+                        // Claim only when actually initializing outputs or dispatching a ready request.
+                        // A partial ABLE/START/COMPLETE combination must remain in idle monitoring.
                         if (requestedScenario is { } scenario && !_initializedOutputs.Contains(scenario))
                         {
+                            if (!CheckStagePermit(token, OpticGate.AcceptStage)) continue;
                             var outputs = OutputsFor(scenario);
                             _scenario = scenario;
                             outputsOwned = true;
@@ -5279,6 +5288,7 @@
                         }
                         if (IsTpmReady(sample))
                         {
+                            if (!CheckStagePermit(token, OpticGate.AcceptStage)) continue;
                             await RunTpm(token).ConfigureAwait(false);
                             _scenario = "AUTO";
                             Set("WAIT_REQUEST", "Waiting for Stage DoReady / Review / TPM ABLE.");
@@ -5288,6 +5298,7 @@
                         // previous glass's Review before preparing a new glass with its newly saved offsets.
                         if (IsReviewReady(sample))
                         {
+                            if (!CheckStagePermit(token, OpticGate.AcceptStage)) continue;
                             await RunReview(token).ConfigureAwait(false);
                             _scenario = "AUTO";
                             Set("WAIT_REQUEST", "Waiting for Stage DoReady / Review ABLE.");
@@ -5296,17 +5307,22 @@
 
                         if (_distortionActions is not null && TrySignal(sample, StgDistortionAble, out var distortionAble) && distortionAble == 1)
                         {
+                            if (!CheckStagePermit(token, OpticGate.AcceptStage)) continue;
                             await RunDistortion(token).ConfigureAwait(false);
                             _scenario = "AUTO";
                             Set("WAIT_REQUEST", "Distortion offset saved; waiting for DoReady to build scripts for this Glass.");
                             continue;
                         }
                         if (TrySignal(sample, StgAble, out var able) && TrySignal(sample, StgStart, out var start) && TrySignal(sample, StgComplete, out var complete) && able == 1 && start == 0 && complete == 0)
+                        {
+                            if (!CheckStagePermit(token, OpticGate.AcceptStage)) continue;
                             break;
+                        }
                         if (!_distortionNeedsDoReady && processMachining is not null && TrySignal(sample, StgProcessAble, out var processAble) && processAble == 1
                             && TrySignal(sample, StgProcessStart, out var processStart) && processStart == 0
                             && TrySignal(sample, StgProcessComplete, out var processComplete) && processComplete == 0)
                         {
+                            if (!CheckStagePermit(token, OpticGate.AcceptStage)) continue;
                             processOnly = true;
                             break;
                         }
@@ -6115,8 +6131,9 @@
         CRecipeManager recipes, 
         CSettingManager settings, 
         Func<bool> autoEnabled, 
-        Func<string> selectedRecipe, 
-        Action<string>? log = null
+        Func<string> selectedRecipe,
+        Action<string>? log = null,
+        Func<bool>? canStartPrewait = null
     )
     {
         public const string AlignWordId = CMelsec.StageAlignBusyWordId;
@@ -6418,7 +6435,7 @@
                         using (session)
                         {
                             var currentX = await session.ReadStationaryPosition(EN_MANUAL_STAGE_AXIS.ReviewX, token).ConfigureAwait(false);
-                            if (!RequestActive() || !StartSignalsOn())
+                            if (!RequestActive() || !StartSignalsOn() || canStartPrewait?.Invoke() == false)
                             {
                                 handled = false;
                                 Waiting("선이동 직전 AUTO / FAB3 / ReviewAble 조건 재확인 대기");

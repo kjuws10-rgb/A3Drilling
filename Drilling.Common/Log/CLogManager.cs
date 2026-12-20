@@ -1168,8 +1168,10 @@
                     return new(text.Contains("Kind=DISTORTION") ? "Distortion" : text.Contains("Kind=REVIEW") ? "Review" : text.Contains("Kind=TPM") ? "TPM" : "Process", "시나리오 완료");
                 if (text.StartsWith("AUTO_MONITOR_START"))
                     return new("Sequence", "AUTO 시퀀스 감시 시작");
-                if (text.StartsWith("OPTIC_PERMIT_LOST ", StringComparison.Ordinal))
-                    return new("Sequence", text["OPTIC_PERMIT_LOST ".Length..]);
+                if (text.StartsWith("OPTIC_PERMIT_LOST ", StringComparison.Ordinal) ||
+                    text.StartsWith("OPTIC_WAIT ", StringComparison.Ordinal) ||
+                    text.StartsWith("OPTIC_RECOVERED ", StringComparison.Ordinal))
+                    return new("Sequence", text[(text.IndexOf(' ') + 1)..]);
                 if (text.StartsWith("AUTO_MONITOR_STOP_REQUESTED"))
                     return new("Sequence", "AUTO 시퀀스 중지 요청");
                 if (text.StartsWith("CLEANUP_OUTPUT_SENT"))

@@ -76,8 +76,10 @@ internal static class MonitorGroupTests
         plc.DeInitialize();
         Console.WriteLine("PASS: MELSEC selected group, common rows, adjacent IOF isolation, ALL, shared reads, cancellation, map reload");
 
-        await VerifyAutoPermit(Row("OPTIC_EQ_RUN_ABLE", "OPTIC", "W400A", poll: 200),
-            Row("PROCESS_WAPAGE_USED", "WAPAGE", "W8070", rw: true));
+        var optic = Row("OPTIC_EQ_RUN_ABLE", "OPTIC", "W400A", poll: 200);
+        var display = Row("PROCESS_WAPAGE_USED", "WAPAGE", "W8070", rw: true);
+        await VerifyAutoPermit(optic, display);
+        await VerifyPermitTiming(optic, display, Row("SLOW_STATUS", "OTHER", "W1000", poll: 60000));
     }
 
     private static async Task VerifyAutoPermit(ST_MELSEC_MAP_DATA optic, ST_MELSEC_MAP_DATA display)
@@ -120,7 +122,7 @@ internal static class MonitorGroupTests
         }
         catch (IOException) { }
         var failed = plc.ReadOpticAutoPermit();
-        if (failed.Able || failed.FaultRevision == permit.FaultRevision)
+        if (failed.Able || failed.RetryAgeMs != null || failed.FaultRevision == permit.FaultRevision)
             throw new InvalidOperationException("W400A failure must revoke AUTO and discard the previous 101");
         api.OpticError = false;
         await plc.RefreshCachedValueAsync(optic.Id);
@@ -130,9 +132,103 @@ internal static class MonitorGroupTests
         api.RunAble = 0;
         await plc.RefreshCachedValueAsync(optic.Id);
         var denied = plc.ReadOpticAutoPermit();
-        if (denied.Able || denied.FaultRevision == recovered.FaultRevision)
+        if (denied.Able || denied.RetryAgeMs != null || denied.FaultRevision == recovered.FaultRevision)
             throw new InvalidOperationException("A real W400A zero must still revoke AUTO");
         Console.WriteLine("PASS: display return code and short read isolated, W400A failure, recovery and zero still detected");
+    }
+
+    private static async Task VerifyPermitTiming(ST_MELSEC_MAP_DATA optic, ST_MELSEC_MAP_DATA display, ST_MELSEC_MAP_DATA slow)
+    {
+        using var api = new GroupApi();
+        var devices = new CInterfaceManager();
+        using var plc = new CMelsec(devices, map: [optic, display, slow], melsecNetApi: api);
+        plc.Initialize();
+        plc.Open();
+        await plc.RefreshMonitorAsync(true, "ALL", CancellationToken.None);
+
+        // @시뮬 [MELSEC] 응답대기 - 표시 요청만 붙잡아 시간 경과를 재현한다. W400A 재조회는 정기 스케줄러에 맡긴다.
+        async Task<ST_OPTIC_AUTO_PERMIT> Gap(int ageMs, Action? inspect = null, bool backlog = false)
+        {
+            api.Started.Reset();
+            api.Resume.Reset();
+            var displayRead = plc.RefreshMonitorAsync(false, display.Group, CancellationToken.None);
+            long before;
+            try
+            {
+                if (!api.Started.Wait(2000)) throw new TimeoutException("Missing display read");
+                api.Reads.Clear();
+                if (backlog) plc.AgePollForTest(slow.Id, 70000, firstInRotation: true);
+                before = plc.AgePollForTest(optic.Id, ageMs);
+                inspect?.Invoke();
+            }
+            finally { api.Resume.Set(); }
+            await displayRead;
+            if (!SpinWait.SpinUntil(() => plc.GetOpticRunAble()?.ReadCycleNo > before, 2000))
+                throw new TimeoutException("Missing W400A recovery read");
+            if (backlog && (!SpinWait.SpinUntil(() => api.Reads.Count >= 2, 2000) ||
+                !api.Reads.Take(2).SequenceEqual(new[] { 0x400A, 0x1000 })))
+                throw new InvalidOperationException("Late W400A must precede the overdue ordinary row, then service it");
+            return plc.ReadOpticAutoPermit();
+        }
+
+        var baseline = plc.ReadOpticAutoPermit();
+        if (!baseline.Able || baseline.RetryAgeMs != null || await Gap(400, backlog: true) != baseline)
+            throw new InvalidOperationException("A late but fresh W400A must keep the permit unchanged");
+
+        // @보호 [MELSEC] 검증 - 화면에는 STALE을 표시하고 AUTO 신규 진입에 이전 101을 사용하지 않는다.
+        var recovered = await Gap(1250, () =>
+        {
+            var pending = plc.ReadOpticAutoPermit();
+            if (pending.Able || pending.RetryAgeMs is not (>= 1250 and < 2000) || pending.FaultRevision != baseline.FaultRevision ||
+                plc.GetOpticRunAble() is not { State: EN_MELSEC_CACHE_STATE.Stale, Value: null } ||
+                plc.GetCachedSnapshot()[optic.Id] is not { State: EN_MELSEC_CACHE_STATE.Stale, Value: null })
+                throw new InvalidOperationException($"Expected retryable STALE, without a valid 101: {pending}");
+        });
+        if (!recovered.Able || recovered.RetryAgeMs != null || recovered.FaultRevision != baseline.FaultRevision ||
+            recovered.DelayRevision <= baseline.DelayRevision)
+            throw new InvalidOperationException("A brief 101 gap must record only a delay");
+
+        // @보호 [MELSEC] 검증 - Stage가 중간에 조회하지 않아도 재수신 시 짧은 지연과 지속 이탈을 구별한다.
+        var unseen = await Gap(1250);
+        if (!unseen.Able || unseen.FaultRevision != recovered.FaultRevision || unseen.DelayRevision <= recovered.DelayRevision)
+            throw new InvalidOperationException("Brief delay between permit checks must not latch a fault");
+        var sustained = await Gap(2000, () =>
+        {
+            if (plc.ReadOpticAutoPermit() is not { Able: false, RetryAgeMs: null })
+                throw new InvalidOperationException("W400A older than the retry window cannot be retried");
+        });
+        if (!sustained.Able || sustained.FaultRevision <= unseen.FaultRevision)
+            throw new InvalidOperationException("Recovery after sustained W400A loss must retain the fault");
+        var sustainedUnseen = await Gap(2200);
+        if (!sustainedUnseen.Able || sustainedUnseen.FaultRevision <= sustained.FaultRevision)
+            throw new InvalidOperationException("Sustained W400A loss between checks must latch a fault");
+
+        await Gap(1250, () =>
+        {
+            devices.Online = false;
+            try
+            {
+                if (plc.ReadOpticAutoPermit() is not { Able: false, RetryAgeMs: null })
+                    throw new InvalidOperationException("An old 101 cannot mask a connection loss");
+            }
+            finally { devices.Online = true; }
+        });
+        foreach (short raw in new short[] { 0, 1 })
+        {
+            var previous = plc.ReadOpticAutoPermit();
+            var denied = await Gap(1250, () => api.RunAble = raw);
+            if (denied.Able || denied.RetryAgeMs != null || denied.FaultRevision <= previous.FaultRevision)
+                throw new InvalidOperationException($"W400A={raw} after a delay must immediately revoke AUTO");
+            var restored = await Gap(1250, () =>
+            {
+                if (plc.ReadOpticAutoPermit() is not { Able: false, RetryAgeMs: null })
+                    throw new InvalidOperationException($"An old W400A={raw} must never enter retry");
+                api.RunAble = 101;
+            });
+            if (!restored.Able || restored.FaultRevision < denied.FaultRevision)
+                throw new InvalidOperationException($"101 recovery must preserve the W400A={raw} fault");
+        }
+        Console.WriteLine("PASS: W400A polling priority, short and sustained STALE, offline, zero and invalid raw values");
     }
 
     private enum DisplayFailure { None, ReturnCode, ShortRead }
@@ -162,7 +258,7 @@ internal static class MonitorGroupTests
                 if (DisplayError == DisplayFailure.ReturnCode) return -1;
                 if (DisplayError == DisplayFailure.ShortRead) size = 2;
             }
-            if (!Resume.IsSet)
+            if (deviceNo == 0x8070 && !Resume.IsSet)
             {
                 Started.Set();
                 if (!Resume.Wait(4000)) throw new TimeoutException("Fake read was not released");
