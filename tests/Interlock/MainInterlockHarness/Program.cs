@@ -7,6 +7,12 @@ static class Program
 {
     static async Task Main(string[] args)
     {
+        if (args is ["--mof-aux", var configPath])
+        {
+            MofAuxTests.Run(configPath);
+            MofAuxReplayTests.Run();
+            return;
+        }
         if (args is ["--buffered-run"])
         {
             BufferedFeedTests.Run();

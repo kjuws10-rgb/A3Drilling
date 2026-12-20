@@ -78,6 +78,16 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
 
         var activeHeads = processModel.HeadPlans.Where(ShouldIncludeItem).Select(SelectItem).Where(ShouldIncludeHead).ToArray();
         ValidateActiveHeads(activeHeads);
+        if (!ReadBool(processModel.Parameters, false, Automation1SimulatorUseKey))
+        {
+            var direction = CScannerAxisTransform.ReadStageDirection(processModel.Parameters);
+            foreach (var head in activeHeads)
+            {
+                // Shift가 시작점을 넘으면 반대 부호의 대기를 만들거나 절댓값으로 접지 않는다.
+                if (head.Shots.Any(shot => !double.IsFinite(shot.EncoderWaitPosition) || shot.EncoderWaitPosition * direction < -0.000001))
+                    throw new InvalidOperationException($"HEAD {head.HeadNo:00}의 MOF 대기 위치가 스캔 방향과 맞지 않습니다. Shift Y와 Stage 시작 위치를 확인해 주세요.");
+            }
+        }
         var targetDirectory = ResolveScriptBuildDirectory(subDirectoryName, createdAt, processModel.GlassId);
         var isBufferedRun = IsBufferedRunDirectory(subDirectoryName);
         var laserEnabled = IsMofLaserEnabled(processModel);
@@ -137,7 +147,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         var createdAt = DateTimeOffset.ParseExact(Header("CreatedAt"), "yyyy-MM-dd HH:mm:ss.fff zzz", CultureInfo.InvariantCulture);
         var heads = new List<ST_HEAD_SCRIPT_RESULT>();
         var laserEnabled = IsMofLaserEnabled(processModel);
-        var simulatorMode = ReadBool(processModel.Parameters, false, Automation1SimulatorUseKey);
+        var common = CReviewOffsetData.Snapshot(processModel.Parameters);
+        var simulatorMode = ReadBool(common, false, Automation1SimulatorUseKey);
         long? readyRunId = null;
         for (var i = 0; i < lines.Length; i++)
         {
@@ -165,6 +176,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             var lineCount = script.Length - (script[^1].Length == 0 ? 1 : 0);
             if (script.Take(16).Contains(SimulatorHeader) != simulatorMode)
                 throw new InvalidDataException($"HEAD {headNo:00}의 저장 스크립트와 Automation1 시뮬레이터 설정이 다릅니다. DoReady를 다시 진행해 주세요.");
+            if (!simulatorMode)
+                ValidateSavedEncoderWait(script, common, headNo, cancellationToken);
             foreach (var line in script.Take(16))
             {
                 var marker = Regex.Match(line, @"^// MOF Ready: GlobalInteger\[\d+\], RunId=(\d+)$");
@@ -470,7 +483,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             laserAxis = ValidateAeroScriptAxisName("LASER_AXIS", laserAxis);
         }
 
-        var encoderAxis = ReadText(common, xAxis, CreateHeadKeys(head.HeadNo, "ENCODER_AXIS"));
+        var encoderAxis = ReadEncoderAxis(common, head.HeadNo, xAxis);
         if (!simulatorMode)
         {
             encoderAxis = ValidateAeroScriptAxisName("ENCODER_AXIS", encoderAxis);
@@ -484,7 +497,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             ValidateEncoderScale(encoderScaleName, encoderScale);
         }
 
-        var encoderFeedbackFlip = ReadOnOff(common, false, CreateEncoderFeedbackFlipKeys(head.HeadNo));
+        var encoderFeedbackFlip = ReadEncoderFeedbackFlip(common, head.HeadNo);
         var scannerCoordinatedRampRate = ResolveCoordinatedRampRate(head.ScannerXRampRate, head.ScannerYRampRate);
         var motionUpdateRate = ReadInt(common, 100, "SCAN_MOTION_UPDATE_RATE");
         var executeLineCount = ReadInt(common, 110, "SCAN_EXECUTE_NUM_LINES");
@@ -506,7 +519,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         var readyIndex = CMofReadiness.VariableIndex(head.TaskNo);
         lines.Add($"// MOF Ready: GlobalInteger[{readyIndex}], RunId={readyRunId.ToString(CultureInfo.InvariantCulture)}");
         lines.Add($"// CreatedAt={createdAt:yyyy-MM-dd HH:mm:ss.fff zzz}");
-        lines.Add($"// EncoderFeedbackFlip={(encoderFeedbackFlip ? "ON" : "OFF")}");
+        lines.Add(EncoderFeedbackHeader(encoderFeedbackFlip));
         lines.Add($"// LaserOnDelay={Format(laserOnDelayMsec)} msec LaserOffDelay={Format(laserOffDelayMsec)} msec");
         if (linePreApproachUse && linePreApproachDistance > 0.000001)
         {
@@ -1021,6 +1034,41 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         }
 
         return point.ScannerGy;
+    }
+
+    // Stage 이동 좌표는 부호를 유지한다. 실제 AUX가 증가하는 장비는 -Y 스캔에서만 기본 반전한다.
+    private static bool ReadEncoderFeedbackFlip(IReadOnlyDictionary<string, string> common, int headNo) =>
+        ReadOnOff(common, CScannerAxisTransform.ReadStageDirection(common) < 0, CreateEncoderFeedbackFlipKeys(headNo));
+
+    private static string ReadEncoderAxis(IReadOnlyDictionary<string, string> common, int headNo, string xAxis) =>
+        ReadText(common, xAxis, CreateHeadKeys(headNo, "ENCODER_AXIS"));
+
+    private static string EncoderFeedbackHeader(bool flip) => $"// EncoderFeedbackFlip={(flip ? "ON" : "OFF")}";
+
+    private static void ValidateSavedEncoderWait(string[] script, IReadOnlyDictionary<string, string> common,
+        int headNo, CancellationToken token)
+    {
+        // Process 단독 실행은 저장 파일을 재사용한다. 이전 방향으로 생성된 파일을 그대로 전송하지 않는다.
+        var flip = ReadEncoderFeedbackFlip(common, headNo);
+        var expectedHeader = EncoderFeedbackHeader(flip);
+        if (!script.Take(16).Contains(expectedHeader))
+            throw new InvalidDataException($"HEAD {headNo:00}의 저장된 AUX 반전 설정이 현재 설정과 다릅니다. DoReady를 다시 진행해 주세요.");
+
+        var increasing = (CScannerAxisTransform.ReadStageDirection(common) < 0) == flip;
+        var axis = ReadEncoderAxis(common, headNo, ReadText(common, "GX", CreateHeadKeys(headNo, "X_AXIS")));
+        var prefix = $"wait(StatusGetAxisItem({axis}, AxisStatusItem.AuxiliaryFeedback) {(increasing ? ">=" : "<=")} ";
+        for (var i = 0; i < script.Length; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var line = script[i];
+            if (!line.Contains("AxisStatusItem.AuxiliaryFeedback", StringComparison.OrdinalIgnoreCase) || line.StartsWith("//", StringComparison.Ordinal))
+                continue;
+            if (!line.StartsWith(prefix, StringComparison.Ordinal) || !line.EndsWith(')')
+                || !double.TryParse(line.AsSpan(prefix.Length, line.Length - prefix.Length - 1),
+                    NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var threshold)
+                || !double.IsFinite(threshold) || (increasing ? threshold <= 0 : threshold >= 0))
+                throw new InvalidDataException($"HEAD {headNo:00}의 AUX 대기 조건이 현재 설정과 다릅니다. {i + 1}행을 확인하고 DoReady를 다시 진행해 주세요.");
+        }
     }
 
     private static void AppendEncoderWait(List<string> lines, string encoderAxis, double waitPosition, bool encoderFeedbackFlip)
