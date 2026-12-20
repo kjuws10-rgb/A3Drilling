@@ -7,6 +7,13 @@ static class Program
 {
     static async Task Main(string[] args)
     {
+        if (args is ["--buffered-run"])
+        {
+            BufferedFeedTests.Run();
+            await StageCleanupTests.Run();
+            await StageReadinessTests.Run();
+            return;
+        }
         if (args is ["--mof-zero"] or ["--mof-zero", _])
         {
             await MofZeroTests.Run();

@@ -243,10 +243,16 @@
             var rows = GetDefinitionsSnapshot().Rows;
             var id = rows.Any(row => row.Id == failure.AlarmId) ? failure.AlarmId
                 : rows.Any(row => row.Id == $"SEQ_{failure.Scenario}_NG") ? $"SEQ_{failure.Scenario}_NG" : "SEQ_AUTO_NG";
-            if (failure.InnerException is { } error &&
-                (id == "SEQ_DISTORTION_DISTORTION_SAVE_NG" || id == "SEQ_PROCESS_PROCESS_MOF_ZERO_NG") &&
-                rows.FirstOrDefault(row => row.Id == id) is { } definition &&
-                definition.Code == (id == "SEQ_PROCESS_PROCESS_MOF_ZERO_NG" ? 1223 : 1307))
+            var code = id switch
+            {
+                "SEQ_DISTORTION_DISTORTION_SAVE_NG" => 1307,
+                "SEQ_PROCESS_PROCESS_MOF_ZERO_NG" => 1223,
+                "SEQ_PROCESS_PROCESS_TASK_RUN_NG" => 1224,
+                "SEQ_PROCESS_PROCESS_SIGNALS_CLEAR_NG" => 1229,
+                _ => 0
+            };
+            if (code != 0 && failure.InnerException is { } error &&
+                rows.FirstOrDefault(row => row.Id == id) is { } definition && definition.Code == code)
             {
                 // 현재 알람과 이력에만 실패 지점을 남긴다. 원본 정의와 다른 알람은 유지한다.
                 SetAlarm(definition with { Cause = $"{definition.Cause} · {SequenceDetail(error, definition.Code)}" });
@@ -259,6 +265,8 @@
         {
             var reason = error switch
             {
+                AggregateException group when code == 1229 => group.Flatten().InnerExceptions.FirstOrDefault()?.Message ?? "",
+                OperationCanceledException when code == 1229 => "Task 정리 취소 또는 제한시간 초과",
                 InvalidOperationException or TimeoutException => error.Message,
                 UnauthorizedAccessException when code == 1307 => "저장 파일과 폴더의 쓰기 권한을 확인하세요.",
                 IOException when code == 1307 => "저장 파일 사용 여부와 디스크 상태를 확인하세요.",
@@ -267,6 +275,8 @@
             // 첫 줄만 표시하고 드라이브, UNC, 루트 경로는 제외한다. X/Y 같은 항목명은 보존한다.
             var cut = System.Text.RegularExpressions.Regex.Match(reason, @"[\r\n\t\\]|[A-Za-z]:[\\/]|(?<![\p{L}\p{N}])/");
             if (cut.Success) reason = reason[..cut.Index].TrimEnd(' ', '"', '\'', '(', ':');
+            if (string.IsNullOrWhiteSpace(reason) && code is 1224 or 1229)
+                return code == 1224 ? "Task 실행 및 MOF 준비 로그를 확인하세요." : "정지 및 신호 정리 로그를 확인하세요.";
             if (string.IsNullOrWhiteSpace(reason)) return code == 1223 ? "MOF 축 및 시퀀스 로그를 확인하세요." : "저장 상태와 시퀀스 로그를 확인하세요.";
             return reason.Length <= 120 ? reason : reason[..119] + "…";
         }

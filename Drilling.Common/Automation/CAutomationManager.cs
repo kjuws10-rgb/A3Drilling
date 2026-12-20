@@ -312,6 +312,17 @@
             return await ExecuteRaw($"AUTOMATION1:SCRIPT|RUN_LOCAL|{taskIndex}|{resolvedLocalScriptPath}|{resolvedControllerFileName}", number, cancellationToken);
         }
 
+        internal Task<string> UploadBufferedStageScript(string path, string file, int controller, int task,
+            long runId, CancellationToken token)
+        {
+            ValidateTaskIndex(task);
+            if (runId <= 0) throw new InvalidOperationException("Missing MOF run ID.");
+            var source = ResolveLocalScriptPath(path, token);
+            var name = CreateControllerFileName(file, token);
+            return ExecuteRaw(FormattableString.Invariant($"AUTOMATION1:SCRIPT|UPLOAD_BUFFERED|{source}|{name}|{task}|{runId}"),
+                controller, token);
+        }
+
         public virtual async Task<string> UploadScript(string localScriptPath, string scriptFileName = "", int number = 0, CancellationToken cancellationToken = default)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(localScriptPath);
@@ -395,17 +406,21 @@
                     throw new InvalidOperationException($"Automation1 buffered run group has duplicated task: {script.TaskIndex}");
             }
 
+            var preparedId = runItems[0].PreparedRunId;
+            if (runItems.Any(item => item.PreparedRunId != preparedId) || preparedId < 0 || (!stageSession && preparedId != 0))
+                throw new InvalidOperationException("Buffered group has inconsistent preparation IDs.");
             var commandQueueSize = Math.Max(1, queueSize);
             var commandLinesPerCommand = Math.Max(2, linesPerCommand);
             var commandTimeoutMs = Math.Max(0, timeoutMs);
             var fields = new List<string>
             {
                 "AUTOMATION1:SCRIPT",
-                "BUFFERED_RUN_GROUP",
+                preparedId > 0 ? "BUFFERED_RUN_STAGE" : "BUFFERED_RUN_GROUP",
                 commandQueueSize.ToString(CultureInfo.InvariantCulture),
                 commandLinesPerCommand.ToString(CultureInfo.InvariantCulture),
                 commandTimeoutMs.ToString(CultureInfo.InvariantCulture)
             };
+            if (preparedId > 0) fields.Add(preparedId.ToString(CultureInfo.InvariantCulture));
             var controllerFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var requests = new List<(int TaskIndex, string ControllerFile, string? LocalPath)>();
             foreach (var script in runItems)
@@ -1116,11 +1131,15 @@
                 while (true)
                 {
                     limit.Token.ThrowIfCancellationRequested();
-                    var sample = StatusSnapshots.GetTask(task, controller);
-                    if (sample.State is "ERROR" or "OFFLINE" or "STOPPED")
-                        throw new InvalidOperationException($"Cannot confirm Task STOP: {task}. {sample.Detail}");
-                    var fields = sample.State == "OK" ? sample.Value?.Split(':') : null;
-                    if (fields is { Length: >= 4 } && fields[0] == "OK" && fields[1] == "TASK" && int.TryParse(fields[2], out var taskNo) && taskNo == task && fields[3] is "Idle" or "ProgramComplete" or "QueueComplete" or "Stopped")
+                    // STOP must not wait behind UI polling (one polling interval per Head).
+                    var current = await ReadTaskStatus(task, controller, limit.Token).WaitAsync(limit.Token).ConfigureAwait(false);
+                    limit.Token.ThrowIfCancellationRequested();
+                    EnsureAutomationResponseSucceeded(current, $"A{controller}/T{task} STOP 확인 실패");
+                    var fields = current.Split(':');
+                    if (fields.Length < 4 || fields[0] != "OK" || fields[1] != "TASK" ||
+                        !int.TryParse(fields[2], out var taskNo) || taskNo != task)
+                        throw new InvalidOperationException($"A{controller}/T{task} STOP 확인 응답 불일치");
+                    if (fields[3] is "Idle" or "ProgramReady" or "ProgramComplete" or "QueueComplete" or "Stopped")
                         return;
                     await Task.Delay(50, limit.Token).ConfigureAwait(false);
                 }
@@ -1553,7 +1572,10 @@
         }
     }
 
-    public sealed record ST_BUFFERED_SCRIPT_RUN_ITEM(string LocalScriptPath, string ScriptFileName, int TaskIndex);
+    public sealed record ST_BUFFERED_SCRIPT_RUN_ITEM(string LocalScriptPath, string ScriptFileName, int TaskIndex)
+    {
+        public long PreparedRunId { get; init; }
+    }
     // MotorTemperature is the converted Galvo temperature in °C (NaN when unavailable); RawResponse retains the original input.
     public sealed record ST_AUTOMATION_AXIS_STATUS(
         int AutomationNo, 

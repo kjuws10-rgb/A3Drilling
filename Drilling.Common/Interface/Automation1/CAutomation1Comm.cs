@@ -3,7 +3,6 @@
     using System.Globalization;
     using System.Text.Json;
     using Aerotech.Automation1.DotNet;
-    using System.Runtime.ExceptionServices;
     using Drilling.Common.Automation;
 
     [CCommType("Automation1Net", "Automation1", "A1")]
@@ -19,6 +18,8 @@
         private readonly SemaphoreSlim _statusReadLock = new(1, 1);
         private readonly object _activeBufferedRunLock = new();
         private Controller? _controller;
+        // Only accessed by the owner of _commLock. Each Task holds at most one DoReady upload.
+        private readonly Dictionary<int, (long RunId, string File, byte[] Bytes)> _preparedFiles = new();
         private CancellationTokenSource? _activeBufferedRunCancellation;
         private TaskCompletionSource _bufferedRunChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private IReadOnlyDictionary<int, CBufferedRunTaskState> _activeBufferedRunTaskStates = new Dictionary<int, CBufferedRunTaskState>();
@@ -129,7 +130,8 @@
                 LastReceived = "";
                 throw;
             }
-            catch (Aerotech.Automation1.ControllerOperationException ex)
+            catch (Exception ex) when (ex is Aerotech.Automation1.ControllerOperationException ||
+                ex.GetBaseException() is Aerotech.Automation1.ControllerOperationException)
             {
                 var response = CreateErrorResponse(ex);
                 LastSent = function;
@@ -220,9 +222,10 @@
             TryGetAutomationBody(function, out var body);
             var fields = SplitPipe(body);
             var tasks = new HashSet<int>();
-            if (fields.Length > 1 && fields[1].Equals("BUFFERED_RUN_GROUP", StringComparison.OrdinalIgnoreCase))
+            var stage = fields.Length > 1 && fields[1].Equals("BUFFERED_RUN_STAGE", StringComparison.OrdinalIgnoreCase);
+            if (stage || (fields.Length > 1 && fields[1].Equals("BUFFERED_RUN_GROUP", StringComparison.OrdinalIgnoreCase)))
             {
-                for (var index = 5; index + 1 < fields.Length; index += 2)
+                for (var index = stage ? 6 : 5; index + 1 < fields.Length; index += 2)
                     tasks.Add(ReadInt(fields[index], "TASK"));
             }
             else
@@ -494,7 +497,7 @@
             }
 
             var fields = SplitPipe(body);
-            return fields.Length >= 2 && (fields[1].Equals("BUFFERED_RUN", StringComparison.OrdinalIgnoreCase) || fields[1].Equals("BUFFERED_RUN_GROUP", StringComparison.OrdinalIgnoreCase));
+            return fields.Length >= 2 && (fields[1].Equals("BUFFERED_RUN", StringComparison.OrdinalIgnoreCase) || fields[1].Equals("BUFFERED_RUN_GROUP", StringComparison.OrdinalIgnoreCase) || fields[1].Equals("BUFFERED_RUN_STAGE", StringComparison.OrdinalIgnoreCase));
         }
 
         private static bool IsBufferedRunStopCommand(string function)
@@ -758,12 +761,12 @@
             var command = fields[1].ToUpperInvariant();
             return command switch
             {
-                "UPLOAD" => UploadScript(controller, fields),
+                "UPLOAD" or "UPLOAD_BUFFERED" => UploadScript(controller, fields),
                 "RUN" => RunControllerScript(controller, fields),
                 "RUN_IF_IDLE" => RunControllerScript(controller, fields, requireIdle: true),
                 "RUN_LOCAL" => RunLocalScript(controller, fields),
                 "BUFFERED_RUN" => RunBufferedScript(controller, fields, cancellationToken),
-                "BUFFERED_RUN_GROUP" => RunBufferedScriptGroup(controller, fields, cancellationToken),
+                "BUFFERED_RUN_GROUP" or "BUFFERED_RUN_STAGE" => RunBufferedScriptGroup(controller, fields, cancellationToken),
                 "STOP" => StopTask(controller, ReadInt(fields, 2, DefaultTaskIndex, "TASK")),
                 "STATUS" => ReadTaskStatus(controller, ReadInt(fields, 2, DefaultTaskIndex, "TASK")),
                 _ => throw new InvalidOperationException($"Automation1 script command is unknown: {command}")};
@@ -820,7 +823,13 @@
             return $"OK:COMMAND:{taskIndex}";
         }
 
-        private static string UploadScript(Controller controller, IReadOnlyList<string> fields)
+        private void ForgetPreparedFile(string file)
+        {
+            foreach (var entry in _preparedFiles.Where(p => p.Value.File.Equals(file, StringComparison.OrdinalIgnoreCase)).ToArray())
+                _preparedFiles.Remove(entry.Key);
+        }
+
+        private string UploadScript(Controller controller, IReadOnlyList<string> fields)
         {
             if (fields.Count < 4)
             {
@@ -829,7 +838,21 @@
 
             var localPath = fields[2];
             var controllerFile = fields[3];
-            controller.Files.Upload(localPath, controllerFile);
+            ForgetPreparedFile(controllerFile);
+            if (fields[1].Equals("UPLOAD_BUFFERED", StringComparison.OrdinalIgnoreCase))
+            {
+                if (fields.Count != 6 || !long.TryParse(fields[5], NumberStyles.None, CultureInfo.InvariantCulture, out var runId) || runId <= 0)
+                    throw new InvalidOperationException("Invalid buffered upload run ID.");
+                var task = ReadInt(fields, 4, DefaultTaskIndex, "TASK");
+                ValidateTask(controller, task);
+                _preparedFiles.Remove(task);
+                // Keep precisely the bytes acknowledged by this controller, never reopen the PC file at RUN.
+                var bytes = File.ReadAllBytes(localPath);
+                CBufferedCommandFeed.ValidateStageHeader(bytes, task, runId);
+                controller.Files.WriteBytes(controllerFile, bytes);
+                _preparedFiles[task] = (runId, controllerFile, bytes);
+            }
+            else controller.Files.Upload(localPath, controllerFile);
             return $"OK:SCRIPT:UPLOAD:{Sanitize(controllerFile)}";
         }
 
@@ -856,7 +879,7 @@
             return ReadTaskStatus(controller, taskIndex);
         }
 
-        private static string RunLocalScript(Controller controller, IReadOnlyList<string> fields)
+        private string RunLocalScript(Controller controller, IReadOnlyList<string> fields)
         {
             if (fields.Count < 5)
             {
@@ -867,6 +890,7 @@
             var localPath = fields[3];
             var controllerFile = fields[4];
             ValidateTask(controller, taskIndex);
+            ForgetPreparedFile(controllerFile);
             controller.Files.Upload(localPath, controllerFile);
             var compiled = controller.Compiler.CompileControllerFile(controllerFile, compileWithDebugInformation: true);
             controller.Runtime.Tasks[taskIndex].Program.Run(compiled);
@@ -891,7 +915,12 @@
 
         private string RunBufferedScriptGroup(Controller controller, IReadOnlyList<string> fields, CancellationToken cancellationToken)
         {
-            if (fields.Count < 7 || (fields.Count - 5) % 2 != 0)
+            var stage = fields[1].Equals("BUFFERED_RUN_STAGE", StringComparison.OrdinalIgnoreCase);
+            var start = stage ? 6 : 5;
+            long runId = 0;
+            if (stage && (fields.Count < 6 || !long.TryParse(fields[5], NumberStyles.None, CultureInfo.InvariantCulture, out runId) || runId <= 0))
+                throw new InvalidOperationException("Invalid buffered preparation ID.");
+            if (fields.Count < start + 2 || (fields.Count - start) % 2 != 0)
             {
                 throw new InvalidOperationException("Automation1 buffered run group command is invalid. Use AUTOMATION1:SCRIPT|BUFFERED_RUN_GROUP|queueSize|linesPerCommand|timeoutMs|task|controllerFile...");
             }
@@ -901,7 +930,7 @@
             var timeoutMs = Math.Max(0, ReadInt(fields, 4, 600000, "TIMEOUT_MS"));
             var requests = new List<CBufferedRunRequest>();
             var taskIndexes = new HashSet<int>();
-            for (var index = 5; index + 1 < fields.Count; index += 2)
+            for (var index = start; index + 1 < fields.Count; index += 2)
             {
                 var taskIndex = ReadInt(fields, index, DefaultTaskIndex, "TASK");
                 var controllerFile = fields[index + 1];
@@ -911,89 +940,122 @@
                 }
 
                 ValidateTask(controller, taskIndex);
-                requests.Add(new CBufferedRunRequest(taskIndex, controllerFile));
+                byte[]? bytes = null;
+                if (stage)
+                {
+                    if (!_preparedFiles.TryGetValue(taskIndex, out var file) || file.RunId != runId || file.File != controllerFile)
+                        throw new InvalidOperationException($"T{taskIndex} 준비 파일 불일치. DoReady를 다시 진행하세요.");
+                    bytes = file.Bytes;
+                }
+                requests.Add(new CBufferedRunRequest(taskIndex, controllerFile, bytes));
             }
 
+            if (stage)
+                foreach (var request in requests) _preparedFiles.Remove(request.TaskIndex);
             return RunBufferedControllerFiles(controller, requests, queueSize, linesPerCommand, timeoutMs, cancellationToken);
         }
 
         private string RunBufferedControllerFiles(Controller controller, IReadOnlyList<CBufferedRunRequest> requests, int queueSize, int linesPerCommand, int timeoutMs, CancellationToken cancellationToken)
         {
             var commandQueues = new List<CBufferedRunQueue>();
+            var feeds = new List<CBufferedCommandFeed>();
             var cleanupExceptions = new List<Exception>();
             Exception? runException = null;
+            var phase = "prepare";
             try
             {
                 foreach (var request in requests)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var commandQueue = controller.Runtime.Commands.BeginCommandQueue(request.TaskIndex, queueSize, shouldBlockIfFull: false);
-                    var commandQueueEntry = new CBufferedRunQueue(request, commandQueue, 0);
-                    commandQueues.Add(commandQueueEntry);
-                    commandQueues[^1] = commandQueueEntry with
-                    {
-                        InitialNumberOfTimesEmptied = commandQueue.Status.NumberOfTimesEmptied
-                    };
+                    phase = $"T{request.TaskIndex} prepare";
+                    var source = request.Bytes ?? controller.Files.ReadBytes(request.ControllerFile);
+                    var feed = new CBufferedCommandFeed(source, linesPerCommand);
+                    feeds.Add(feed);
+                    if (feed.Complete) throw new InvalidOperationException("Empty buffered file.");
                 }
-
-                UpdateActiveBufferedRunTaskStates(controller, commandQueues);
-                foreach (var item in commandQueues)
+                foreach (var request in requests)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    item.Queue.Commands.ExecuteFromControllerFile(item.Request.ControllerFile, linesPerCommand);
+                    phase = $"T{request.TaskIndex} BeginCommandQueue";
+                    var queue = controller.Runtime.Commands.BeginCommandQueue(request.TaskIndex, queueSize, shouldBlockIfFull: false);
+                    var entry = new CBufferedRunQueue(request, queue, 0);
+                    commandQueues.Add(entry);
+                    commandQueues[^1] = entry with { InitialNumberOfTimesEmptied = queue.Status.NumberOfTimesEmptied };
                 }
-
-                UpdateActiveBufferedRunTaskStates(controller, commandQueues);
-                WaitForBufferedRunTasksComplete(controller, commandQueues, timeoutMs, cancellationToken);
+                phase = "feed";
+                FeedAndDrain(controller, commandQueues, feeds, queueSize, timeoutMs, cancellationToken);
             }
             catch (Exception ex)
             {
                 runException = ex;
-                StopBufferedRunTasks(controller, ReadBufferedRunRequests(commandQueues), cleanupExceptions);
             }
             finally
             {
-                var cleanupTimeoutMs = ReadCommandQueueCleanupTimeoutMs(runException, timeoutMs);
-                EndBufferedCommandQueues(controller, commandQueues, cleanupTimeoutMs, cleanupExceptions);
+                // End aborts and discards pending commands. Do not stop and then end the same queue.
+                var cleanupMs = timeoutMs > 0 ? Math.Min(timeoutMs, CommandQueueCleanupTimeoutMs) : CommandQueueCleanupTimeoutMs;
+                EndBufferedCommandQueues(controller, commandQueues, cleanupMs, cleanupExceptions);
+                foreach (var feed in feeds) feed.Dispose();
             }
 
             if (runException is not null)
             {
-                AddCleanupExceptions(runException, cleanupExceptions);
-                ExceptionDispatchInfo.Capture(runException).Throw();
+                if (runException is OperationCanceledException && cancellationToken.IsCancellationRequested && cleanupExceptions.Count == 0)
+                    throw new OperationCanceledException(cancellationToken);
+                var cleanup = cleanupExceptions.Count == 0 ? "" : $" · {cleanupExceptions[0].Message}";
+                throw new InvalidOperationException($"Buffered {phase} · {runException.GetType().Name} · {runException.Message}{cleanup}", runException);
             }
-
             if (cleanupExceptions.Count > 0)
-            {
                 throw new AggregateException("Automation1 buffered run cleanup failed.", cleanupExceptions);
-            }
 
             return string.Join(":", "OK", "SCRIPT", "BUFFERED_RUN", requests.Count.ToString(CultureInfo.InvariantCulture), queueSize.ToString(CultureInfo.InvariantCulture), linesPerCommand.ToString(CultureInfo.InvariantCulture));
         }
 
-        private void WaitForBufferedRunTasksComplete(Controller controller, IReadOnlyList<CBufferedRunQueue> commandQueues, int timeoutMs, CancellationToken cancellationToken)
+        private void FeedAndDrain(Controller controller, IReadOnlyList<CBufferedRunQueue> queues,
+            IReadOnlyList<CBufferedCommandFeed> feeds, int capacity, int timeoutMs, CancellationToken token)
         {
-            var queueList = commandQueues.ToArray();
             var startedAt = Environment.TickCount64;
             while (true)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                // This wait begins only after every controller file was added in its entirety.
-                var states = ReadBufferedRunTaskStates(controller, queueList).Select(state => state with { FeedComplete = true }).ToArray();
+                token.ThrowIfCancellationRequested();
+                var states = ReadBufferedRunTaskStates(controller, queues);
+                for (var i = 0; i < states.Length; i++)
+                {
+                    var state = states[i];
+                    states[i] = state with
+                    {
+                        Drained = feeds[i].Drained(state.IsQueueEmpty, state.NumberOfUnexecutedCommands, state.NumberOfExecutedCommands)
+                    };
+                }
                 SetActiveBufferedRunTaskStates(states);
-                var errorState = FindBufferedRunErrorState(states);
-                if (errorState is not null)
-                {
-                    throw new InvalidOperationException($"Automation1 buffered run task error. Task={errorState.TaskIndex}, Error={errorState.Error}");
-                }
-
-                if (AreBufferedRunQueuesComplete(states))
-                {
-                    return;
-                }
-
+                var error = FindBufferedRunErrorState(states);
+                if (error is not null)
+                    throw new InvalidOperationException($"T{error.TaskIndex} {error.State} · {error.Error}");
+                if (AreBufferedRunQueuesComplete(states)) return;
                 ThrowIfBufferedRunTimeout(startedAt, timeoutMs, states);
-                WaitBufferedRunPollInterval(startedAt, timeoutMs, cancellationToken);
+
+                // The first wait in every file depends on Stage START. Give all Tasks a turn
+                // before waiting for space. Never wait inside the SDK for a full queue.
+                var sent = 0;
+                for (var i = 0; i < states.Length; i++)
+                {
+                    var state = states[i];
+                    var feed = feeds[i];
+                    if (feed.Complete) continue;
+                    try
+                    {
+                        sent += feed.Refill(Math.Min(capacity, queues[i].Queue.CommandCapacity), state.NumberOfExecutedCommands,
+                            state.NumberOfUnexecutedCommands, text => queues[i].Queue.Commands.Execute(text), token);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        throw new InvalidOperationException($"T{state.TaskIndex} command {feed.Submitted + 1} · line {feed.Lines} · {ex.Message}", ex);
+                    }
+                }
+                if (sent == 0)
+                {
+                    if (capacity < 10 && !feeds.All(f => f.Complete)) token.WaitHandle.WaitOne(10);
+                    else WaitBufferedRunPollInterval(startedAt, timeoutMs, token);
+                }
             }
         }
 
@@ -1031,7 +1093,7 @@
         {
             foreach (var state in states)
             {
-                if (state.State == TaskState.Error)
+                if (state.State is TaskState.Error or TaskState.Unavailable or TaskState.Inactive)
                 {
                     return state;
                 }
@@ -1090,28 +1152,6 @@
             cancellationToken.WaitHandle.WaitOne(waitMs);
         }
 
-        private static IReadOnlyList<CBufferedRunRequest> ReadBufferedRunRequests(IReadOnlyList<CBufferedRunQueue> commandQueues)
-        {
-            var requests = new List<CBufferedRunRequest>(commandQueues.Count);
-            foreach (var item in commandQueues)
-            {
-                requests.Add(item.Request);
-            }
-
-            return requests;
-        }
-
-        private void UpdateActiveBufferedRunTaskStates(Controller controller, IReadOnlyList<CBufferedRunQueue> commandQueues)
-        {
-            var states = new CBufferedRunTaskState[commandQueues.Count];
-            for (var index = 0; index < commandQueues.Count; index++)
-            {
-                states[index] = ReadBufferedRunTaskState(controller, commandQueues[index]);
-            }
-
-            SetActiveBufferedRunTaskStates(states);
-        }
-
         private void SetActiveBufferedRunTaskStates(IReadOnlyList<CBufferedRunTaskState> states)
         {
             var nextStates = new Dictionary<int, CBufferedRunTaskState>();
@@ -1148,38 +1188,15 @@
                 return state.State.ToString();
             }
 
-            if (IsBufferedRunQueueComplete(state))
-                return "QueueComplete";
-            if (state.State == TaskState.QueueRunning)
-                return "QueueRunning";
-            if (state.State == TaskState.ProgramRunning)
-            {
-                return state.State.ToString();
-            }
-
-            if (!IsBufferedRunQueueComplete(state) && HasBufferedRunQueueActivity(state))
-            {
-                return "QueueRunning";
-            }
-
-            return "QueuePending";
+            if (state.State == TaskState.QueuePaused) return "QueuePaused";
+            if (IsBufferedRunQueueComplete(state)) return "QueueComplete";
+            if (state.IsQueueEmpty || state.NumberOfUnexecutedCommands <= 0) return "QueuePending";
+            return state.State is TaskState.QueueRunning or TaskState.ProgramRunning
+                ? state.State.ToString() : "QueuePending";
         }
 
-        private static bool HasBufferedRunQueueActivity(CBufferedRunTaskState state)
-        {
-            return !state.IsQueueEmpty || state.NumberOfExecutedCommands > 0 || state.NumberOfUnexecutedCommands > 0 || state.NumberOfTimesEmptied > state.InitialNumberOfTimesEmptied;
-        }
-
-        private static bool IsBufferedRunQueueComplete(CBufferedRunTaskState state)
-        {
-            if (state.State is TaskState.Error or TaskState.Inactive or TaskState.Unavailable)
-            {
-                return false;
-            }
-
-            // A past starvation or Idle alone is not completion. IsEmpty also excludes an executing command.
-            return state.FeedComplete && state.IsQueueEmpty && state.NumberOfUnexecutedCommands == 0 && state.NumberOfExecutedCommands > 0;
-        }
+        private static bool IsBufferedRunQueueComplete(CBufferedRunTaskState state) =>
+            state.Drained && state.State is not (TaskState.Error or TaskState.Inactive or TaskState.Unavailable or TaskState.QueuePaused);
 
         private static string FormatBufferedRunTaskStates(IReadOnlyList<CBufferedRunTaskState> states)
         {
@@ -1192,76 +1209,21 @@
             return string.Join(", ", details);
         }
 
-        private static void StopBufferedRunTasks(Controller controller, IEnumerable<CBufferedRunRequest> requests, ICollection<Exception> cleanupExceptions)
-        {
-            int SelectTaskIndex(global::Drilling.Common.Interface.CAutomation1Comm.CBufferedRunRequest request)
-            {
-                return request.TaskIndex;
-            }
-
-            foreach (var taskIndex in requests.Select(SelectTaskIndex).Distinct())
-            {
-                try
-                {
-                    controller.Runtime.Tasks[taskIndex].Program.Stop(5000);
-                }
-                catch (Exception ex)
-                {
-                    cleanupExceptions.Add(new InvalidOperationException($"Automation1 buffered run task stop failed. Task={taskIndex}", ex));
-                }
-            }
-        }
-
         private static void EndBufferedCommandQueues(Controller controller, IReadOnlyList<CBufferedRunQueue> commandQueues, int timeoutMs, ICollection<Exception> cleanupExceptions)
         {
             foreach (var item in commandQueues.AsEnumerable().Reverse())
             {
                 try
                 {
-                    if (timeoutMs <= 0)
-                    {
-                        controller.Runtime.Commands.EndCommandQueue(item.Queue);
-                    }
-                    else
-                    {
-                        controller.Runtime.Commands.EndCommandQueue(item.Queue, timeoutMs);
-                    }
+                    controller.Runtime.Commands.EndCommandQueue(item.Queue, timeoutMs);
                 }
                 catch (Exception ex)
                 {
-                    cleanupExceptions.Add(new InvalidOperationException($"Automation1 command queue end failed. Task={item.Request.TaskIndex}", ex));
+                    cleanupExceptions.Add(new InvalidOperationException($"T{item.Request.TaskIndex} queue end failed · {ex.Message}", ex));
+                    try { controller.Runtime.Tasks[item.Request.TaskIndex].Program.Stop(CommandQueueCleanupTimeoutMs); }
+                    catch (Exception stopError) { cleanupExceptions.Add(stopError); }
                 }
             }
-        }
-
-        private static int ReadCommandQueueCleanupTimeoutMs(Exception? runException, int timeoutMs)
-        {
-            if (runException is null)
-            {
-                return timeoutMs;
-            }
-
-            if (timeoutMs <= 0)
-            {
-                return CommandQueueCleanupTimeoutMs;
-            }
-
-            return Math.Min(timeoutMs, CommandQueueCleanupTimeoutMs);
-        }
-
-        private static void AddCleanupExceptions(Exception exception, IReadOnlyCollection<Exception> cleanupExceptions)
-        {
-            if (cleanupExceptions.Count == 0)
-            {
-                return;
-            }
-
-            string SelectMessage(global::System.Exception error)
-            {
-                return error.Message;
-            }
-
-            exception.Data["Automation1BufferedRunCleanupErrors"] = string.Join(Environment.NewLine, cleanupExceptions.Select(SelectMessage));
         }
 
         private static string StopTask(Controller controller, int taskIndex)
@@ -1742,6 +1704,7 @@
 
         private void CloseController()
         {
+            _preparedFiles.Clear();
             if (_controller is null)
             {
                 return;
@@ -1851,7 +1814,7 @@
             }
         }
 
-        private sealed record CBufferedRunRequest(int TaskIndex, string ControllerFile);
+        private sealed record CBufferedRunRequest(int TaskIndex, string ControllerFile, byte[]? Bytes = null);
         private sealed record CBufferedRunQueue(CBufferedRunRequest Request, CommandQueue Queue, int InitialNumberOfTimesEmptied);
         private sealed record CBufferedRunTaskState(
             int TaskIndex, 
@@ -1865,7 +1828,7 @@
             string Error
         )
         {
-            public bool FeedComplete { get; init; }
+            public bool Drained { get; init; }
         }
 #endregion
 

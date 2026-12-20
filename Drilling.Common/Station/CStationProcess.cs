@@ -663,7 +663,7 @@
             _snapshot = CreateSnapshot(_snapshot.ProcessModel, _snapshot.HeadPreviews, EN_SCRIPT_STATUS.Created, EN_PROCESS_STEP.Process, null);
         }
 
-        private void UploadAutomationScript(ST_PROCESS_MODEL processModel, CancellationToken cancellationToken)
+        private void UploadAutomationScript(ST_PROCESS_MODEL processModel, CancellationToken cancellationToken, bool stage = false)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (_lastScript is null)
@@ -679,7 +679,10 @@
             foreach (var headScript in _lastScript.HeadScripts.Where(ShouldIncludeItem))
             {
                 AddProcessLog("INFO", "A1_UPLOAD", $"Upload requested. H{headScript.HeadNo:00} -> Automation1 #{headScript.AutomationNo}, {headScript.FileName}");
-                var response = _automationManager.UploadScript(headScript.FilePath, headScript.FileName, headScript.AutomationNo, cancellationToken: cancellationToken).GetAwaiter().GetResult();
+                var response = stage && IsBufferedRunEnabled(processModel.Parameters)
+                    ? _automationManager.UploadBufferedStageScript(headScript.FilePath, headScript.FileName,
+                        headScript.AutomationNo, headScript.TaskNo, _lastScript.MofReadyRunId, cancellationToken).GetAwaiter().GetResult()
+                    : _automationManager.UploadScript(headScript.FilePath, headScript.FileName, headScript.AutomationNo, cancellationToken: cancellationToken).GetAwaiter().GetResult();
                 var simulationSucceeded = !string.IsNullOrWhiteSpace(response) && response.StartsWith("SIM:", StringComparison.OrdinalIgnoreCase) && response.EndsWith(":OK", StringComparison.OrdinalIgnoreCase);
                 if (!IsProcessControlSuccessResponse(response) && !simulationSucceeded)
                     throw new InvalidOperationException($"Automation1 script upload failed. H{headScript.HeadNo:00}, {headScript.FileName}: {FormatResponseForLog(response)}");
@@ -3563,7 +3566,7 @@
                 }).ConfigureAwait(false);
                 await _manualMofActions.RunAsync("UPLOAD", () =>
                 {
-                    UploadAutomationScript(model, token);
+                    UploadAutomationScript(model, token, stage: true);
                     return Task.CompletedTask;
                 }).ConfigureAwait(false);
                 await _manualMofActions.RunAsync("ZERO", async () =>
@@ -4101,7 +4104,7 @@
                     // @흐름 [자동공정] MOF 구분 - MANUAL의 MAIN START도 같은 생성 함수를 사용하므로 Stage 요청에만 AUTO 설정을 적용한다.
                     var model = GetProcessModel() with { IsAutoRun = true };
                     BuildAutomationScript(model, token);
-                    UploadAutomationScript(model, token);
+                    UploadAutomationScript(model, token, stage: true);
                     token.ThrowIfCancellationRequested();
                 // DoReady uploads only. MOF zero and Task RUN execute after DoReady signal reset,
                 // in Process preparation, once Stage Ready position and Busy OFF are verified.
@@ -4116,7 +4119,7 @@
                         _lastScript = _automationScriptFile.LoadLatest(model, mode, token);
                         _scriptCreatedAt = _lastScript.CreatedAt;
                         AddProcessLog("INFO", "SCRIPT", $"Process 단독 실행 · 마지막 {mode} 스크립트: {_lastScript.FilePath} / {_lastScript.HeadScripts.Count} Head / {_lastScript.TotalShots} Shot");
-                        UploadAutomationScript(model, token);
+                        UploadAutomationScript(model, token, stage: true);
                     }, token),
                     distortion
                 );
@@ -4197,7 +4200,10 @@
                 {
                     token.ThrowIfCancellationRequested();
                     var controller = group.Key;
-                    var scripts = group.Select(head => new ST_BUFFERED_SCRIPT_RUN_ITEM(head.FilePath, head.FileName, head.TaskNo)).ToArray();
+                    var scripts = group.Select(head => new ST_BUFFERED_SCRIPT_RUN_ITEM(head.FilePath, head.FileName, head.TaskNo)
+                    {
+                        PreparedRunId = readyRunId
+                    }).ToArray();
                     // This lifetime must outlive Process preparation's RUN-verification action token.
                     // STOP owns cancellation and retains the session until its queue worker finishes.
                     var stop = new CancellationTokenSource();
@@ -4209,101 +4215,126 @@
                     }
 
                     run.Completion = Task.Run(() => _automationManager.RunStagePreparedBufferedScripts(scripts, controller, ReadBufferedRunQueueSize(parameters), ReadBufferedRunLinesPerCommand(parameters), ReadBufferedRunTimeoutMs(parameters), stop.Token));
-                    AddProcessLog("INFO", "A1_RUN", $"Stage buffered group started. Automation1 #{controller}, Tasks={string.Join(",", scripts.Select(script => script.TaskIndex))}");
+                    AddProcessLog("INFO", "A1_RUN", $"Stage buffered group started. Automation1 #{controller}, Tasks={string.Join(",", scripts.Select(script => script.TaskIndex))} · Queue={ReadBufferedRunQueueSize(parameters)} · Lines={ReadBufferedRunLinesPerCommand(parameters)} · SourceLines={string.Join(",", group.Select(h => h.TotalLines))}");
                 }
             }
 
+            await VerifyStageReadiness(heads, readyRunId, buffered, token).ConfigureAwait(false);
+        }
+
+        private async Task VerifyStageReadiness(ST_HEAD_SCRIPT_RESULT[] heads, long readyRunId, bool buffered, CancellationToken token)
+        {
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
             limit.CancelAfter(TimeSpan.FromSeconds(15));
-            while (true)
+            var pending = "첫 응답 대기";
+            var watch = Stopwatch.StartNew();
+            long nextReport = 2000;
+            try
             {
-                if (limit.IsCancellationRequested && !token.IsCancellationRequested)
-                    throw new TimeoutException("MOF 준비 완료 확인 시간이 초과되었습니다. Task 실행 상태와 이번 실행번호가 15초 이내에 확인되지 않았습니다.");
-                limit.Token.ThrowIfCancellationRequested();
-                CheckStageBufferedRuns();
-                var allRunning = true;
-                foreach (var head in heads)
+                while (true)
                 {
-                    var ready = _automationManager.StatusSnapshots.GetMofReadiness(head.TaskNo, head.AutomationNo);
-                    if (ready.State is "ERROR" or "OFFLINE" or "STOPPED")
-                        throw new InvalidOperationException($"MOF readiness unavailable: H{head.HeadNo:00}. {ready.Detail}");
-                    var sample = _automationManager.StatusSnapshots.GetTask(head.TaskNo, head.AutomationNo);
-                    if (sample.State is "ERROR" or "OFFLINE" or "STOPPED")
-                        throw new InvalidOperationException($"Task status unavailable: H{head.HeadNo:00}. {sample.Detail}");
-                    if (sample.State != "OK" || sample.Value is null)
+                    limit.Token.ThrowIfCancellationRequested();
+                    CheckStageBufferedRuns();
+                    var waiting = new List<string>();
+                    foreach (var head in heads)
                     {
-                        allRunning = false;
-                        continue;
+                        var task = head.TaskNo;
+                        var controller = head.AutomationNo;
+                        var label = $"H{head.HeadNo:00} A{controller}/T{task}";
+                        pending = $"{label} 상태 조회";
+                        // Read the command-owner status and current readiness slot outside the UI polling cycle.
+                        var response = await _automationManager.ReadTaskStatus(task, controller, limit.Token).WaitAsync(limit.Token).ConfigureAwait(false);
+                        var status = ParseAutomationTaskStatus(response);
+                        if (IsAutomationTaskFailed(status.State) || status.TaskNo != task)
+                            throw new InvalidOperationException($"{label} Task 상태 오류 · {response}");
+                        var running = buffered
+                            ? status.State.Equals("QueueRunning", StringComparison.OrdinalIgnoreCase) ||
+                              (status.State.Equals("ProgramRunning", StringComparison.OrdinalIgnoreCase) &&
+                               status.ErrorMessage.StartsWith("QueueEmpty=", StringComparison.Ordinal))
+                            : status.State.Equals("ProgramRunning", StringComparison.OrdinalIgnoreCase);
+                        if (!running)
+                        {
+                            waiting.Add($"{label} {status.State}");
+                            continue;
+                        }
+                        pending = $"{label} 실행번호 조회";
+                        var ready = await _automationManager.ReadMofReadiness(task, controller, limit.Token).WaitAsync(limit.Token).ConfigureAwait(false);
+                        if (ready.RunId != readyRunId)
+                            waiting.Add($"{label} {status.State} 준비값={ready.RunId}");
                     }
 
-                    var status = ParseAutomationTaskStatus(sample.Value);
-                    if (IsAutomationTaskFailed(status.State))
-                        throw new InvalidOperationException($"Task failed: H{head.HeadNo:00}. {sample.Value}");
-                    // Command queues may report QueueRunning rather than ProgramRunning.
-                    // A ProgramRunning sample must include this queue's status, not a previous ordinary program.
-                    var running = buffered ? status.State.Equals("QueueRunning", StringComparison.OrdinalIgnoreCase) || (status.State.Equals("ProgramRunning", StringComparison.OrdinalIgnoreCase) && status.ErrorMessage.StartsWith("QueueEmpty=", StringComparison.Ordinal)) : status.State.Equals("ProgramRunning", StringComparison.OrdinalIgnoreCase);
-                    allRunning &= status.TaskNo == head.TaskNo && running && ready.State == "OK" && ready.Value?.RunId == readyRunId;
+                    CheckStageBufferedRuns();
+                    limit.Token.ThrowIfCancellationRequested();
+                    if (waiting.Count == 0)
+                    {
+                        AddProcessLog("INFO", "MOF_READY", $"All participating Tasks initialized for RunId={readyRunId}. Heads={string.Join(",", heads.Select(head => head.HeadNo))}");
+                        return;
+                    }
+                    pending = string.Join(", ", waiting);
+                    if (watch.ElapsedMilliseconds >= nextReport)
+                    {
+                        AddProcessLog("INFO", "MOF_READY", $"MOF 대기 {watch.ElapsedMilliseconds} ms · 요청번호={readyRunId} · {pending}");
+                        nextReport = watch.ElapsedMilliseconds + 3000;
+                    }
+                    await Task.Delay(100, limit.Token).ConfigureAwait(false);
                 }
-
-                if (allRunning)
-                {
-                    AddProcessLog("INFO", "MOF_READY", $"All participating Tasks initialized for RunId={readyRunId}. Heads={string.Join(",", heads.Select(head => head.HeadNo))}");
-                    return;
-                }
-
-                await Task.Delay(50, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (!token.IsCancellationRequested && limit.IsCancellationRequested)
+            {
+                CheckStageBufferedRuns();
+                throw new TimeoutException($"MOF 준비 15초 초과 · {pending} · 요청번호={readyRunId}", ex);
             }
         }
 
         private async Task StopStageTasks(CancellationToken token)
         {
-            // End command queues before issuing ordinary task/laser commands on the same controller.
-            foreach (var run in _stageBufferedRuns.Values)
+            async Task EndQueue(int controller, CancellationToken cleanup)
+            {
+                if (!_stageBufferedRuns.TryGetValue(controller, out var run))
+                    return;
                 run.Stop.Cancel();
-            foreach (var pair in _stageBufferedRuns.ToArray())
-            {
-                var run = pair.Value;
                 try
                 {
-                    await run.Completion.WaitAsync(token).ConfigureAwait(false);
+                    await run.Completion.WaitAsync(cleanup).ConfigureAwait(false);
                 }
-                catch (Exception exception)when (run.Completion.IsCompleted)
+                catch (Exception exception) when (run.Completion.IsCompleted)
                 {
-                    // Execution failure is already exposed by CheckStageBufferedRuns; cleanup still stops all owned Tasks.
+                    // The execution error is reported separately. A terminated queue still needs Task STOP.
                     if (exception is not OperationCanceledException)
-                        AddProcessLog("WARN", "A1_RUN", $"Buffered group ended with an error. Automation1 #{pair.Key}: {exception.Message}");
+                        AddProcessLog("WARN", "A1_RUN", $"Buffered group ended with an error. Automation1 #{controller}: {exception.Message}");
                 }
-                finally
-                {
-                    if (run.Completion.IsCompleted && _stageBufferedRuns.TryRemove(pair.Key, out _))
-                        run.Stop.Dispose();
-                }
+                if (_stageBufferedRuns.TryRemove(controller, out _))
+                    run.Stop.Dispose();
             }
 
-            var errors = new List<Exception>();
-            foreach (var pair in _stageOwnedTasks.ToArray())
+            async Task ConfirmStop(ST_HEAD_SCRIPT_RESULT head, CancellationToken cleanup)
             {
-                try
-                {
-                    AddProcessLog("WARN", "A1_RUN", $"Task STOP requested. H{pair.Value.HeadNo:00}; Automation={pair.Key.Controller}; Task={pair.Key.Task}");
-                    await _automationManager.StopStagePreparedTask(pair.Key.Task, pair.Key.Controller, token).ConfigureAwait(false);
-                    AddProcessLog("INFO", "A1_RUN", $"Task STOP confirmed. H{pair.Value.HeadNo:00}; Automation={pair.Key.Controller}; Task={pair.Key.Task}");
-                    var model = GetProcessModel();
-                    var x = ReadTextAny(model.Parameters, "GX", CreateHeadKeys(pair.Value.HeadNo, "X_AXIS"));
-                    var laser = ReadTextAny(model.Parameters, x, CreateHeadKeys(pair.Value.HeadNo, "LASER_AXIS"));
-                    await _automationManager.SetGalvoLaserOutput(laser, false, pair.Key.Task, pair.Key.Controller, token).ConfigureAwait(false);
-                    AddProcessLog("INFO", "A1_RUN", $"Stopped Task Galvo laser OFF command completed. H{pair.Value.HeadNo:00}; Automation={pair.Key.Controller}; Task={pair.Key.Task}; Axis={laser}");
-                    _stageOwnedTasks.TryRemove(pair.Key, out _);
-                }
-                catch (Exception exception)
-                {
-                    AddProcessLog("ERROR", "A1_RUN", $"Task STOP cleanup failed. H{pair.Value.HeadNo:00}; Automation={pair.Key.Controller}; Task={pair.Key.Task}; {exception}");
-                    errors.Add(exception);
-                }
+                AddProcessLog("WARN", "A1_RUN", $"Task STOP requested. H{head.HeadNo:00}; Automation={head.AutomationNo}; Task={head.TaskNo}");
+                await _automationManager.StopStagePreparedTask(head.TaskNo, head.AutomationNo, cleanup).ConfigureAwait(false);
+                AddProcessLog("INFO", "A1_RUN", $"Task STOP confirmed. H{head.HeadNo:00}; Automation={head.AutomationNo}; Task={head.TaskNo}");
             }
 
-            if (errors.Count != 0)
-                throw new AggregateException("AUTO Task stop failed.", errors);
+            async Task LaserOff(ST_HEAD_SCRIPT_RESULT head, CancellationToken cleanup)
+            {
+                var model = GetProcessModel();
+                var x = ReadTextAny(model.Parameters, "GX", CreateHeadKeys(head.HeadNo, "X_AXIS"));
+                var laser = ReadTextAny(model.Parameters, x, CreateHeadKeys(head.HeadNo, "LASER_AXIS"));
+                await _automationManager.SetGalvoLaserOutput(laser, false, head.TaskNo, head.AutomationNo, cleanup).ConfigureAwait(false);
+                AddProcessLog("INFO", "A1_RUN", $"Stopped Task Galvo laser OFF command completed. H{head.HeadNo:00}; Automation={head.AutomationNo}; Task={head.TaskNo}; Axis={laser}");
+                _stageOwnedTasks.TryRemove((head.AutomationNo, head.TaskNo), out _);
+            }
+
+            try
+            {
+                await CStageTaskCleanup.Run(_stageBufferedRuns.Keys.ToArray(), _stageOwnedTasks.Values.ToArray(),
+                    EndQueue, ConfirmStop, LaserOff, token).ConfigureAwait(false);
+            }
+            catch (AggregateException error)
+            {
+                foreach (var failure in error.InnerExceptions)
+                    AddProcessLog("ERROR", "A1_RUN", $"Task STOP cleanup failed. {failure}");
+                throw;
+            }
         }
 
         private void CheckStageBufferedRuns()
