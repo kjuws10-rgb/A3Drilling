@@ -7,23 +7,29 @@ using Drilling.Common.Interface;
 using Drilling.File.JHMI;
 using Drilling.Common.Managers;
 using Drilling.UI.Menu.Menus;
+using Drilling.UI.Popup;
 
 internal static class DistortionTransferTests
 {
     // Keep the expected addresses independent of the map and production ID builder.
     private const int First = 0x80C0;
+    private static readonly int[] GateToRear = [3, 2, 1];
     private static readonly string[] Ids =
     [
         "PROCESS_DISTORTION_COUNT",
-        "PROCESS_DISTORTION_INDEX_0", "PROCESS_DISTORTION_INDEX_1", "PROCESS_DISTORTION_INDEX_2",
-        "PROCESS_DISTORTION_INDEX_0_POSITION", "PROCESS_DISTORTION_INDEX_1_POSITION", "PROCESS_DISTORTION_INDEX_2_POSITION"
+        "PROCESS_DISTORTION_INDEX_3", "PROCESS_DISTORTION_INDEX_2", "PROCESS_DISTORTION_INDEX_1",
+        "PROCESS_DISTORTION_INDEX_3_POSITION", "PROCESS_DISTORTION_INDEX_2_POSITION", "PROCESS_DISTORTION_INDEX_1_POSITION"
     ];
+    private static int[] Selected(int mask) => GateToRear.Where((_, slot) => (mask & (1 << slot)) != 0).ToArray();
 
     public static async Task Run(string configRoot)
     {
         // CMelsecMapFile generates a default file if missing. Never create one in a supplied Config.
         Require(File.Exists(Path.Combine(configRoot, "JHMI_MELSEC_MAP.csv")), "Config map missing");
-        var map = new CMelsecMapFile(configRoot).LoadAll()
+        var all = new CMelsecMapFile(configRoot).LoadAll();
+        VerifyResults(all);
+        VerifyPreview();
+        var map = all
             .Where(row => row.Group == "DISTORTION" || row.Id.StartsWith("PROCESS_WAPAGE_", StringComparison.OrdinalIgnoreCase))
             .ToArray();
         for (int i = 0; i < Ids.Length; i++)
@@ -45,7 +51,7 @@ internal static class DistortionTransferTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         for (int mask = 0; mask < 8; mask++)
         {
-            var groups = Enumerable.Range(0, 3).Where(i => (mask & (1 << i)) != 0).ToArray();
+            var groups = Selected(mask);
             double[] positions = [930.1256 + mask, -730.9876, 530.0001];
             int[] expected = [groups.Length * 10000, (mask & 1) * 10000, ((mask >> 1) & 1) * 10000,
                 ((mask >> 2) & 1) * 10000, 9301256 + mask * 10000, -7309876, 5300001];
@@ -60,12 +66,12 @@ internal static class DistortionTransferTests
                     && Math.Abs(value - expected[i] / 10000d) < 1e-7, $"missing feedback for {Ids[i]}, group mask {mask}");
             }
         }
-        Console.WriteLine("PASS Distortion W80C0..W80CD all 8 group masks, signed fractional Y, raw words and readback");
+        Console.WriteLine("PASS Distortion Index 3/2/1 W80C0..W80CD all 8 masks, signed fractional Y, raw words and readback");
 
         api.Reset();
         api.Corrupt = true;
         var rejected = false;
-        try { await service.PublishDistortion([0, 2], [930, -730.5, 530], timeout.Token); }
+        try { await service.PublishDistortion([3, 1], [930, -730.5, 530], timeout.Token); }
         catch (InvalidOperationException error) when (error.Message.Contains("W80CA", StringComparison.Ordinal))
         {
             rejected = api.Corrupted;
@@ -75,6 +81,75 @@ internal static class DistortionTransferTests
         Console.WriteLine("PASS Distortion rejects mismatched W80CA feedback and isolates non-Distortion outputs");
         guard.Dispose();
         await VerifySettings(configRoot, manager, api);
+    }
+
+    private static void VerifyResults(IReadOnlyList<ST_MELSEC_MAP_DATA> map)
+    {
+        // AK POS0 is independent of the three selectable Distortion indices.
+        void Check(string key, int pos, int camera, int address, string label)
+        {
+            foreach (var axis in new[] { "X", "Y" })
+            {
+                var id = $"DISTORTION_POS{pos}_CAM{camera}{axis}";
+                var row = map.Single(p => p.Id == id);
+                Require(CAlignDistortionCycle.ResultId($"ALIGNBASE_{key}_{axis}") == id &&
+                    row is { Use: true, Direction: EN_MELSEC_DIRECTION.In, Access: EN_MELSEC_ACCESS.Read,
+                        ReadScale: 0.0001, Length: 2, PollMs: 0 } &&
+                    row.Address == $"W{address + (axis == "X" ? 0 : 2):X}", $"{key} {axis} result address");
+                var simulation = new CMelsecStageSimulationRow(row, _ => { });
+                Require(simulation.Name == $"{label} {axis} (mm)", $"simulation label for {id}");
+            }
+        }
+        for (var camera = 1; camera <= 4; camera++)
+            Check($"AK{camera}", 0, camera, 0x10100 + (camera - 1) * 4, $"AK{camera}");
+        Check("DK1", 1, 2, 0x10114, "Index 3 / DK1");
+        Check("DK2", 1, 4, 0x10118, "Index 3 / DK2");
+        Check("DK3", 2, 2, 0x10120, "Index 2 / DK3");
+        Check("DK4", 2, 4, 0x10124, "Index 2 / DK4");
+        Check("DK5", 3, 2, 0x1012C, "Index 1 / DK5");
+        Check("DK6", 3, 4, 0x10130, "Index 1 / DK6");
+        Console.WriteLine("PASS Distortion AK POS0, DK pairs, 20 X/Y result addresses and simulation labels");
+    }
+
+    private static void VerifyPreview()
+    {
+        static ST_RECIPE_PARAMETER Parameter(string key, string value) => new(key, value, "mm", "", "0", Key: key);
+        var recipe = new ST_RECIPE_DEFINITION("test", "test", [
+            Parameter("GLASS_SIZE_X", "800"), Parameter("GLASS_SIZE_Y", "1200"),
+            .. CAlignBaseData.ParameterKeys.Select(key => Parameter(key, "0"))
+        ], []);
+        var results = new CMainDistortionResultsPanel();
+        double[] positions = [930, 730, 530];
+        string[][] pairs = [["DK1", "DK2"], ["DK3", "DK4"], ["DK5", "DK6"]];
+        for (int mask = 0; mask < 8; mask++)
+        {
+            string[] keys = ["AK1", "AK2", "AK3", "AK4",
+                .. pairs.Where((_, slot) => (mask & (1 << slot)) != 0).SelectMany(pair => pair)];
+            var loads = keys.SelectMany(key => new[] { $"ALIGNBASE_{key}_X", $"ALIGNBASE_{key}_Y" })
+                .Select((key, i) => (key, value: 0.01 * (i + 1))).ToDictionary(item => item.key, item => item.value);
+            results.Apply(new(Guid.NewGuid(), recipe, "test", Selected(mask), loads, DateTimeOffset.UtcNow)
+                { StageYPositions = positions, AlignKeyMargins = new(10, 10) });
+            var preview = results.Preview;
+            Require(preview.DkSelections.Select(p => p.Index).SequenceEqual(GateToRear) &&
+                preview.LoadKeyNames.SequenceEqual(keys), $"selected DK keys for mask {mask}");
+            foreach (var key in preview.Keys)
+                Require(key.LastLoadRawX == (keys.Contains(key.Name) ? loads[$"ALIGNBASE_{key.Name}_X"] : (double?)null)
+                    && key.LastLoadRawY == (keys.Contains(key.Name) ? loads[$"ALIGNBASE_{key.Name}_Y"] : (double?)null),
+                    $"missing or stale result for {key.Name}, mask {mask}");
+        }
+        var correction = results.Preview.DistortionPairs;
+        var editor = new CAlignBaseEditPanel(recipe, results.Preview).DistortionPairs;
+        for (int slot = 0; slot < 3; slot++)
+        {
+            var pair = correction[slot];
+            Require(pair.Index == GateToRear[slot] && pair.Name == $"Index {GateToRear[slot]}" &&
+                pair.Left.Name == pairs[slot][0] && pair.Right.Name == pairs[slot][1] &&
+                pair.StageY == positions[slot] && pair.Left.GlassY == 1190 - positions[slot] &&
+                pair.Right.GlassY == pair.Left.GlassY && editor[slot].Index == pair.Index &&
+                editor[slot].Left.Name == pair.Left.Name && editor[slot].Right.Name == pair.Right.Name,
+                $"Correction / Base Edit / geometry slot {slot}");
+        }
+        Console.WriteLine("PASS Distortion Main results, Correction, Base Edit and physical DK pairs for 8 masks");
     }
 
     private static async Task VerifySettings(string configRoot, CInterfaceManager manager, MemoryApi api)
@@ -89,26 +164,28 @@ internal static class DistortionTransferTests
             var panel = new CMainRunOptionPanel(settings: settings);
             int SavedMask() => CRunOptionSettings.Read(new CSettingFile(temp.FullName).Load(EN_SETTING_TAB.Option)).DistortionGroupMask;
             var before = SavedMask();
+            Require(panel.DistortionGroupChoices.Select(p => p.Index).SequenceEqual(GateToRear) &&
+                panel.DistortionGroupChoices.All(p => p.Label == $"Index {p.Index}"), "Main Gate→Rear labels");
             using (CAlignWapageService.Enter())
             {
                 api.Reset();
-                panel.ToggleDistortionGroupCommand.Execute(1);
+                panel.ToggleDistortionGroupCommand.Execute(2);
                 Require(SavedMask() == before && api.Raw.All(word => word == int.MinValue), "busy editor changed settings");
             }
 
             // Wait for the real command to finish reloading the CSV and updating its retry state.
-            async Task Invoke(bool retry)
+            async Task Invoke(int index, bool retry = false)
             {
                 var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 void OnChange(object? sender, EventArgs args)
                 {
-                    if (panel.ToggleDistortionGroupCommand.CanExecute(1)) done.TrySetResult();
+                    if (panel.ToggleDistortionGroupCommand.CanExecute(index)) done.TrySetResult();
                 }
                 panel.ToggleDistortionGroupCommand.CanExecuteChanged += OnChange;
                 try
                 {
                     if (retry) panel.RetryDistortionCommand.Execute(null);
-                    else panel.ToggleDistortionGroupCommand.Execute(1);
+                    else panel.ToggleDistortionGroupCommand.Execute(index);
                     await done.Task.WaitAsync(TimeSpan.FromSeconds(12));
                 }
                 finally { panel.ToggleDistortionGroupCommand.CanExecuteChanged -= OnChange; }
@@ -116,18 +193,33 @@ internal static class DistortionTransferTests
 
             api.Corrupt = true;
             api.Corrupted = false;
-            await Invoke(false);
+            await Invoke(2);
             var wanted = before ^ 2;
             Require(api.Corrupted && SavedMask() == wanted && panel.RetryDistortionCommand.CanExecute(null), "save/readback warning");
             api.Corrupt = false;
             api.Reset();
-            await Invoke(true);
+            await Invoke(2, retry: true);
             Require(SavedMask() == wanted && !panel.RetryDistortionCommand.CanExecute(null) &&
                 api.ReadAfterWrite.All(ok => ok) && api.Raw[2] == ((wanted >> 1) & 1) * 10000, "retry toggled group or lost Y");
-            Console.WriteLine("PASS Main DK1 blocked while busy, saved on feedback failure, retry without second toggle");
+            Console.WriteLine("PASS Main Index 2 blocked while busy, saved on feedback failure, retry without second toggle");
+
+            // Visit all eight masks by changing one button at a time, starting at the actual stored mask.
+            foreach (var index in new[] { 3, 2, 3, 1, 3, 2, 3, 1 })
+            {
+                api.Reset();
+                await Invoke(index);
+                wanted ^= index switch { 3 => 1, 2 => 2, _ => 4 };
+                var selected = Selected(wanted);
+                Require(SavedMask() == wanted && panel.CaptureDistortionGroups().SequenceEqual(selected) &&
+                    panel.DistortionGroupChoices.Where(p => p.IsSelected).Select(p => p.Index).SequenceEqual(selected) &&
+                    api.Raw[0] == selected.Length * 10000 && api.ReadAfterWrite.All(ok => ok), $"Main mask {wanted}");
+                for (int slot = 0; slot < 3; slot++)
+                    Require(api.Raw[1 + slot] == ((wanted >> slot) & 1) * 10000, $"Main index {GateToRear[slot]}");
+            }
+            Console.WriteLine("PASS Main Gate→Rear 3/2/1 selections, all 8 masks, CSV, AUTO and PLC feedback");
 
             const EN_SETTING_TAB tab = EN_SETTING_TAB.Motor;
-            var y = settings.LoadSection(tab).Single(p => p.Key == CAlignKeyGeometry.StagePositionKey(1));
+            var y = settings.LoadSection(tab).Single(p => p.Key == "DK2_STAGE_Y_POSITION");
             string newY = y.Value == "-12.3456" ? "12.3456" : "-12.3456";
             var edit = y with { Value = newY };
             Require(!settings.NeedsDistortionTransfer(tab, "OTHER", [y]) &&
@@ -140,6 +232,21 @@ internal static class DistortionTransferTests
                 && api.Raw[5] == (newY[0] == '-' ? -123456 : 123456) && api.ReadAfterWrite.All(ok => ok)
                 && SavedMask() == wanted && api.ForeignWrites == 0, "Motor ALIGN write and readback: " + warning);
             Console.WriteLine("PASS Setting MOTOR ALIGN save, actual CSV reload, signed W80CA, mask preserved");
+
+            // Deliberately distinct, non-default positions catch any accidental index/slot swap.
+            var motor = settings.LoadSection(tab);
+            string[] positions = ["911.1234", "722.2345", "533.3456"];
+            var edits = GateToRear.Select((index, slot) =>
+                motor.Single(item => item.Key == $"DK{index}_STAGE_Y_POSITION") with { Value = positions[slot] }).ToArray();
+            api.Reset();
+            warning = await settings.SaveAlignOptions(tab, edits, false, true);
+            panel.ReloadFromSettings();
+            Require(warning is null && CAlignKeyGeometry.ReadStagePositions(new CSettingFile(temp.FullName).Load(tab))
+                    .SequenceEqual([911.1234, 722.2345, 533.3456]) &&
+                panel.DistortionGroupChoices.Select(p => p.Position).SequenceEqual(positions.Select(value => value + " mm")) &&
+                api.Raw.Skip(4).SequenceEqual([9111234, 7222345, 5333456]) && api.ReadAfterWrite.All(ok => ok) &&
+                SavedMask() == wanted && api.ForeignWrites == 0, "Gate→Rear motor positions / Main / PLC");
+            Console.WriteLine("PASS Distortion three distinct positions in MOTOR, Main, saved CSV and W80C8..W80CD");
         }
         finally { temp.Delete(true); }
     }

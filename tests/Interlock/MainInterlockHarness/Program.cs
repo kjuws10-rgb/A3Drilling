@@ -33,6 +33,11 @@ static class Program
             await DistortionSaveTests.Run();
             return;
         }
+        if (args is ["--keypad"])
+        {
+            KeypadTests.Run();
+            return;
+        }
         var items = Enumerable.Range(1, 8).SelectMany(head => new[]
         {
             Check(head, $"H{head:00} Laser ON"),

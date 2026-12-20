@@ -1,22 +1,22 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
-using System.Reflection;
 
 namespace Drilling.UI.Popup;
 public partial class CPasswordInputDialog : Window
 {
-    private static readonly MethodInfo? SelectPasswordText = typeof(PasswordBox).GetMethod(
-        "Select",
-        BindingFlags.Instance | BindingFlags.NonPublic);
-
     public CPasswordInputDialog(string password = "", string heading = "PM Password")
     {
         InitializeComponent();
         PasswordHeading.Text = heading;
         PasswordInput.Password = password;
         BuildKeys();
-        Loaded += (_, _) => MoveCaretToEnd();
+        Loaded += (_, _) =>
+        {
+            PasswordInput.Focus();
+            PasswordInput.SelectAll();
+        };
     }
 
     public string ResultPassword
@@ -55,7 +55,6 @@ public partial class CPasswordInputDialog : Window
                     continue;
                 key.Content = key.Tag = char.IsUpper(text[0]) ? text.ToLowerInvariant() : text.ToUpperInvariant();
             }
-            MoveCaretToEnd();
         };
         KeyGrid.Children.Add(toggleCase);
     }
@@ -63,37 +62,30 @@ public partial class CPasswordInputDialog : Window
     private void KeyClick(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: string key })
-        {
-            PasswordInput.Password += key;
-            MoveCaretToEnd();
-        }
+            Insert(key);
     }
 
-    private void SpaceClick(object sender, RoutedEventArgs e)
+    // Use PasswordBox's editor for both touch and keyboard input. It preserves the current
+    // selection and caret without reading or rewriting the existing password on each key.
+    private void Insert(string text)
     {
-        PasswordInput.Password += " ";
-        MoveCaretToEnd();
+        PasswordInput.Focus();
+        var composition = new TextComposition(InputManager.Current, PasswordInput, text);
+        PasswordInput.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice, composition)
+        {
+            RoutedEvent = TextCompositionManager.TextInputEvent
+        });
     }
 
-    private void BackClick(object sender, RoutedEventArgs e)
-    {
-        if (PasswordInput.Password.Length > 0)
-        {
-            PasswordInput.Password = PasswordInput.Password[..^1];
-            MoveCaretToEnd();
-        }
-    }
+    private void SpaceClick(object sender, RoutedEventArgs e) => Insert(" ");
+
+    private void BackClick(object sender, RoutedEventArgs e) =>
+        EditingCommands.Backspace.Execute(null, PasswordInput);
 
     private void ClearClick(object sender, RoutedEventArgs e)
     {
         PasswordInput.Clear();
-        MoveCaretToEnd();
-    }
-
-    private void MoveCaretToEnd()
-    {
         PasswordInput.Focus();
-        SelectPasswordText?.Invoke(PasswordInput, new object[] { PasswordInput.Password.Length, 0 });
     }
 
     private void CancelClick(object sender, RoutedEventArgs e)
