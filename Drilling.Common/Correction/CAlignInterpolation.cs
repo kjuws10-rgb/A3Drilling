@@ -307,15 +307,12 @@
                 StageYPositions = _stageYPositions,
                 AlignKeyMargins = _alignKeyMargins
             });
-            var control = new List<(string Id, double Value)> { ("PROCESS_DISTORTION_COUNT", _groups.Length) };
-            for (var index = 0; index < 3; index++) control.Add(($"PROCESS_DISTORTION_INDEX_{index}", _groups.Contains(index) ? 1 : 0));
-            for (var index = 0; index < 3; index++) control.Add(($"PROCESS_DISTORTION_INDEX_{index}_POSITION", _stageYPositions[index]));
             // @흐름 [Wapage] 조건분리 - 선택 CAM의 Vision/Base/Range만 사용한다. 일반 Distortion의 AK 4개와 선택 DK는 유지한다.
             _io.Validate(ParameterKeys(_groups).Select(ResultId).ToArray(), false);
             var cameras = string.Join(",", Enumerable.Range(1, 4).Where(selection.Enabled));
             var wapage = selection.Used ? $"CAM={cameras}; Range={pixels:0.####} pixel" : "OFF";
-            Log($"측정 조건 동결 · Recipe={_recipe.Name}; Groups={string.Join(",", _groups)}; Count={_groups.Length}; Wapage={wapage}; " + string.Join(",", control.Where(item => item.Id.EndsWith("_POSITION")).Select(item => $"{item.Id}={item.Value:0.####} mm")));
-            await _io.PrepareDistortion(selection, pixels, control, token).ConfigureAwait(false);
+            Log($"측정 조건 동결 · Recipe={_recipe.Name}; Groups={string.Join(",", _groups)}; Count={_groups.Length}; Wapage={wapage}; " + string.Join(",", _stageYPositions.Select((position, index) => $"DK{index}={position:0.####} mm")));
+            await _io.PrepareDistortion(selection, pixels, _groups, _stageYPositions, token).ConfigureAwait(false);
             Log($"Wapage {wapage} · Distortion Count/Index/Stage Y 기록 및 읽기 확인 완료");
         }
         public async Task LoadResults(CancellationToken token)
@@ -492,9 +489,46 @@
             => Commit(selection, RangeValues(RequiredPoints(selection), pixels), token);
         public Task Publish(ST_WAPAGE_SELECTION selection, CancellationToken token = default) => Commit(selection, [], token);
 
-        internal async Task PrepareDistortion(ST_WAPAGE_SELECTION selection, double pixels, List<(string Id, double Value)> control, CancellationToken token)
+        // Main, Setting and AUTO use the same seven PLC fields. AK is always included
+        // in the measurement, but is not a DK group. Positions are signed Stage Y in mm.
+        private (string Id, double Value)[] DistortionValues(IReadOnlyCollection<int> groups, IReadOnlyList<double> positions)
+        {
+            if (groups.Any(index => index is < 0 or > 2) || groups.Distinct().Count() != groups.Count || positions.Count != 3)
+                throw new InvalidOperationException("Distortion Group 0~2와 Stage Y 위치 3개를 확인하세요.");
+
+            var values = new (string Id, double Value)[7];
+            values[0] = ("PROCESS_DISTORTION_COUNT", groups.Count);
+            for (var index = 0; index < 3; index++)
+            {
+                values[1 + index] = ($"PROCESS_DISTORTION_INDEX_{index}", groups.Contains(index) ? 1 : 0);
+                values[4 + index] = ($"PROCESS_DISTORTION_INDEX_{index}_POSITION", positions[index]);
+            }
+
+            var map = Validate(values.Select(item => item.Id).ToArray(), true);
+            for (var i = 0; i < values.Length; i++)
+            {
+                var row = map[values[i].Id];
+                var address = $"W{0x80C0 + i * 2:X}";
+                if (row.DeviceNo != 0 || !row.Address.Equals(address, StringComparison.OrdinalIgnoreCase) ||
+                    row.Length != 2 || row.ReadScale != 0.0001 || row.WriteScale != 10000)
+                    throw new InvalidOperationException($"{row.Id} 매핑을 확인하세요. MELSEC 0 / {address} / 2 Word / Read 0.0001 / Write 10000");
+                var alias = map.Values.FirstOrDefault(other => other.Use && other != row && CMelsec.OverlapsWords(row, other));
+                if (alias is not null)
+                    throw new InvalidOperationException($"{row.Id}({address})와 {alias.Id}({alias.Address})의 MELSEC 영역이 겹칩니다.");
+                _ = ExpectedValue(row, values[i].Value);
+            }
+            return values;
+        }
+
+        // The caller owns Enter() across the settings save and the entire readback.
+        public Task PublishDistortion(IReadOnlyCollection<int> groups, IReadOnlyList<double> stageYPositions, CancellationToken token = default) =>
+            Write(DistortionValues(groups, stageYPositions), token, "Distortion");
+
+        internal async Task PrepareDistortion(ST_WAPAGE_SELECTION selection, double pixels, IReadOnlyCollection<int> groups,
+            IReadOnlyList<double> stageYPositions, CancellationToken token)
         {
             selection.Validate();
+            var control = DistortionValues(groups, stageYPositions).ToList();
             if (selection.Used)
             {
                 var points = RequiredPoints(selection);
@@ -526,7 +560,8 @@
             }
 
             await Write([(global, 0)], token).ConfigureAwait(false);
-            var result = await Write([.. cameras, .. data], token).ConfigureAwait(false);
+            var operation = data.Any(item => item.Id == "PROCESS_DISTORTION_COUNT") ? "Distortion / Wapage" : "Wapage";
+            var result = await Write([.. cameras, .. data], token, operation).ConfigureAwait(false);
             if (selection.Used)
             {
                 try { await Write([(global, 1)], token).ConfigureAwait(false); }
@@ -544,17 +579,18 @@
             }
             return result;
         }
-        private Task<IReadOnlyDictionary<string, double>> Write((string Id, double Value)[] values, CancellationToken token)
+        private static double ExpectedValue(ST_MELSEC_MAP_DATA row, double value)
+        {
+            var raw = Math.Round(value * row.WriteScale, MidpointRounding.AwayFromZero);
+            if (!double.IsFinite(raw) || raw < int.MinValue || raw > int.MaxValue)
+                throw new InvalidOperationException($"{row.Id} 값이 MELSEC 저장 범위를 초과합니다.");
+            return raw * row.ReadScale;
+        }
+
+        private Task<IReadOnlyDictionary<string, double>> Write((string Id, double Value)[] values, CancellationToken token, string operation = "Wapage")
         {
             var map = Validate(values.Select(item => item.Id).ToArray(), true);
-            var expected = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-            foreach (var item in values)
-            {
-                var raw = Math.Round(item.Value * map[item.Id].WriteScale, MidpointRounding.AwayFromZero);
-                if (!double.IsFinite(raw) || raw < int.MinValue || raw > int.MaxValue)
-                    throw new InvalidOperationException($"{item.Id} 값이 MELSEC 저장 범위를 초과합니다.");
-                expected.Add(item.Id, raw * map[item.Id].ReadScale);
-            }
+            var expected = values.ToDictionary(item => item.Id, item => ExpectedValue(map[item.Id], item.Value), StringComparer.OrdinalIgnoreCase);
             return Task.Run<IReadOnlyDictionary<string, double>>(() =>
             {
                 var completed = 0;
@@ -569,12 +605,12 @@
                     var readback = Read(values.Select(item => item.Id), token);
                     foreach (var pair in expected)
                         if (Math.Abs(readback[pair.Key] - pair.Value) > 1e-7)
-                            throw new InvalidOperationException($"{pair.Key} 기록값과 읽은 값이 다릅니다.");
+                            throw new InvalidOperationException($"{pair.Key}({map[pair.Key].Address}) 요청 {pair.Value:0.####}, 수신 {readback[pair.Key]:0.####}");
                     return readback;
                 }
                 catch (Exception exception)
                 {
-                    throw new InvalidOperationException($"Wapage Set 확인 실패 (쓰기 완료 {completed}/{values.Length}). 일부 값이 변경되었을 수 있으므로 Load로 현재값을 확인하세요.\n{exception.Message}", exception);
+                    throw new InvalidOperationException($"{operation} 전송 확인 실패 (쓰기 완료 {completed}/{values.Length}). 일부 값이 변경되었을 수 있습니다.\n{exception.Message}", exception);
                 }
             }, token);
         }

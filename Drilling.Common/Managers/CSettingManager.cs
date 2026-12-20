@@ -118,22 +118,63 @@ namespace Drilling.Common.Managers
             return value;
         }
 
-        // @파일 [Wapage] 저장분리 - CSV 검증 이후에만 통신한다. 통신 실패 시 저장은 유지하고 동일 설정으로 재시도한다.
-        public async Task<string?> SaveWapageOptions(IReadOnlyList<ST_SYSTEM_PARAMETER> edits)
+        // The Setting screen saves the entire tab, even if the operator changed groups before Save.
+        public bool NeedsDistortionTransfer(EN_SETTING_TAB section, string group, IReadOnlyList<ST_SYSTEM_PARAMETER> edits)
+        {
+            if (section is not (EN_SETTING_TAB.Option or EN_SETTING_TAB.Motor)) return false;
+            var motor = section == EN_SETTING_TAB.Motor;
+            var keys = motor ? Enumerable.Range(0, 3).Select(CAlignKeyGeometry.StagePositionKey).ToArray()
+                : new[] { CRunOptionSettings.DistortionGroup0, CRunOptionSettings.DistortionGroup1, CRunOptionSettings.DistortionGroup2 };
+            var previous = LoadSection(section);
+            return edits.Any(edit => edit.Use && keys.Contains(edit.Key, StringComparer.OrdinalIgnoreCase) &&
+                (group.Equals(motor ? "ALIGN" : "RUNOPTION", StringComparison.OrdinalIgnoreCase) ||
+                 previous.FirstOrDefault(p => p.Key.Equals(edit.Key, StringComparison.OrdinalIgnoreCase))?.Value != edit.Value));
+        }
+
+        public Task<string?> SaveWapageOptions(IReadOnlyList<ST_SYSTEM_PARAMETER> edits) =>
+            SaveAlignOptions(EN_SETTING_TAB.Option, edits, publishWapage: true, publishDistortion: false);
+
+        public async Task<string?> SaveAlignOptions(EN_SETTING_TAB section, IReadOnlyList<ST_SYSTEM_PARAMETER> edits,
+            bool publishWapage, bool publishDistortion)
         {
             using var guard = CAlignWapageService.Enter();
-            SaveSection(EN_SETTING_TAB.Option, edits);
-            try
+            SaveSection(section, edits);
+            return await PublishStoredAlign(publishWapage, publishDistortion).ConfigureAwait(false);
+        }
+
+        // A retry uses the saved group mask. It must not toggle the selected DK a second time.
+        public async Task<string?> RetryDistortion()
+        {
+            using var guard = CAlignWapageService.Enter();
+            return await PublishStoredAlign(publishWapage: false, publishDistortion: true).ConfigureAwait(false);
+        }
+
+        private async Task<string?> PublishStoredAlign(bool publishWapage, bool publishDistortion)
+        {
+            var io = new CAlignWapageService(interfaceManager);
+            var warnings = new List<string>();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            if (publishDistortion)
             {
-                var selection = ST_WAPAGE_SELECTION.Read(LoadSection(EN_SETTING_TAB.Option));
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                await new CAlignWapageService(interfaceManager).Publish(selection, timeout.Token).ConfigureAwait(false);
-                return null;
+                try
+                {
+                    var groups = CRunOptionSettings.Read(this).DistortionGroups;
+                    var positions = CAlignKeyGeometry.ReadStagePositions(LoadSection(EN_SETTING_TAB.Motor));
+                    await io.PublishDistortion(groups, positions, timeout.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) { warnings.Add($"Distortion · {ex.Message}"); }
             }
-            catch (Exception ex)
+            if (publishWapage)
             {
-                return $"설정 파일 저장 완료. MELSEC 반영을 확인하지 못했습니다. 연결 상태를 확인하고 다시 저장하세요.\n{ex.Message}";
+                try
+                {
+                    var selection = ST_WAPAGE_SELECTION.Read(LoadSection(EN_SETTING_TAB.Option));
+                    await io.Publish(selection, timeout.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) { warnings.Add($"Wapage · {ex.Message}"); }
             }
+            return warnings.Count == 0 ? null :
+                "설정은 저장됐지만 MELSEC 반영을 확인하지 못했습니다. 연결 상태를 확인하고 다시 전송하세요.\n" + string.Join("\n", warnings);
         }
 
         public void SaveSection(EN_SETTING_TAB section, IReadOnlyList<ST_SYSTEM_PARAMETER> parameters, CancellationToken cancellationToken = default)

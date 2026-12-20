@@ -2951,6 +2951,14 @@
         public CButtonCommand SelectZeroLineCommand { get; }
         public CButtonCommand SelectFollowUpCommand { get; }
         public CButtonCommand ToggleDistortionGroupCommand { get; }
+        public CButtonCommand RetryDistortionCommand { get; }
+        private bool _sendingDistortion;
+        private string? _distortionWarning;
+        public string DistortionTransferText => _sendingDistortion ? "전송 중" : "재전송";
+        public Visibility DistortionTransferVisibility => _sendingDistortion || _distortionWarning is not null
+            ? Visibility.Visible : Visibility.Collapsed;
+        public string DistortionTransferHint => _sendingDistortion ? "MELSEC 기록값 확인 중"
+            : $"{_distortionWarning}\n그룹 선택을 바꾸지 않고 저장된 설정을 다시 전송합니다.";
         public CButtonCommand SelectReviewLineCommand { get; }
         public CButtonCommand SelectReviewMethodCommand { get; }
         public CButtonCommand SelectReviewRetryCommand { get; }
@@ -2975,15 +2983,13 @@
                     return;
                 Commit(CRunOptionSettings.FollowUp, selected, () => FollowUpEnabled = selected == 1);
             });
-            ToggleDistortionGroupCommand = new(value =>
+            ToggleDistortionGroupCommand = new(async value =>
             {
-                if (!TryNumber(value, out var index) || index is < 0 or > 2)
-                    return;
-                ReloadFromSettings();
-                var mask = _distortionGroupMask ^ (1 << index);
-                var key = index switch { 0 => CRunOptionSettings.DistortionGroup0, 1 => CRunOptionSettings.DistortionGroup1, _ => CRunOptionSettings.DistortionGroup2 };
-                Commit(key, (mask >> index) & 1, () => _distortionGroupMask = mask);
-            });
+                if (TryNumber(value, out var index) && index is >= 0 and <= 2)
+                    await TransferDistortion(index);
+            }, _ => !_sendingDistortion);
+            RetryDistortionCommand = new(async _ => await TransferDistortion(null),
+                _ => !_sendingDistortion && _distortionWarning is not null);
             SelectReviewLineCommand = new(value =>
             {
                 if (!CanChange() || !TryNumber(value, out var selected) || selected is not (1 or 3 or 5 or 7))
@@ -3038,6 +3044,58 @@
             _distortionGroupMask = value.DistortionGroupMask;
             _distortionPositions = positions;
             Refresh();
+        }
+
+        private async Task TransferDistortion(int? toggleIndex)
+        {
+            if (_sendingDistortion) return;
+            if (_settings is null)
+            {
+                if (toggleIndex is int index) _distortionGroupMask ^= 1 << index;
+                Refresh();
+                return;
+            }
+
+            _sendingDistortion = true;
+            NotifyDistortionTransfer();
+            try
+            {
+                if (toggleIndex is int group)
+                {
+                    var key = group switch { 0 => CRunOptionSettings.DistortionGroup0,
+                        1 => CRunOptionSettings.DistortionGroup1, _ => CRunOptionSettings.DistortionGroup2 };
+                    var saved = _settings.LoadSection(EN_SETTING_TAB.Option);
+                    var target = saved.FirstOrDefault(p => p.Use && p.Key.Equals(key, StringComparison.OrdinalIgnoreCase))
+                        ?? throw new InvalidDataException($"{key} 설정을 찾을 수 없습니다.");
+                    var enabled = CRunOptionSettings.Read(saved).DistortionGroups.Contains(group);
+                    _distortionWarning = await _settings.SaveAlignOptions(EN_SETTING_TAB.Option,
+                        [target with { Value = enabled ? "0" : "1" }], publishWapage: false, publishDistortion: true);
+                }
+                else
+                {
+                    _distortionWarning = await _settings.RetryDistortion();
+                }
+                ReloadFromSettings();
+                _reportError?.Invoke(_distortionWarning ?? "Distortion 그룹과 Stage Y 위치의 MELSEC 반영을 확인했습니다.");
+            }
+            catch (Exception error)
+            {
+                _reportError?.Invoke($"Distortion 설정 적용 불가 · {error.Message}");
+            }
+            finally
+            {
+                _sendingDistortion = false;
+                NotifyDistortionTransfer();
+            }
+        }
+
+        private void NotifyDistortionTransfer()
+        {
+            ToggleDistortionGroupCommand.NotifyCanExecuteChanged();
+            RetryDistortionCommand.NotifyCanExecuteChanged();
+            PropertyChanged?.Invoke(this, new(nameof(DistortionTransferText)));
+            PropertyChanged?.Invoke(this, new(nameof(DistortionTransferVisibility)));
+            PropertyChanged?.Invoke(this, new(nameof(DistortionTransferHint)));
         }
 
         private void Commit(string key, int value, Action apply)

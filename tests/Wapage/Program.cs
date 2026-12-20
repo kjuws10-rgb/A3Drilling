@@ -124,8 +124,7 @@ try
             Check(writes.Count == 0, "Empty selection must not write");
             continue;
         }
-        var control = new List<(string, double)> { ("PROCESS_DISTORTION_COUNT", 2d) };
-        await (Task)prepare.Invoke(io, [selection, 25d, control, CancellationToken.None])!;
+        await (Task)prepare.Invoke(io, [selection, 25d, new[] { 0, 2 }, new[] { 930d, 730d, 530d }, CancellationToken.None])!;
         Check(writes.First() == (global, 0) && (!enabled || writes.Last() == (global, 10000)), "Global enable order");
         Check(memory["PROCESS_DISTORTION_COUNT"] == 20000, "Independent Distortion");
         for (int index = 0; index < 5; index++)
@@ -149,6 +148,32 @@ try
         Check(points.Where(p => !selection.Enabled(p.Camera)).All(p => !reads.Contains(p.VisionId) &&
             !memory.ContainsKey(p.BaseId) && !memory.ContainsKey(p.RangeId)), "Skip unselected CAMs");
     }
+
+    writes.Clear();
+    var dk = rows["PROCESS_DISTORTION_INDEX_1_POSITION"];
+    Task PublishDk() => io.PublishDistortion([0, 2], [930, 730, 530]);
+    foreach (var invalid in new[] { dk with { Length = 1 }, dk with { Address = "W80CE" },
+        dk with { WriteScale = 1 }, dk with { ReadScale = 1 }, dk with { Use = false },
+        dk with { Direction = EN_MELSEC_DIRECTION.In } })
+    {
+        rows[dk.Id] = invalid;
+        await Reject(PublishDk, "Distortion map validation");
+    }
+    rows.Remove(dk.Id);
+    await Reject(PublishDk, "Missing DK1 Y");
+    rows[dk.Id] = dk;
+    rows.Add("OVERLAP", dk with { Id = "OVERLAP", Address = "W80CB" });
+    await Reject(PublishDk, "DK1 Y second word collision");
+    rows.Remove("OVERLAP");
+    await Reject(() => io.PublishDistortion([1, 1], [930, 730, 530]), "Duplicate DK1");
+    await Reject(() => io.PublishDistortion([3], [930, 730, 530]), "Invalid DK3");
+    await Reject(() => io.PublishDistortion([2], [930, 730, 214749]), "Last Y overflow");
+    await Reject(() => io.PublishDistortion([2], [930, 730, 530], new CancellationToken(true)), "Cancelled DK");
+    connected = false;
+    await Reject(PublishDk, "Disconnected DK");
+    connected = true;
+    Check(writes.Count == 0, "No partial DK writes on invalid input");
+    Console.WriteLine("PASS Distortion invalid map, overlap, input, cancellation and disconnect before write");
 
     var choice = new Selection(true, 5);
     writes.Clear();

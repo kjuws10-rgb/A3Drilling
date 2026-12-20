@@ -72,8 +72,10 @@ static class Program
         Require(mapGroup.State == "NOT OK" && !offlineGroup.SameContent(mapGroup), "OPTIC cause change must refresh details");
         Console.WriteLine("PASS Main interlock groups and OPTIC OK/NOT OK with diagnostic details");
         await VerifyOpticAlarm(args.SingleOrDefault());
+        AutoMenuTests.Run();
         await OpticAutoTests.Run();
         await ManualAlignTests.Run();
+        if (args.Length == 1) await DistortionTransferTests.Run(args[0]);
     }
 
     // Optional argument: path to the matching Config folder. Tests never update that folder.
