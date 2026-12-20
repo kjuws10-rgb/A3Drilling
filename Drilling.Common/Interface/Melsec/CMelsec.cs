@@ -32,10 +32,14 @@ namespace Drilling.Common.Interface
         private readonly Queue<CMelsecWriteCommand> _writeQueue = new Queue<CMelsecWriteCommand>();
         private readonly Dictionary<int, CMelsecWriteCommand> _writeStatus = new Dictionary<int, CMelsecWriteCommand>();
         private readonly Dictionary<string, CMelsecReadSnapshot> _readSnapshots = new Dictionary<string, CMelsecReadSnapshot>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<int, int> _melsecNetPaths = new Dictionary<int, int>();
+        // Keep the original channel metadata until mdClose, even after a settings reload.
+        private readonly Dictionary<int, (int Path, ST_INTERFACE_DATA Device, ST_MELSEC_NET_OPTION Option)> _melsecNetPaths = new();
         private Dictionary<string, ST_MELSEC_MAP_DATA> _map = new(StringComparer.OrdinalIgnoreCase);
         private IReadOnlyList<ST_MELSEC_MAP_DATA> _mapSnapshot = Array.AsReadOnly(Array.Empty<ST_MELSEC_MAP_DATA>());
         private volatile bool _acceptRequests = true;
+        private bool _deinitializing;
+        private bool _disposeRequested;
+        private const int ExitWaitMs = 500;
         private int _nextRequestNo;
         private CMelsecWriteCommand? _activeWriteCommand;
         private EN_MELSEC_PROCESS _process = EN_MELSEC_PROCESS.Ready;
@@ -150,17 +154,16 @@ namespace Drilling.Common.Interface
 
         public void Initialize()
         {
-            if (!IsRunning)
-            {
-                RestartPollingSchedule();
-            }
-
             lock (_requestLock)
             {
+                ObjectDisposedException.ThrowIf(_disposeRequested, this);
+                if (_deinitializing || (!_acceptRequests && IsRunning))
+                    throw new InvalidOperationException("MELSEC control is still stopping.");
+                if (!IsRunning)
+                    RestartPollingSchedule();
                 _acceptRequests = true;
+                Start(MelsecThreadDelayMs, "MELSEC_CONTROL");
             }
-
-            Start(MelsecThreadDelayMs, "MELSEC_CONTROL");
         }
 
         // An already queued request must not re-enable a driver shutting down.
@@ -181,24 +184,50 @@ namespace Drilling.Common.Interface
             WakeWorker();
         }
 
-        public void DeInitialize()
+        public void DeInitialize() => StopControl(dispose: false);
+
+        private void StopControl(bool dispose)
         {
             lock (_requestLock)
             {
+                if (_disposeRequested) return;
+                if (dispose) _disposeRequested = true;
+                else if (_deinitializing)
+                    throw new InvalidOperationException("MELSEC control is still stopping.");
+                _deinitializing = true;
                 _acceptRequests = false;
             }
 
-            InvalidatePollingCache(EN_MELSEC_CACHE_STATE.Offline, "MELSEC communication is stopped.");
-            FlushMelsecLogs();
-            CancelQueuedRequests("MELSEC control is stopping.");
-            CancelQueuedWrites("MELSEC control is stopping.");
-            CloseMelsecNetChannels();
-            Stop();
-            if (IsRunning)
+            try
             {
-                Stop();
+                // 종료 스레드는 네이티브 호출이나 _ioLock을 기다리지 않는다.
+                InvalidatePollingCache(EN_MELSEC_CACHE_STATE.Offline, "MELSEC communication is stopped.");
+                CancelQueuedRequests("MELSEC control is stopping.");
+                CancelQueuedWrites("MELSEC control is stopping.");
+                RegisterCommunicationFailure();
+                if (dispose)
+                {
+                    // mdReceiveEx cannot be interrupted by a managed token. Never close a path
+                    // on another thread while the native driver still owns the receive buffer.
+                    if (!StopAndDispose(ExitWaitMs))
+                        _logManager?.WriteInterfaceError(EN_EQP_MODULE.Melsec, "MELSEC_CONTROL",
+                            "EXIT_WAIT", $"MELSEC worker still active after {ExitWaitMs} ms. Channel close pending.");
+                }
+                else
+                {
+                    // SIM 전환과 재연결은 기존 작업자의 종료를 확인해야 진행할 수 있다.
+                    Stop();
+                }
             }
+            finally
+            {
+                ResetStoppedState();
+                lock (_requestLock) _deinitializing = false;
+            }
+        }
 
+        private void ResetStoppedState()
+        {
             lock (_simulationLock)
             {
                 _simulationWords.Clear();
@@ -578,10 +607,12 @@ namespace Drilling.Common.Interface
             }
         }
 
-        public new void Dispose()
+        public new void Dispose() => StopControl(dispose: true);
+
+        private void ThrowIfStopping()
         {
-            DeInitialize();
-            base.Dispose();
+            if (!_acceptRequests)
+                throw new InvalidOperationException("MELSEC control is stopping.");
         }
 
         private bool ReadBitCore(string id, CancellationToken cancellationToken, bool suppressLog = false, string logSource = "DIRECT")
@@ -730,6 +761,8 @@ namespace Drilling.Common.Interface
             while (!request.Completed.Wait(20))
             {
                 request.CancellationToken.ThrowIfCancellationRequested();
+                // A dequeued request may still be inside mdReceiveEx.
+                ThrowIfStopping();
                 if (!IsRunning)
                 {
                     throw new InvalidOperationException("MELSEC control thread stopped before request completion: " + request.Id);
@@ -761,16 +794,14 @@ namespace Drilling.Common.Interface
             try
             {
                 request.CancellationToken.ThrowIfCancellationRequested();
+                ThrowIfStopping();
                 switch (request.Command)
                 {
                     case EN_MELSEC_THREAD_COMMAND.Open:
                         OpenCore((int)request.Value!, request.CancellationToken);
                         break;
                     case EN_MELSEC_THREAD_COMMAND.Close:
-                        if (request.Value is int deviceNo)
-                            CloseDeviceCore(deviceNo);
-                        else
-                            CloseMelsecNetChannelsCore();
+                        CloseDeviceCore((int)request.Value!);
                         break;
                     case EN_MELSEC_THREAD_COMMAND.ReadBit:
                         request.Result = ReadBitCore(request.Id, request.CancellationToken, request.SuppressLog);
@@ -823,8 +854,11 @@ namespace Drilling.Common.Interface
                 RegisterCommunicationSuccess();
                 RestartPollingDevice(deviceNo);
                 lock (_pollLock)
+                {
+                    ThrowIfStopping();
                     foreach (var row in Map.Where(row => row.DeviceNo == deviceNo && IsSimulationOnlyRoute(row)))
                         PublishSimulationInput(row); // Show the current in-memory OFF/ON state immediately on SIM open.
+                }
                 return;
             }
 
@@ -834,6 +868,7 @@ namespace Drilling.Common.Interface
                 if (!_melsecNetPaths.ContainsKey(deviceNo))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    ThrowIfStopping();
                     int path;
                     int returnCode;
                     try
@@ -850,85 +885,53 @@ namespace Drilling.Common.Interface
                         throw CreateMelsecNetReturnCodeException("mdOpen", returnCode, interfaceData, option, 0, 0);
                     }
 
-                    _melsecNetPaths[deviceNo] = path;
+                    _melsecNetPaths[deviceNo] = (path, interfaceData, option);
                     WriteMelsecNetOpenLog(interfaceData, option, path);
                 }
             }
 
             try
             {
+                ThrowIfStopping();
                 ProbeDeviceRead(deviceNo, cancellationToken);
+                ThrowIfStopping();
                 RegisterCommunicationSuccess();
                 RestartPollingDevice(deviceNo);
             }
             catch
             {
-                CloseMelsecNetChannelCore(deviceNo, interfaceData, option);
+                CloseMelsecNetChannelCore(deviceNo);
                 throw;
             }
         }
 
-        private void CloseMelsecNetChannels()
+        protected override void OnThreadExiting()
         {
-            if (!IsRunning)
+            // No queued close can run behind a blocked receive once Stop was requested.
+            // This also covers an idle or paused worker. Close each open path exactly once.
+            int[] devices;
+            lock (_ioLock) devices = _melsecNetPaths.Keys.ToArray();
+            foreach (int deviceNo in devices)
             {
-                return;
+                try { CloseMelsecNetChannelCore(deviceNo); }
+                catch (Exception error)
+                {
+                    _logManager?.WriteInterfaceError(EN_EQP_MODULE.Melsec, "MELSEC_CONTROL",
+                        "[I/F][COMM_ERROR] mdClose", error.Message);
+                }
             }
-
-            CMelsecThreadRequest request = new CMelsecThreadRequest(_requestCompletionSync, EN_MELSEC_THREAD_COMMAND.Close, "", null, CancellationToken.None);
-            lock (_requestLock)
-            {
-                _requestQueue.Enqueue(request);
-            }
-
-            WakeWorker();
-            if (!request.Completed.Wait(3000))
-            {
-                _logManager?.WriteInterfaceError(EN_EQP_MODULE.Melsec, "MELSEC_CONTROL", "[I/F][COMM_ERROR] mdClose", "MELSECNET close request did not complete within 3000 ms.");
-                return;
-            }
-
-            if (request.Error != null)
-            {
-                _logManager?.WriteInterfaceError(EN_EQP_MODULE.Melsec, "MELSEC_CONTROL", "[I/F][COMM_ERROR] mdClose", request.Error.Message);
-            }
+            FlushMelsecLogs();
         }
 
-        private void CloseMelsecNetChannelsCore()
+        private void CloseMelsecNetChannelCore(int deviceNo)
         {
-            KeyValuePair<int, int>[] paths;
+            (int Path, ST_INTERFACE_DATA Device, ST_MELSEC_NET_OPTION Option) channel;
             lock (_ioLock)
             {
-                paths = _melsecNetPaths.ToArray();
+                if (!_melsecNetPaths.Remove(deviceNo, out channel)) return;
             }
 
-            for (int index = 0; index < paths.Length; index++)
-            {
-                int deviceNo = paths[index].Key;
-                ST_INTERFACE_DATA? interfaceData = _interfaceManager.GetInterfaceData(EN_EQP_MODULE.Melsec, deviceNo);
-                if (interfaceData == null)
-                {
-                    continue;
-                }
-
-                ST_MELSEC_NET_OPTION option = ReadMelsecNetOption(interfaceData);
-                CloseMelsecNetChannelCore(deviceNo, interfaceData, option);
-            }
-        }
-
-        private void CloseMelsecNetChannelCore(int deviceNo, ST_INTERFACE_DATA interfaceData, ST_MELSEC_NET_OPTION option)
-        {
-            int path;
-            lock (_ioLock)
-            {
-                if (!_melsecNetPaths.TryGetValue(deviceNo, out path))
-                {
-                    return;
-                }
-
-                _melsecNetPaths.Remove(deviceNo);
-            }
-
+            var (path, interfaceData, option) = channel;
             ResetOpticConnection(deviceNo);
             int returnCode;
             try
@@ -1214,7 +1217,7 @@ namespace Drilling.Common.Interface
         {
             lock (_writeLock)
             {
-                if (command.CancelRequested)
+                if (!_acceptRequests || command.CancelRequested)
                 {
                     command.Result = EN_MELSEC_WRITE_RESULT.Cancelled;
                     return;
@@ -1287,20 +1290,25 @@ namespace Drilling.Common.Interface
             }
         }
 
+        // Called under _writeLock. An in-flight acknowledgement or retry must
+        // never change a cancelled request back to a pending or confirmed state.
+        private bool CanAdvanceWrite(CMelsecWriteCommand command)
+        {
+            if (_acceptRequests && !command.CancelRequested) return true;
+            CompleteCancelledWrite(command);
+            return false;
+        }
+
         private void ExecuteActiveWrite(CMelsecWriteCommand command)
         {
             try
             {
                 WriteCommandValue(command);
-                if (command.CancelRequested)
-                {
-                    CompleteCancelledWrite(command);
-                    return;
-                }
 
                 long minimumReadCycle = ReadCycleNo + 1;
                 lock (_writeLock)
                 {
+                    if (!CanAdvanceWrite(command)) return;
                     command.Result = EN_MELSEC_WRITE_RESULT.WriteSuccess;
                     command.MinimumReadCycle = minimumReadCycle;
                     command.AttemptStartedAt = DateTimeOffset.UtcNow;
@@ -1311,6 +1319,7 @@ namespace Drilling.Common.Interface
                 WriteHandshakeLog(command, "[I/F][WRITE_OK]", "PLC write response completed.");
                 lock (_writeLock)
                 {
+                    if (!CanAdvanceWrite(command)) return;
                     command.Result = EN_MELSEC_WRITE_RESULT.WaitReadback;
                     _process = EN_MELSEC_PROCESS.WaitReadback;
                 }
@@ -1360,6 +1369,7 @@ namespace Drilling.Common.Interface
                 {
                     lock (_writeLock)
                     {
+                        if (!CanAdvanceWrite(command)) return;
                         command.Result = EN_MELSEC_WRITE_RESULT.Confirmed;
                         command.ErrorMessage = "";
                     }
@@ -1397,6 +1407,7 @@ namespace Drilling.Common.Interface
         {
             lock (_writeLock)
             {
+                if (!CanAdvanceWrite(command)) return;
                 command.Result = EN_MELSEC_WRITE_RESULT.Writing;
                 _process = EN_MELSEC_PROCESS.Write;
             }
@@ -1411,6 +1422,7 @@ namespace Drilling.Common.Interface
 
             lock (_writeLock)
             {
+                if (!CanAdvanceWrite(command)) return;
                 command.Result = EN_MELSEC_WRITE_RESULT.Timeout;
                 command.ErrorMessage = "MELSEC readback timeout.";
             }
@@ -1433,7 +1445,7 @@ namespace Drilling.Common.Interface
         {
             lock (_writeLock)
             {
-                if (command.CurrentRetryCount >= command.RetryCount)
+                if (!_acceptRequests || command.CancelRequested || command.CurrentRetryCount >= command.RetryCount)
                 {
                     return false;
                 }
@@ -1465,6 +1477,7 @@ namespace Drilling.Common.Interface
         {
             lock (_writeLock)
             {
+                if (!CanAdvanceWrite(command)) return;
                 command.Result = EN_MELSEC_WRITE_RESULT.CommunicationError;
                 command.ErrorMessage = message;
                 _process = EN_MELSEC_PROCESS.CommunicationError;
@@ -1711,6 +1724,7 @@ namespace Drilling.Common.Interface
             CMelsecReadSnapshot snapshot;
             lock (_readStateLock)
             {
+                if (!_acceptRequests) return;
                 snapshot = new CMelsecReadSnapshot(_readCycleNo, DateTimeOffset.UtcNow, value);
                 _readSnapshots[key] = snapshot;
             }
@@ -1718,7 +1732,7 @@ namespace Drilling.Common.Interface
             // explicit readback without adding background polling targets.
             if (IsOnDemandValueId(key))
                 lock (_pollLock)
-                    if (_cachedValues.ContainsKey(key) && !_pollBlockById.ContainsKey(key))
+                    if (_acceptRequests && _cachedValues.ContainsKey(key) && !_pollBlockById.ContainsKey(key))
                         _cachedValues[key] = new(key, value, EN_MELSEC_CACHE_STATE.Valid, snapshot.ReadAt, snapshot.ReadCycleNo, "");
         }
 
@@ -1726,6 +1740,7 @@ namespace Drilling.Common.Interface
         {
             lock (_readStateLock)
             {
+                if (!_acceptRequests) return;
                 _readCycleNo++;
                 _lastSuccessfulReadAt = DateTimeOffset.UtcNow;
                 _lastReadReturnCode = 0;
@@ -1758,12 +1773,13 @@ namespace Drilling.Common.Interface
         {
             lock (_readStateLock)
             {
-                _communicationAvailable = true;
+                _communicationAvailable = _acceptRequests;
             }
         }
 
         private ushort[] ReadWords(ST_MELSEC_MAP_DATA data, ST_MELSEC_ADDRESS address, int wordCount, CancellationToken cancellationToken, bool suppressLog = false, string logSource = "DIRECT", bool monitorOnly = false)
         {
+            ThrowIfStopping();
             if (wordCount <= 0 || wordCount > ushort.MaxValue)
             {
                 throw new InvalidOperationException($"MELSEC word count is invalid: {FormatMap(data)}, Count={wordCount}");
@@ -1804,7 +1820,9 @@ namespace Drilling.Common.Interface
                 var nativeStarted = Stopwatch.GetTimestamp();
                 try
                 {
+                    ThrowIfStopping();
                     returnCode = _melsecNetApi.ReceiveEx(path, option.NetworkNo, option.StationNo, address.DeviceType, address.Number, ref actualSize, receiveData);
+                    ThrowIfStopping();
                 }
                 finally
                 {
@@ -1880,6 +1898,7 @@ namespace Drilling.Common.Interface
 
         private void WriteWords(ST_MELSEC_MAP_DATA data, ST_MELSEC_ADDRESS address, IReadOnlyList<ushort> words, CancellationToken cancellationToken, string logSource = "DIRECT")
         {
+            ThrowIfStopping();
             if (words.Count <= 0 || words.Count > ushort.MaxValue)
             {
                 throw new InvalidOperationException($"MELSEC word count is invalid: {FormatMap(data)}, Count={words.Count}");
@@ -1922,7 +1941,9 @@ namespace Drilling.Common.Interface
                 var nativeStarted = Stopwatch.GetTimestamp();
                 try
                 {
+                    ThrowIfStopping();
                     returnCode = _melsecNetApi.SendEx(path, option.NetworkNo, option.StationNo, address.DeviceType, address.Number, ref actualSize, sendData);
+                    ThrowIfStopping();
                 }
                 finally
                 {
@@ -1994,9 +2015,9 @@ namespace Drilling.Common.Interface
         {
             lock (_ioLock)
             {
-                if (_melsecNetPaths.TryGetValue(deviceNo, out int path))
+                if (_melsecNetPaths.TryGetValue(deviceNo, out var channel))
                 {
-                    return path;
+                    return channel.Path;
                 }
             }
 
@@ -2550,12 +2571,7 @@ namespace Drilling.Common.Interface
 
         private void CloseDeviceCore(int deviceNo)
         {
-            var data = _interfaceManager.GetInterfaceData(EN_EQP_MODULE.Melsec, deviceNo);
-            bool hasPath;
-            lock (_ioLock)
-                hasPath = _melsecNetPaths.ContainsKey(deviceNo);
-            if (hasPath && data is not null)
-                CloseMelsecNetChannelCore(deviceNo, data, ReadMelsecNetOption(data));
+            CloseMelsecNetChannelCore(deviceNo);
             lock (_pollLock)
             {
                 _pollDeviceBackoff.Remove(deviceNo);
@@ -2793,7 +2809,7 @@ namespace Drilling.Common.Interface
                 {
                     // @보호 [MELSEC] 단발 재조회 실패 - 이전 값은 무효화하고 그 사이 들어온 새 수신값은 보존한다.
                     lock (_pollLock)
-                        if (_cachedValues.TryGetValue(key, out var current) && ReferenceEquals(current, before))
+                        if (_acceptRequests && _cachedValues.TryGetValue(key, out var current) && ReferenceEquals(current, before))
                             _cachedValues[key] = current with { Value = null, State = EN_MELSEC_CACHE_STATE.Error, ErrorMessage = ex.Message };
                     throw;
                 }
@@ -3109,6 +3125,7 @@ namespace Drilling.Common.Interface
         {
             lock (_pollLock)
             {
+                ThrowIfStopping();
                 _pollDeviceBackoff.Remove(deviceNo);
                 foreach (var block in _pollBlocks.Where(block => block.DeviceNo == deviceNo))
                 {
@@ -3129,6 +3146,8 @@ namespace Drilling.Common.Interface
                     SetBlockState(block, state, message);
                     block.NotifyWaiters();
                 }
+                foreach (var id in _cachedValues.Keys.Where(IsOnDemandValueId).ToArray())
+                    _cachedValues[id] = _cachedValues[id] with { Value = null, State = state, ErrorMessage = message };
             }
         }
 
@@ -3136,6 +3155,7 @@ namespace Drilling.Common.Interface
         {
             lock (_pollLock)
             {
+                ThrowIfStopping();
                 foreach (var block in _pollBlocks.Where(block => block.DeviceNo == deviceNo && block.Address.Device == address.Device && (long)block.Start < (long)address.Number + count && block.End >= address.Number))
                 {
                     // Read batching is not write ownership. Invalidate only actual overlapping

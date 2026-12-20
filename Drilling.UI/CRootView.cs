@@ -289,6 +289,34 @@ namespace Drilling.UI
 
         public void StopAutomationStatusAcquisition()
         {
+            try
+            {
+                StopDisplayAndManualRequests();
+            }
+            finally
+            {
+                try
+                {
+                    // Stage의 기존 5초 중지/출력 해제 기회를 보장한 후 감시 종료를 기다린다.
+                    _manager.StopBackgroundMonitoring().WaitAsync(TimeSpan.FromSeconds(6)).GetAwaiter().GetResult();
+                }
+                catch (Exception error)
+                {
+                    CProgramOpenLog.Write("EXIT_MONITOR_STOP_FAILED", error);
+                }
+                finally
+                {
+                    // W8111 OFF와 Stage 출력 정리 시도 후에만 통신을 닫는다.
+                    var plc = _interfaceManager.Melsec;
+                    plc.Dispose();
+                    if (plc.IsRunning)
+                        CProgramOpenLog.Write("MELSEC_EXIT_PENDING", "Driver call still pending. Channel close deferred to MELSEC_CONTROL.");
+                }
+            }
+        }
+
+        private void StopDisplayAndManualRequests()
+        {
             lock (_screenBuildSync)
             {
                 _screenBuildCts.Cancel();
@@ -304,7 +332,6 @@ namespace Drilling.UI
             _stageSimulationDialog?.Close();
             _alarmPopup?.Close();
             _alarmManager.CurrentChanged -= OnCurrentAlarmsChanged;
-            _manager.StopBackgroundMonitoring().GetAwaiter().GetResult();
         }
 
         public ObservableCollection<CMenuItem> Menus { get; }

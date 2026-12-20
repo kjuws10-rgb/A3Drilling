@@ -13,6 +13,7 @@ public class CtrlThread
     private EN_CTRL_THREAD_STATE _state = EN_CTRL_THREAD_STATE.Stopped;
     private Exception? _lastError;
     private bool _disposed;
+    private bool _disposeOnStop;
     public bool IsRunning
     {
         get
@@ -125,46 +126,42 @@ public class CtrlThread
         }
     }
 
-    public void Stop()
+    public void Stop() => StopCore(3000, dispose: false);
+
+    // Final shutdown can bound the caller's wait. Only the exiting thread may
+    // release its wait handles while a device call is still outstanding.
+    protected bool StopAndDispose(int timeoutMs) => StopCore(timeoutMs, dispose: true);
+
+    private bool StopCore(int timeoutMs, bool dispose)
     {
         Thread? target;
-        bool isCurrentThread;
         lock (_sync)
         {
+            if (_disposed && _disposeOnStop) return true;
             ThrowIfDisposed();
+            _disposeOnStop |= dispose;
             _stopRequested = true;
-            _state = EN_CTRL_THREAD_STATE.Stopping;
             _pauseEvent.Set();
             _wakeEvent.Set();
             target = _thread;
-            isCurrentThread = target == Thread.CurrentThread;
-        }
-
-        if (target is null)
-        {
-            lock (_sync)
+            if (target is null)
             {
-                if (_thread is null)
-                {
-                    _state = EN_CTRL_THREAD_STATE.Stopped;
-                }
+                _state = EN_CTRL_THREAD_STATE.Stopped;
+                if (_disposeOnStop) Dispose();
+                return true;
             }
-
-            return;
+            _state = EN_CTRL_THREAD_STATE.Stopping;
         }
 
-        if (isCurrentThread)
-        {
-            return;
-        }
-
-        var stopped = target.Join(3000);
+        if (target == Thread.CurrentThread) return false;
+        var stopped = target.Join(timeoutMs);
+        if (dispose) return stopped;
         Exception? stopError = null;
         lock (_sync)
         {
             if (!ReferenceEquals(_thread, target))
             {
-                return;
+                return true;
             }
 
             if (stopped || !target.IsAlive)
@@ -185,6 +182,7 @@ public class CtrlThread
         {
             throw stopError;
         }
+        return true;
     }
 
     public void Dispose()
@@ -239,6 +237,9 @@ public class CtrlThread
         }
     }
 
+    // Runs on the device owner thread, including when stopped while paused.
+    protected virtual void OnThreadExiting() { }
+
     private void ThreadProcess()
     {
         try
@@ -285,14 +286,20 @@ public class CtrlThread
         }
         finally
         {
+            try { OnThreadExiting(); }
+            catch (Exception error)
+            {
+                lock (_sync) _lastError = error;
+                Debug.WriteLine("Thread cleanup failed: " + _threadName + " / " + error);
+            }
             lock (_sync)
             {
                 if (_thread == Thread.CurrentThread)
                 {
                     _thread = null;
+                    _state = EN_CTRL_THREAD_STATE.Stopped;
+                    if (_disposeOnStop) Dispose();
                 }
-
-                _state = EN_CTRL_THREAD_STATE.Stopped;
             }
         }
     }

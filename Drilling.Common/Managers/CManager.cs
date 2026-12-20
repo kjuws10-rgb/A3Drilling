@@ -274,7 +274,8 @@ public sealed class CManager
 
     public async Task StopBackgroundMonitoring()
     {
-        await _stationManager.StageRequests.StopAsync().ConfigureAwait(false);
+        if (!await _stationManager.StageRequests.StopAsync().ConfigureAwait(false))
+            CProgramOpenLog.Write("STAGE_STOP_INCOMPLETE", "Stage stop or output cleanup not confirmed.");
         await _stationManager.StopZeroLinePrewaitMonitoring().ConfigureAwait(false);
         await _stationManager.StopProtectWindowCompletionMonitoring().ConfigureAwait(false);
         await _alarmManager.StopMonitoringAsync().ConfigureAwait(false);
