@@ -1036,12 +1036,19 @@
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(fileNameOrPath);
             var trimmed = fileNameOrPath.Trim();
-            var path = Path.IsPathRooted(trimmed) ? trimmed
-                : Path.Combine(trimmed.Equals(Path.GetFileName(trimmed), StringComparison.OrdinalIgnoreCase)
-                    ? GetLocalScriptDirectory(cancellationToken) : _projectRoot, trimmed);
-            var full = Path.GetFullPath(path);
-            CMofScriptPath.RequireRunnable(full);
-            return full;
+            if (Path.IsPathRooted(trimmed))
+            {
+                return Path.GetFullPath(trimmed);
+            }
+
+            var fileNameOnly = Path.GetFileName(trimmed);
+            if (trimmed.Equals(fileNameOnly, StringComparison.OrdinalIgnoreCase))
+            {
+                var scriptDirectory = GetLocalScriptDirectory(cancellationToken);
+                return Path.GetFullPath(Path.Combine(scriptDirectory, trimmed));
+            }
+
+            return Path.GetFullPath(Path.Combine(_projectRoot, trimmed));
         }
 
         private string GetLocalScriptDirectory(CancellationToken cancellationToken)

@@ -1,5 +1,4 @@
 ﻿using System.Globalization;
-using Drilling.Common.Managers;
 using System.Threading;
 using System.Windows;
 using System.Windows.Media;
@@ -63,13 +62,12 @@ internal static class CCellPreviewDrawing
     {
         if (!double.IsFinite(glassWidth) || !double.IsFinite(glassHeight) || glassWidth <= 0 || glassHeight <= 0) return [];
         // Never use legacy recipe DK Y fields or invent evenly spaced DK rows.
-        return CDistortionIndex.GateToRear.SelectMany(index =>
+        return Enumerable.Range(0, 3).SelectMany(index =>
         {
             var stageY = readValue(Drilling.Common.Correction.CAlignKeyGeometry.StagePositionKey(index));
             if (stageY is not { } position || !double.IsFinite(position)) return Array.Empty<ST_DISTORTION_KEY_PREVIEW>();
             var y = Drilling.Common.Correction.CAlignKeyGeometry.DesignY(glassHeight, akMarginY, position);
-            var left = CDistortionIndex.FirstKey(index);
-            return new[] { new ST_DISTORTION_KEY_PREVIEW(left, akMarginX, y), new ST_DISTORTION_KEY_PREVIEW(left + 1, glassWidth - akMarginX, y) };
+            return new[] { new ST_DISTORTION_KEY_PREVIEW(index * 2 + 1, akMarginX, y), new ST_DISTORTION_KEY_PREVIEW(index * 2 + 2, glassWidth - akMarginX, y) };
         }).ToArray();
     }
 

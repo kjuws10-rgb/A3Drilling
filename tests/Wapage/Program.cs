@@ -6,7 +6,7 @@ using Drilling.Common.Managers;
 using Drilling.File.JHMI;
 using Selection = Drilling.Common.Managers.ST_WAPAGE_SELECTION;
 
-// dotnet run --project tests/Wapage [-- <Config directory with 12.20.12 defaults>]
+// dotnet run --project tests/Wapage [-- <Config directory with 12.20.10 defaults>]
 // All writes go to the dictionary below or a newly created temporary directory.
 static void Check(bool ok, string scenario)
 {
@@ -28,7 +28,6 @@ try
     var rows = file.LoadAll().Where(r => r.Use).ToDictionary(r => r.Id);
     var path = Path.Combine(temp.FullName, "JHMI_MELSEC_MAP.csv");
     var lines = File.ReadAllLines(path);
-    DistortionSettingsTests.Map(temp.CreateSubdirectory("distortion-map"), lines);
     var added = ids.Concat(["OPTIC_ALIVE", "OPTIC_EQ_RUN_ABLE"]).ToArray();
     foreach (var id in added)
     {
@@ -48,7 +47,6 @@ try
     Check(!file.LoadAll().Any(r => r.Id == ids[1]), "Respect reserved second word");
     if (args.Length == 1)
     {
-        await DistortionSettingsTests.Recipe(temp.CreateSubdirectory("distortion-recipe"), args[0]);
         foreach (var name in new[] { "JHMI_MELSEC_MAP.csv", "JHMI_SETTING.csv", "Setting/Setting.csv" })
         {
             var target = Path.Combine(temp.FullName, name);
@@ -67,7 +65,6 @@ try
         File.WriteAllText(Path.Combine(temp.FullName, "Setting/Setting.csv"), "TAB,NAME,VALUE\nOPTION,UNRELATED,keep\n");
     }
     var setting = new CSettingFile(temp.FullName);
-    DistortionSettingsTests.Run(temp.CreateSubdirectory("distortion-settings"));
     var manager = new CSettingManager(setting, null!, null!);
     var options = setting.Load(EN_SETTING_TAB.Option);
     var points = CAlignWapageService.Points;
@@ -155,7 +152,7 @@ try
     await Reject(() => { using var other = CAlignWapageService.Enter(); return Task.CompletedTask; }, "Concurrent editor");
     var prepare = typeof(CAlignWapageService).GetMethod("PrepareDistortion", BindingFlags.Instance | BindingFlags.NonPublic)!;
     Task Auto(Selection selection, IReadOnlyDictionary<string, double> ranges) =>
-        (Task)prepare.Invoke(io, [selection, ranges, new[] { 3, 2 }, new[] { 930d, 730d, 530d }, CancellationToken.None])!;
+        (Task)prepare.Invoke(io, [selection, ranges, new[] { 0, 2 }, new[] { 930d, 730d, 530d }, CancellationToken.None])!;
     const string resolution = CSettingManager.AlignCameraResolutionKey;
     const decimal mmPerPixel = 0.00345m;
     var mm = new Dictionary<string, decimal> { [resolution] = mmPerPixel };
@@ -199,11 +196,7 @@ try
             Math.Abs(ranges[p.RangeId] - (double)(mm[p.ToleranceKey] / mmPerPixel)) < 1e-10), "Selected axis mm → pixels");
         await Auto(selection, ranges);
         Check(writes.First() == (global, 0) && (!enabled || writes.Last() == (global, 10000)), "Global enable order");
-        Check(memory["PROCESS_DISTORTION_COUNT"] == 20000 &&
-            memory["PROCESS_DISTORTION_INDEX_3"] == 10000 && memory["PROCESS_DISTORTION_INDEX_3_POSITION"] == 9300000 &&
-            memory["PROCESS_DISTORTION_INDEX_2"] == 10000 && memory["PROCESS_DISTORTION_INDEX_2_POSITION"] == 7300000 &&
-            memory["PROCESS_DISTORTION_INDEX_1"] == 0 && memory["PROCESS_DISTORTION_INDEX_1_POSITION"] == 5300000,
-            "AUTO Distortion 3+2, disabled 1, independent of Wapage");
+        Check(memory["PROCESS_DISTORTION_COUNT"] == 20000, "Independent Distortion");
         for (int index = 0; index < 5; index++)
         {
             bool on = enabled && (index == 0 || (mask & (1 << (index - 1))) != 0);
@@ -242,8 +235,8 @@ try
     }
 
     writes.Clear();
-    var dk = rows["PROCESS_DISTORTION_INDEX_2_POSITION"];
-    Task PublishDk() => io.PublishDistortion([3, 1], [930, 730, 530]);
+    var dk = rows["PROCESS_DISTORTION_INDEX_1_POSITION"];
+    Task PublishDk() => io.PublishDistortion([0, 2], [930, 730, 530]);
     foreach (var invalid in new[] { dk with { Length = 1 }, dk with { Address = "W80CE" },
         dk with { WriteScale = 1 }, dk with { ReadScale = 1 }, dk with { Use = false },
         dk with { Direction = EN_MELSEC_DIRECTION.In } })
@@ -252,14 +245,13 @@ try
         await Reject(PublishDk, "Distortion map validation");
     }
     rows.Remove(dk.Id);
-    await Reject(PublishDk, "Missing Index 2 Y");
+    await Reject(PublishDk, "Missing DK1 Y");
     rows[dk.Id] = dk;
     rows.Add("OVERLAP", dk with { Id = "OVERLAP", Address = "W80CB" });
-    await Reject(PublishDk, "Index 2 Y second word collision");
+    await Reject(PublishDk, "DK1 Y second word collision");
     rows.Remove("OVERLAP");
-    await Reject(() => io.PublishDistortion([1, 1], [930, 730, 530]), "Duplicate Index 1");
-    await Reject(() => io.PublishDistortion([0], [930, 730, 530]), "Legacy Index 0");
-    await Reject(() => io.PublishDistortion([4], [930, 730, 530]), "Invalid Index 4");
+    await Reject(() => io.PublishDistortion([1, 1], [930, 730, 530]), "Duplicate DK1");
+    await Reject(() => io.PublishDistortion([3], [930, 730, 530]), "Invalid DK3");
     await Reject(() => io.PublishDistortion([2], [930, 730, 214749]), "Last Y overflow");
     await Reject(() => io.PublishDistortion([2], [930, 730, 530], new CancellationToken(true)), "Cancelled DK");
     connected = false;

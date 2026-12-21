@@ -2437,15 +2437,15 @@
                 Preview.Update(frame.Recipe with { SavedDistortion = isSaved ? frame : null }, frame.StageYPositions, frame.AlignKeyMargins);
                 if (!isSaved)
                 {
-                    foreach (var selection in Preview.DkSelections)
-                        selection.IsSelected = frame.Groups.Contains(selection.Index);
+                    for (var index = 0; index < Preview.DkSelections.Count; index++)
+                        Preview.DkSelections[index].IsSelected = frame.Groups.Contains(index);
                     if (frame.LoadedAt is { } at)
                         Preview.ApplyLastLoad(frame.Recipe.Id, frame.LastLoads, at, Preview.LoadParameterKeys, frame.IsSimulation);
                 }
                 var source = !isSaved ? "실시간" : frame.IsLegacy ? "구버전 저장본" : "저장본";
                 var glass = string.IsNullOrWhiteSpace(frame.GlassId) ? "-" : frame.GlassId;
                 Header = $"{source}{(frame.IsSimulation ? " · SIM" : "")}    |    Recipe : {frame.Recipe.Name}    |    Glass ID : {glass}";
-                Status = $"Index {(frame.Groups.Count == 0 ? "AK Only" : string.Join(" → ", Preview.DkSelections.Where(s => s.IsSelected).Select(s => s.Index)))}    |    Last Load : {frame.LoadedAt?.ToString("yyMMdd-HH:mm:ss", CultureInfo.InvariantCulture) ?? "측정값 취득 대기"}    |    오차 : Base−Load (mm)";
+                Status = $"Group : {(frame.Groups.Count == 0 ? "AK Only" : string.Join(", ", frame.Groups))}    |    Last Load : {frame.LoadedAt?.ToString("yyMMdd-HH:mm:ss", CultureInfo.InvariantCulture) ?? "측정값 취득 대기"}    |    오차 : Base−Load (mm)";
             }
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
         }
@@ -2949,13 +2949,12 @@
         public bool FollowUpEnabled { get; private set; }
         private int _distortionGroupMask;
         private string[] _distortionPositions = ["-", "-", "-"];
-        public IReadOnlyList<CMainDistortionGroupChoice> DistortionGroupChoices => CDistortionIndex.GateToRear
-            .Select(index => new CMainDistortionGroupChoice(index, (_distortionGroupMask & CDistortionIndex.Bit(index)) != 0,
-                _distortionPositions[CDistortionIndex.Slot(index)])).ToArray();
+        public IReadOnlyList<CMainDistortionGroupChoice> DistortionGroupChoices => Enumerable.Range(0, 3)
+            .Select(index => new CMainDistortionGroupChoice(index, (_distortionGroupMask & (1 << index)) != 0, _distortionPositions[index])).ToArray();
         public IReadOnlyList<int> CaptureDistortionGroups()
         {
             var mask = _settings is null ? Volatile.Read(ref _distortionGroupMask) : CRunOptionSettings.Read(_settings).DistortionGroupMask;
-            return CDistortionIndex.GateToRear.Where(index => (mask & CDistortionIndex.Bit(index)) != 0).ToArray();
+            return Enumerable.Range(0, 3).Where(index => (mask & (1 << index)) != 0).ToArray();
         }
         public int ReviewLineCount { get; private set; } = 1;
         public string ReviewMethod { get; private set; } = "IOF";
@@ -2994,7 +2993,7 @@
         public Visibility DistortionTransferVisibility => _sendingDistortion || _distortionWarning is not null
             ? Visibility.Visible : Visibility.Collapsed;
         public string DistortionTransferHint => _sendingDistortion ? "MELSEC 기록값 확인 중"
-            : $"{_distortionWarning}\nIndex 선택을 바꾸지 않고 저장된 설정을 다시 전송합니다.";
+            : $"{_distortionWarning}\n그룹 선택을 바꾸지 않고 저장된 설정을 다시 전송합니다.";
         public CButtonCommand SelectReviewLineCommand { get; }
         public CButtonCommand SelectReviewMethodCommand { get; }
         public CButtonCommand SelectReviewRetryCommand { get; }
@@ -3021,7 +3020,7 @@
             });
             ToggleDistortionGroupCommand = new(async value =>
             {
-                if (TryNumber(value, out var index) && CDistortionIndex.GateToRear.Contains(index))
+                if (TryNumber(value, out var index) && index is >= 0 and <= 2)
                     await TransferDistortion(index);
             }, _ => !_sendingDistortion);
             RetryDistortionCommand = new(async _ => await TransferDistortion(null),
@@ -3061,9 +3060,9 @@
                 return;
             var value = CRunOptionSettings.Read(_settings);
             var motor = _settings.LoadSection(EN_SETTING_TAB.Motor);
-            var positions = CDistortionIndex.GateToRear.Select(index =>
+            var positions = Enumerable.Range(0, 3).Select(index =>
             {
-                var raw = motor.FirstOrDefault(item => item.Key.Equals(CAlignKeyGeometry.StagePositionKey(index), StringComparison.OrdinalIgnoreCase))?.Value;
+                var raw = motor.FirstOrDefault(item => item.Key.Equals($"DK{index}_STAGE_Y_POSITION", StringComparison.OrdinalIgnoreCase))?.Value;
                 return double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var position) && double.IsFinite(position)
                     ? position.ToString("0.####", CultureInfo.InvariantCulture) + " mm" : "-";
             }).ToArray();
@@ -3087,7 +3086,7 @@
             if (_sendingDistortion) return;
             if (_settings is null)
             {
-                if (toggleIndex is int index) _distortionGroupMask ^= CDistortionIndex.Bit(index);
+                if (toggleIndex is int index) _distortionGroupMask ^= 1 << index;
                 Refresh();
                 return;
             }
@@ -3096,13 +3095,14 @@
             NotifyDistortionTransfer();
             try
             {
-                if (toggleIndex is int index)
+                if (toggleIndex is int group)
                 {
-                    var key = CDistortionIndex.UseKey(index);
+                    var key = group switch { 0 => CRunOptionSettings.DistortionGroup0,
+                        1 => CRunOptionSettings.DistortionGroup1, _ => CRunOptionSettings.DistortionGroup2 };
                     var saved = _settings.LoadSection(EN_SETTING_TAB.Option);
                     var target = saved.FirstOrDefault(p => p.Use && p.Key.Equals(key, StringComparison.OrdinalIgnoreCase))
                         ?? throw new InvalidDataException($"{key} 설정을 찾을 수 없습니다.");
-                    var enabled = CRunOptionSettings.Read(saved).DistortionGroups.Contains(index);
+                    var enabled = CRunOptionSettings.Read(saved).DistortionGroups.Contains(group);
                     _distortionWarning = await _settings.SaveAlignOptions(EN_SETTING_TAB.Option,
                         [target with { Value = enabled ? "0" : "1" }], publishWapage: false, publishDistortion: true);
                 }
@@ -3111,7 +3111,7 @@
                     _distortionWarning = await _settings.RetryDistortion();
                 }
                 ReloadFromSettings();
-                _reportError?.Invoke(_distortionWarning ?? "Distortion Index와 Stage Y 위치의 MELSEC 반영을 확인했습니다.");
+                _reportError?.Invoke(_distortionWarning ?? "Distortion 그룹과 Stage Y 위치의 MELSEC 반영을 확인했습니다.");
             }
             catch (Exception error)
             {
@@ -3210,8 +3210,8 @@
 
     public sealed record CMainDistortionGroupChoice(int Index, bool IsSelected, string Position)
     {
-        public string Label => $"Index {Index}";
-        public string PositionText => $"Stage Y   {Position}";
+        public string Label => $"Group {Index}";
+        public string PositionText => $"Stage Y : {Position}";
         public Brush Background => IsSelected ? Brushes.SteelBlue : Brushes.AliceBlue;
         public Brush Foreground => IsSelected ? Brushes.White : Brushes.Black;
     }

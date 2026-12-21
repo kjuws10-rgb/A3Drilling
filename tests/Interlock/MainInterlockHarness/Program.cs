@@ -11,8 +11,6 @@ static class Program
         {
             MofAuxTests.Run(configPath);
             MofAuxReplayTests.Run();
-            MofTrackingTests.Run();
-            await ScriptReviewTests.Run();
             return;
         }
         if (args is ["--buffered-run"])
@@ -32,11 +30,6 @@ static class Program
         if (args is ["--distortion-save"])
         {
             await DistortionSaveTests.Run();
-            return;
-        }
-        if (args is ["--keypad"])
-        {
-            KeypadTests.Run();
             return;
         }
         var items = Enumerable.Range(1, 8).SelectMany(head => new[]

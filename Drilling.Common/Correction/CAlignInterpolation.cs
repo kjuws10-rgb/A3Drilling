@@ -180,15 +180,15 @@
         public static bool Exceeds(ST_ALIGN_SHOT_OFFSET shot, double tolerance) => Math.Abs(shot.X) > tolerance || Math.Abs(shot.Y) > tolerance;
         public static ST_ALIGN_OFFSET_TOLERANCE_CHECK Check(double tolerance, IReadOnlyList<ST_ALIGN_SHOT_OFFSET> offsets) => new(tolerance, offsets.Count, offsets.Where(shot => Exceeds(shot, tolerance)).ToArray());
     }
-    // Stage Y=0 when imaging AK2/AK4. Gate to Rear visits Index 3,2,1. Positive Stage Y visits 1,2,3, then AK1/AK3.
+    // Stage Y=0 when imaging AK2/AK4. Positive Stage motion visits Group2,1,0, then AK1/AK3.
     // Design Y increases downwards, so Stage displacement is subtracted from the lower AK row.
     public static class CAlignKeyGeometry
     {
-        public static string StagePositionKey(int index) => CDistortionIndex.MotorKey(index);
+        public static string StagePositionKey(int group) => group is >= 0 and <= 2 ? $"DK{group}_STAGE_Y_POSITION" : throw new ArgumentOutOfRangeException(nameof(group));
         public static double DesignY(double height, double marginY, double stageY) => height - Math.Clamp(marginY, 0, height / 2) - stageY;
-        public static double[] ReadStagePositions(IReadOnlyList<ST_SYSTEM_PARAMETER> settings) => CDistortionIndex.GateToRear.Select(index =>
+        public static double[] ReadStagePositions(IReadOnlyList<ST_SYSTEM_PARAMETER> settings) => Enumerable.Range(0, 3).Select(group =>
         {
-            var key = StagePositionKey(index);
+            var key = StagePositionKey(group);
             var text = settings.FirstOrDefault(p => p.Key.Equals(key, StringComparison.OrdinalIgnoreCase))?.Value;
             return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value)
                 ? value : throw new InvalidOperationException($"Setting > Motor > ALIGN의 {key}에 유효한 mm 값이 필요합니다.");
@@ -204,15 +204,14 @@
             var width = Read("GLASS_SIZE_X"); var height = Read("GLASS_SIZE_Y");
             if (width <= 0 || height <= 0) throw new InvalidOperationException("Glass Size는 0보다 커야 합니다.");
             if (stageY.Count != 3 || stageY.Any(v => !double.IsFinite(v)))
-                throw new InvalidOperationException("Setting > Motor > ALIGN의 Index 3/2/1 Stage Y Position을 확인하세요.");
+                throw new InvalidOperationException("Setting > Motor > ALIGN의 DK0/1/2 Stage Y Position을 확인하세요.");
             var mx = Math.Clamp(alignKeyMargins.X, 0, width / 2);
             var my = Math.Clamp(alignKeyMargins.Y, 0, height / 2);
             return new[] { new ST_ALIGN_INTERPOLATION_KEY("AK1", mx, my), new("AK2", mx, height - my), new("AK3", width - mx, my), new("AK4", width - mx, height - my) }
-                .Concat(CDistortionIndex.GateToRear.SelectMany(index =>
+                .Concat(Enumerable.Range(0, 3).SelectMany(group => new[]
                 {
-                    var first = CDistortionIndex.FirstKey(index);
-                    var y = DesignY(height, my, stageY[CDistortionIndex.Slot(index)]);
-                    return new[] { new ST_ALIGN_INTERPOLATION_KEY($"DK{first}", mx, y), new($"DK{first + 1}", width - mx, y) };
+                    new ST_ALIGN_INTERPOLATION_KEY($"DK{group * 2 + 1}", mx, DesignY(height, my, stageY[group])),
+                    new ST_ALIGN_INTERPOLATION_KEY($"DK{group * 2 + 2}", width - mx, DesignY(height, my, stageY[group]))
                 })).ToArray();
         }
     }
@@ -267,18 +266,11 @@
             if (parts[1].StartsWith("AK", StringComparison.Ordinal) && number is >= 1 and <= 4)
                 return $"DISTORTION_POS0_CAM{number}{parts[2]}";
             if (parts[1].StartsWith("DK", StringComparison.Ordinal) && number is >= 1 and <= 6)
-            {
-                var index = CDistortionIndex.FromSlot((number - 1) / 2);
-                return $"DISTORTION_POS{CDistortionIndex.ResultPosition(index)}_CAM{(number % 2 == 1 ? 2 : 4)}{parts[2]}";
-            }
+                return $"DISTORTION_POS{(number - 1) / 2 + 1}_CAM{(number % 2 == 1 ? 2 : 4)}{parts[2]}";
             throw new InvalidOperationException($"알 수 없는 Align LastLoad 항목: {parameterKey}");
         }
         private static string[] Names(IReadOnlyCollection<int> groups) => Enumerable.Range(1, 4).Select(n => $"AK{n}")
-            .Concat(CDistortionIndex.GateToRear.Where(groups.Contains).SelectMany(index =>
-            {
-                var first = CDistortionIndex.FirstKey(index);
-                return new[] { $"DK{first}", $"DK{first + 1}" };
-            })).ToArray();
+            .Concat(groups.Order().SelectMany(group => new[] { $"DK{group * 2 + 1}", $"DK{group * 2 + 2}" })).ToArray();
         private static string[] ParameterKeys(IReadOnlyCollection<int> groups) => Names(groups).SelectMany(name => new[] { $"ALIGNBASE_{name}_X", $"ALIGNBASE_{name}_Y" }).ToArray();
         private static double Read(IReadOnlyDictionary<string, string> values, string key)
         {
@@ -315,7 +307,7 @@
             var rp = _recipe.Parameters.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
             foreach (var key in ParameterKeys(_groups)) _ = Read(rp, key);
             // Keep the viewer frame small: shot offsets/history are unrelated to key measurement display.
-            var displayKeys = ParameterKeys(CDistortionIndex.GateToRear).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var displayKeys = ParameterKeys([0, 1, 2]).ToHashSet(StringComparer.OrdinalIgnoreCase);
             displayKeys.UnionWith(new[] { "GLASS_SIZE_X", "GLASS_SIZE_Y" });
             var frozenRecipe = _recipe with { Parameters = Array.AsReadOnly(_recipe.Parameters.Where(p => displayKeys.Contains(p.Key)).ToArray()), History = [] };
             Volatile.Write(ref _snapshot, new(Guid.NewGuid(), frozenRecipe, GlassId, Array.AsReadOnly(_groups.ToArray()),
@@ -332,7 +324,7 @@
                 ? $"CAM={cameras}; Range(pixel) " + string.Join(", ", CAlignWapageService.SelectedPoints(selection)
                     .Select(p => $"{p.Axis}{p.Camera}={ranges[p.RangeId]:0.####}"))
                 : "OFF";
-            Log($"측정 조건 동결 · Recipe={_recipe.Name}; Index(Gate→Rear)={(_groups.Length == 0 ? "AK Only" : string.Join("→", _groups))}; Count={_groups.Length}; Wapage={wapage}; " + string.Join(",", _stageYPositions.Select((position, slot) => $"Index {CDistortionIndex.FromSlot(slot)}={position:0.####} mm")));
+            Log($"측정 조건 동결 · Recipe={_recipe.Name}; Groups={string.Join(",", _groups)}; Count={_groups.Length}; Wapage={wapage}; " + string.Join(",", _stageYPositions.Select((position, index) => $"DK{index}={position:0.####} mm")));
             Log($"측정 조건 준비 완료 · {watch.ElapsedMilliseconds} ms · MELSEC 전송 시작");
             watch.Restart();
             await _io.PrepareDistortion(selection, ranges, _groups, _stageYPositions, token).ConfigureAwait(false);
@@ -554,26 +546,22 @@
         // in the measurement, but is not a DK group. Positions are signed Stage Y in mm.
         private (string Id, double Value)[] DistortionValues(IReadOnlyCollection<int> groups, IReadOnlyList<double> positions)
         {
-            if (groups.Any(index => index is < 1 or > 3) || groups.Distinct().Count() != groups.Count || positions.Count != 3)
-                throw new InvalidOperationException("Distortion Index 3·2·1과 Gate→Rear 순서의 Stage Y 위치 3개를 확인하세요.");
+            if (groups.Any(index => index is < 0 or > 2) || groups.Distinct().Count() != groups.Count || positions.Count != 3)
+                throw new InvalidOperationException("Distortion Group 0~2와 Stage Y 위치 3개를 확인하세요.");
 
             var values = new (string Id, double Value)[7];
             values[0] = ("PROCESS_DISTORTION_COUNT", groups.Count);
-            foreach (var index in CDistortionIndex.GateToRear)
+            for (var index = 0; index < 3; index++)
             {
-                var slot = CDistortionIndex.Slot(index);
-                values[1 + slot] = (CDistortionIndex.EnableId(index), groups.Contains(index) ? 1 : 0);
-                values[4 + slot] = (CDistortionIndex.PositionId(index), positions[slot]);
+                values[1 + index] = ($"PROCESS_DISTORTION_INDEX_{index}", groups.Contains(index) ? 1 : 0);
+                values[4 + index] = ($"PROCESS_DISTORTION_INDEX_{index}_POSITION", positions[index]);
             }
 
             var map = Validate(values.Select(item => item.Id).ToArray(), true);
             for (var i = 0; i < values.Length; i++)
             {
                 var row = map[values[i].Id];
-                var expected = i == 0 ? 0x80C0 : i <= 3
-                    ? CDistortionIndex.EnableAddress(CDistortionIndex.FromSlot(i - 1))
-                    : CDistortionIndex.PositionAddress(CDistortionIndex.FromSlot(i - 4));
-                var address = $"W{expected:X}";
+                var address = $"W{0x80C0 + i * 2:X}";
                 if (row.DeviceNo != 0 || !row.Address.Equals(address, StringComparison.OrdinalIgnoreCase) ||
                     row.Length != 2 || row.ReadScale != 0.0001 || row.WriteScale != 10000)
                     throw new InvalidOperationException($"{row.Id} 매핑을 확인하세요. MELSEC 0 / {address} / 2 Word / Read 0.0001 / Write 10000");

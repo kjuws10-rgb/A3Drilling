@@ -49,7 +49,7 @@
                             menu:CButtonCommandBehavior.Command="{Binding RetryDistortionCommand}"
                             Style="{StaticResource RunChoiceButton}" Height="23" Width="54" Margin="4,0,0,0"
                             FontSize="12" Background="{DynamicResource ButtonPrimaryBrush}" Foreground="White"/>
-                    <TextBlock Text="Distortion Index" ToolTip="Gate → Rear   3 → 2 → 1" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                    <TextBlock Text="Distortion Key" FontSize="18" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
                                Foreground="{DynamicResource TextPrimaryBrush}"/>
                 </DockPanel>
                 <ItemsControl x:Name="DistortionGroupChoices" ItemsSource="{Binding DistortionGroupChoices}">

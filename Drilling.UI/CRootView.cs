@@ -1877,7 +1877,7 @@ namespace Drilling.UI
             return recipes.FirstOrDefault(MatchesItem2) ?? recipes[0];
         }
 
-        internal static Dictionary<string, string> CreateProcessParameters(ST_RECIPE_DEFINITION? recipe, string glassId, string lotId, double shiftOffsetX, double shiftOffsetY)
+        private static Dictionary<string, string> CreateProcessParameters(ST_RECIPE_DEFINITION? recipe, string glassId, string lotId, double shiftOffsetX, double shiftOffsetY)
         {
             var parameters = new Dictionary<string, string>(recipe?.Parameters.Count ?? 0, StringComparer.OrdinalIgnoreCase);
             if (recipe != null)
@@ -2228,8 +2228,7 @@ namespace Drilling.UI
 
                 if (finalStatus.State == EN_STATION_STATE.Stopped || finalStatus.SequenceState == EN_STATION_SEQUENCE.Stop)
                 {
-                    StatusMessage = finalStatus.ScriptStatus == EN_SCRIPT_STATUS.Created
-                        ? finalStatus.LastMessage : "Semi Auto Run stopped.";
+                    StatusMessage = "Semi Auto Run stopped.";
                     return;
                 }
 
@@ -2525,14 +2524,6 @@ namespace Drilling.UI
                             return;
                         }
                         var stage = requests.Status;
-                        if (stage.State == CStageRequestSequence.ScriptReviewState && !requests.IsRunning && !requests.NeedsCleanup
-                            && !_isAutoSequenceInitializing && !_heavyRecoveryBlocked)
-                        {
-                            ApplyOperationMode(EN_SYSTEM_MODE.Manual);
-                            await RefreshCurrentScreen();
-                            StatusMessage = stage.Detail;
-                            return;
-                        }
                         StatusMessage = $"AUTO / {stage.State}: {stage.Detail}";
                         StopCommand.NotifyCanExecuteChanged();
                     }

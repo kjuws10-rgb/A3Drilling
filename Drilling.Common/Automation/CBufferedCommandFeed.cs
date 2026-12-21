@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text;
 
 namespace Drilling.Common.Automation;
@@ -8,32 +7,19 @@ public sealed class CBufferedCommandFeed : IDisposable
 {
     private readonly StreamReader _reader;
     private readonly int _linesPerCommand;
-    private int _sourceLine;
-    private readonly List<string> _axes = new(2);
-    public IReadOnlyList<string> ScannerAxes => _axes;
-    private string? _deferredOn;
     private bool _failed;
 
     public CBufferedCommandFeed(byte[] utf8, int linesPerCommand)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(linesPerCommand, 1);
-        // Inspect every task before BeginCommandQueue, even on controller-file replay.
-        CheckSource(utf8);
         _reader = new StreamReader(new MemoryStream(utf8, writable: false), new UTF8Encoding(false, true));
         _linesPerCommand = linesPerCommand;
         Complete = _reader.EndOfStream;
     }
 
-    private static void CheckSource(byte[] utf8)
-    {
-        using var reader = new StreamReader(new MemoryStream(utf8, writable: false));
-        CMofScriptPath.CheckHeader(reader);
-    }
-
     public static void ValidateStageHeader(byte[] utf8, int task, long runId)
     {
         if (runId <= 0) throw new InvalidDataException("Missing MOF run ID.");
-        CheckSource(utf8);
         var slot = CMofReadiness.VariableIndex(task);
         var taskTag = FormattableString.Invariant($"// Task={task}");
         var marker = FormattableString.Invariant($"// MOF Ready: GlobalInteger[{slot}], RunId={runId}");
@@ -57,8 +43,6 @@ public sealed class CBufferedCommandFeed : IDisposable
 
     public bool Complete { get; private set; }
     public int Submitted { get; private set; }
-    // Original file positions of the current submission, including skipped header/comment lines.
-    public int FirstLine { get; private set; }
     public int Lines { get; private set; }
 
     public bool Drained(bool empty, int pending, int executed) =>
@@ -68,7 +52,7 @@ public sealed class CBufferedCommandFeed : IDisposable
     {
         // A delayed controller sample may not yet show our most recent submissions.
         var free = capacity - Math.Max(pending, Submitted - executed);
-        return Pump(Math.Min(free, 1), submit, token);
+        return Pump(Math.Min(free, Submitted == 0 ? 1 : 4), submit, token);
     }
 
     public int Pump(int freeSlots, Action<string> submit, CancellationToken token)
@@ -82,36 +66,13 @@ public sealed class CBufferedCommandFeed : IDisposable
                 token.ThrowIfCancellationRequested();
                 var command = new StringBuilder();
                 var commands = 0;
-                while (commands < _linesPerCommand && ReadExecutable(token) is { } line)
+                while (commands < _linesPerCommand && _reader.ReadLine() is { } line)
                 {
-                    var content = line.AsSpan().Trim();
-                    var laserOn = content.StartsWith("GalvoLaserOutput", StringComparison.OrdinalIgnoreCase)
-                        && content.Contains("GalvoLaser.On", StringComparison.OrdinalIgnoreCase);
-                    if (laserOn && commands != 0 && _linesPerCommand - commands < 3)
-                    {
-                        // Leave room for the complete pulse in the next SDK command.
-                        _deferredOn = line;
-                        break;
-                    }
-                    if (commands == 0) FirstLine = _sourceLine;
-                    Lines = _sourceLine;
+                    Lines++;
+                    var content = line.AsSpan().TrimStart();
+                    if (content.IsEmpty || content.StartsWith("//", StringComparison.Ordinal)) continue;
                     command.Append(line).Append('\n');
                     commands++;
-                    if (!laserOn) continue;
-
-                    // Never submit On without its delay and matching Off, even with a 1- or 2-line budget.
-                    var onLine = Lines;
-                    var axis = LaserAxis(content, "GalvoLaser.On");
-                    var delay = ReadExecutable(token);
-                    Lines = _sourceLine;
-                    if (!IsAxis(axis) || delay is null || !IsMoveDelay(delay.AsSpan().Trim()))
-                        throw new InvalidDataException($"Line {onLine}: expected GalvoLaser.On followed by MoveDelay.");
-                    var off = ReadExecutable(token);
-                    Lines = _sourceLine;
-                    if (off is null || !axis.Equals(LaserAxis(off.AsSpan().Trim(), "GalvoLaser.Off"), StringComparison.Ordinal))
-                        throw new InvalidDataException($"Line {onLine}: missing matching GalvoLaser.Off.");
-                    command.Append(delay).Append('\n').Append(off).Append('\n');
-                    commands += 2;
                 }
                 token.ThrowIfCancellationRequested();
                 if (commands == 0)
@@ -123,7 +84,7 @@ public sealed class CBufferedCommandFeed : IDisposable
                 submit(command.ToString());
                 Submitted++;
                 sent++;
-                Complete = _deferredOn is null && _reader.EndOfStream;
+                Complete = _reader.EndOfStream;
             }
             return sent;
         }
@@ -133,71 +94,6 @@ public sealed class CBufferedCommandFeed : IDisposable
             _failed = true;
             throw;
         }
-    }
-
-    private string? ReadExecutable(CancellationToken token)
-    {
-        if (_deferredOn is { } line)
-        {
-            _deferredOn = null;
-            return line; // Already counted when the previous command reached its budget.
-        }
-        while (_reader.ReadLine() is { } next)
-        {
-            token.ThrowIfCancellationRequested();
-            _sourceLine++;
-            var text = next.AsSpan().TrimStart();
-            if (_sourceLine <= 64 && _axes.Count < 2)
-            {
-                // The generated preamble names the actual scanner axes (not necessarily GX{task}).
-                var args = Arguments(text.TrimEnd(), "SetupAxisSpeed");
-                var comma = args.IndexOf(',');
-                if (comma > 0 && IsAxis(args[..comma].Trim()))
-                    _axes.Add(args[..comma].Trim().ToString());
-            }
-            if (!text.IsEmpty && !text.StartsWith("//", StringComparison.Ordinal)) return next;
-        }
-        return null;
-    }
-
-    private static ReadOnlySpan<char> Arguments(ReadOnlySpan<char> line, string function)
-    {
-        if (!line.StartsWith(function, StringComparison.OrdinalIgnoreCase)) return default;
-        var call = line[function.Length..].TrimStart();
-        return call.Length >= 2 && call[0] == '(' && call[^1] == ')' ? call[1..^1] : default;
-    }
-
-    private static ReadOnlySpan<char> LaserAxis(ReadOnlySpan<char> line, string mode)
-    {
-        var args = Arguments(line, "GalvoLaserOutput");
-        var comma = args.IndexOf(',');
-        return comma > 0 && args[(comma + 1)..].Trim().Equals(mode, StringComparison.OrdinalIgnoreCase)
-            ? args[..comma].Trim() : default;
-    }
-
-    private static bool IsAxis(ReadOnlySpan<char> axis)
-    {
-        if (axis.IsEmpty) return false;
-        foreach (var c in axis)
-            if (!char.IsAsciiLetterOrDigit(c) && c != '_') return false;
-        return true;
-    }
-
-    private static bool IsMoveDelay(ReadOnlySpan<char> line)
-    {
-        var args = Arguments(line, "MoveDelay");
-        var comma = args.LastIndexOf(',');
-        if (comma <= 0 || !double.TryParse(args[(comma + 1)..], NumberStyles.Float, CultureInfo.InvariantCulture, out var delay)
-            || !double.IsFinite(delay) || delay < 0) return false;
-        var axes = args[..comma].Trim();
-        if (axes.Length < 2 || axes[0] != '[' || axes[^1] != ']') return IsAxis(axes);
-        axes = axes[1..^1];
-        while ((comma = axes.IndexOf(',')) >= 0)
-        {
-            if (!IsAxis(axes[..comma].Trim())) return false;
-            axes = axes[(comma + 1)..];
-        }
-        return IsAxis(axes.Trim());
     }
 
     public void Dispose() => _reader.Dispose();

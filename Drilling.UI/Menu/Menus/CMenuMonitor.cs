@@ -4770,9 +4770,7 @@ namespace Drilling.UI.Menu.Menus
                 ) { IsOnDemand = CMelsec.IsOnDemandRow(data) };
             }
 
-            return rows.OrderBy(SelectGroup, StringComparer.OrdinalIgnoreCase).ThenBy(SelectDeviceNo)
-                .ThenBy(row => CDistortionSignalOrder.Rank(row.Id))
-                .ThenBy(SelectId, StringComparer.OrdinalIgnoreCase).Select(BuildMonitor).ToArray();
+            return rows.OrderBy(SelectGroup, StringComparer.OrdinalIgnoreCase).ThenBy(SelectDeviceNo).ThenBy(SelectId, StringComparer.OrdinalIgnoreCase).Select(BuildMonitor).ToArray();
         }
 
         private void SetMelsecRows(IReadOnlyList<ST_MONITOR_MELSEC_ROW> rows)

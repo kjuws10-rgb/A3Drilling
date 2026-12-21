@@ -35,7 +35,7 @@ public partial class CValueInputDialog : Window
         Loaded += (_, _) =>
         {
             ValueTextBox.Focus();
-            ValueTextBox.SelectAll();
+            ValueTextBox.CaretIndex = ValueTextBox.Text.Length;
         };
     }
 
@@ -52,24 +52,8 @@ public partial class CValueInputDialog : Window
         YValueTextBox.Text = y;
         RangeText.Visibility = Visibility.Collapsed;
         DataObject.AddPastingHandler(YValueTextBox, ValueTextBoxPasting);
-        foreach (var input in new[] { ValueTextBox, YValueTextBox })
-        {
-            input.GotKeyboardFocus += (_, _) =>
-            {
-                if (ReferenceEquals(_keypadInput, input)) return;
-                _keypadInput = input;
-                input.SelectAll();
-            };
-            // Consume only the click that changes axes. A second click can place the caret normally.
-            input.PreviewMouseLeftButtonDown += (_, e) =>
-            {
-                if (!input.IsKeyboardFocusWithin && input.Focus())
-                {
-                    input.SelectAll();
-                    e.Handled = true;
-                }
-            };
-        }
+        ValueTextBox.GotKeyboardFocus += (_, _) => _keypadInput = ValueTextBox;
+        YValueTextBox.GotKeyboardFocus += (_, _) => _keypadInput = YValueTextBox;
     }
 
     internal double XResultMm => double.Parse(ValueTextBox.Text, CultureInfo.InvariantCulture);
@@ -109,15 +93,14 @@ public partial class CValueInputDialog : Window
         if (sender is not Button { Tag: string key })
             return;
         var input = KeypadInput;
-        // A selected value is replaced even when the first new character is '-' or '.'.
-        if (_dataType != EN_RECIPE_DATA_TYPE.String && key == "-" && input.SelectionLength == 0)
+        if (key == "-")
         {
             input.Text = input.Text.StartsWith('-') ? input.Text[1..] : $"-{input.Text}";
             input.CaretIndex = input.Text.Length;
             return;
         }
 
-        if (_dataType != EN_RECIPE_DATA_TYPE.String && !IsValidNumericInput(CreateProspectiveValue(input, key)))
+        if (key == "." && input.Text.Contains('.'))
             return;
         var insertionStart = input.SelectionStart;
         input.SelectedText = key;
@@ -237,8 +220,7 @@ public partial class CValueInputDialog : Window
         {
             MessageBox.Show(this, axis is null ? error : $"{axis} (mm)에 유효한 숫자를 입력해 주세요.",
                 "입력값 오류", MessageBoxButton.OK, MessageBoxImage.Warning);
-            field.Focus();
-            field.SelectAll();
+            if (axis is not null) field.Focus();
             return false;
         }
 

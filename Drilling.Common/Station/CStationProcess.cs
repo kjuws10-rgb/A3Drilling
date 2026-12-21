@@ -379,8 +379,7 @@
         {
             var cancellationToken = GetSequenceCancellationToken();
             var processModel = CheckProcessModelLoaded();
-            if (!ExecuteAutoStep(stepKey, processModel, action, cancellationToken))
-                nextSequence = EN_STATION_SEQUENCE.Stop;
+            ExecuteAutoStep(stepKey, processModel, action, cancellationToken);
             if (!TryMoveSequenceState(expectedSequence, nextSequence))
             {
                 ProcessInterruptedSequence();
@@ -469,7 +468,7 @@
             return items.Select(item => item.HeadNo is null && item.Signal.Equals("BET", StringComparison.OrdinalIgnoreCase) && firstBet is { Number: >= 0 and < 8 } ? item with { HeadNo = firstBet.Number + 1 } : item).Where(item => item.HeadNo is not > 0 || heads.Contains(item.HeadNo.Value)).ToArray();
         }
 
-        private bool ExecuteAutoStep(string stepKey, ST_PROCESS_MODEL processModel, CProcessStepAction action, CancellationToken cancellationToken)
+        private void ExecuteAutoStep(string stepKey, ST_PROCESS_MODEL processModel, CProcessStepAction action, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var stepName = GetAutoStepName(stepKey);
@@ -483,15 +482,9 @@
             try
             {
                 action(processModel, cancellationToken);
-                if (stepKey == AutoStepProcess && _lastScript?.UploadHold is not null)
-                {
-                    SetAutoStepState(stepKey, AutoStepStop);
-                    return false;
-                }
                 SetAutoStepState(stepKey, stepKey == AutoStepComplete ? AutoStepDone : AutoStepOk);
                 AddProcessLog("INFO", "STEP", $"{stepName} completed.");
                 RefreshSnapshot();
-                return true;
             }
             catch (Exception exception)
             {
@@ -568,12 +561,11 @@
         private void RunProcessStep(ST_PROCESS_MODEL processModel, CancellationToken cancellationToken)
         {
             EnsurePreparedReviewOffsetIsCurrent(processModel, cancellationToken);
-            var hold = _sequenceActions.RunWithResultAsync(CSequenceActionIds.BuildUploadScript, () =>
+            _sequenceActions.Run(CSequenceActionIds.BuildUploadScript, () =>
             {
                 BuildAutomationScript(processModel, cancellationToken);
-                return Task.FromResult(UploadAutomationScript(processModel, cancellationToken));
-            }).GetAwaiter().GetResult();
-            if (hold is not null) return;
+                UploadAutomationScript(processModel, cancellationToken);
+            });
             // @좌표 [자동공정] 시작위치 - Stage가 Process START 전에 이동하므로 PC에서 중복 이동 명령을 보내지 않는다.
             // MoveStageToScanStart(processModel, cancellationToken);
             RunScannerProcess(processModel, cancellationToken);
@@ -664,8 +656,6 @@
         {
             var bufferedRun = IsBufferedRunEnabled(processModel.Parameters);
             var scriptDirectoryName = bufferedRun ? BufferedRunScriptDirectoryName : StandardScriptDirectoryName;
-            _lastScript = null;
-            _scriptCreatedAt = null;
             _lastScript = _automationScriptFile.Build(processModel, scriptDirectoryName, cancellationToken);
             _scriptCreatedAt = _lastScript.CreatedAt;
             _statistics = BuildStatistics(processModel, 35.0, TimeSpan.FromSeconds(12));
@@ -673,36 +663,50 @@
             _snapshot = CreateSnapshot(_snapshot.ProcessModel, _snapshot.HeadPreviews, EN_SCRIPT_STATUS.Created, EN_PROCESS_STEP.Process, null);
         }
 
-        private ST_MOF_UPLOAD_HOLD? UploadAutomationScript(ST_PROCESS_MODEL processModel, CancellationToken cancellationToken, bool stage = false)
+        private void UploadAutomationScript(ST_PROCESS_MODEL processModel, CancellationToken cancellationToken, bool stage = false)
         {
-            var script = _lastScript ?? throw new InvalidOperationException("Automation script is not built.");
-            if (script.UploadHold is { } hold) return hold;
             cancellationToken.ThrowIfCancellationRequested();
+            if (_lastScript is null)
+            {
+                throw new InvalidOperationException("Automation script is not built.");
+            }
 
-            foreach (var headScript in script.RunnableHeads)
+            bool ShouldIncludeItem(global::Drilling.Common.Station.ST_HEAD_SCRIPT_RESULT script)
+            {
+                return script.TotalShots > 0;
+            }
+
+            foreach (var headScript in _lastScript.HeadScripts.Where(ShouldIncludeItem))
             {
                 AddProcessLog("INFO", "A1_UPLOAD", $"Upload requested. H{headScript.HeadNo:00} -> Automation1 #{headScript.AutomationNo}, {headScript.FileName}");
                 var response = stage && IsBufferedRunEnabled(processModel.Parameters)
                     ? _automationManager.UploadBufferedStageScript(headScript.FilePath, headScript.FileName,
-                        headScript.AutomationNo, headScript.TaskNo, script.MofReadyRunId, cancellationToken).GetAwaiter().GetResult()
+                        headScript.AutomationNo, headScript.TaskNo, _lastScript.MofReadyRunId, cancellationToken).GetAwaiter().GetResult()
                     : _automationManager.UploadScript(headScript.FilePath, headScript.FileName, headScript.AutomationNo, cancellationToken: cancellationToken).GetAwaiter().GetResult();
                 var simulationSucceeded = !string.IsNullOrWhiteSpace(response) && response.StartsWith("SIM:", StringComparison.OrdinalIgnoreCase) && response.EndsWith(":OK", StringComparison.OrdinalIgnoreCase);
                 if (!IsProcessControlSuccessResponse(response) && !simulationSucceeded)
                     throw new InvalidOperationException($"Automation1 script upload failed. H{headScript.HeadNo:00}, {headScript.FileName}: {FormatResponseForLog(response)}");
                 AddProcessLog("INFO", "A1_UPLOAD", $"Upload completed. H{headScript.HeadNo:00}, Automation1 #{headScript.AutomationNo}: {response}");
             }
-            return null;
         }
 
         private void RunScannerProcess(ST_PROCESS_MODEL processModel, CancellationToken cancellationToken)
         {
-            var script = _lastScript ?? throw new InvalidOperationException("Automation script is not built.");
-            if (script.UploadHold is not null) return;
             SetStationState(EN_STATION_STATE.Process, EN_PROCESS_STEP.Process, EN_SCRIPT_STATUS.Running, $"Scanner run started. Process: {processModel.ProcessId}");
             _scriptStartedAt = DateTimeOffset.Now;
             var runningPreview = SetHeadStatus(_snapshot.HeadPreviews, EN_PROCESS_STEP.Process);
             _statistics = BuildStatistics(processModel, 56.3, TimeSpan.FromSeconds(45));
-            var headScripts = script.RunnableHeads.ToArray();
+            if (_lastScript is null)
+            {
+                throw new InvalidOperationException("Automation script is not built.");
+            }
+
+            bool ShouldIncludeItem(global::Drilling.Common.Station.ST_HEAD_SCRIPT_RESULT script)
+            {
+                return script.TotalShots > 0;
+            }
+
+            var headScripts = _lastScript.HeadScripts.Where(ShouldIncludeItem).ToArray();
             var bufferedRun = IsBufferedRunEnabled(processModel.Parameters);
             using var queueCountLogger = CQueueCountLogger.Create(this, processModel.RecipeId, bufferedRun, headScripts);
             using var scannerStatusLogger = CScannerStatusLogger.Create(this, processModel.RecipeId, bufferedRun, processModel.Parameters, headScripts);
@@ -1226,24 +1230,20 @@
                 return _snapshot;
             }
 
-            var review = _lastScript?.UploadHold;
-            var status = review is null ? EN_SCRIPT_STATUS.NotCreated : EN_SCRIPT_STATUS.Created;
-            var message = review is null ? "Station PROCESS stopped by operator."
-                : $"스크립트 저장 완료 · {review.StatusText}";
-            AddProcessLog("WARN", review is null ? "OPERATOR" : "SCRIPT", message);
+            AddProcessLog("WARN", "OPERATOR", "Station PROCESS stopped by operator.");
             if (_lastScript is not null && _snapshot.ScriptStatus == EN_SCRIPT_STATUS.Running)
             {
                 StopAutomationScriptTasks(_lastScript.HeadScripts, "operator stop requested");
             }
 
             _statistics = BuildStatistics(_snapshot.ProcessModel, _statistics.ProgressPercent, _statistics.ElapsedTime);
-            var result = new ST_PROCESS_RESULT(false, message, DateTimeOffset.Now);
+            var result = new ST_PROCESS_RESULT(false, "Station PROCESS stopped by operator.", DateTimeOffset.Now);
             TryStopProduct(result.Message, cancellationToken);
             TryReportProcessResult(result, "STOP", cancellationToken, EN_STATION_STATE.Stopped);
-            _snapshot = CreateSnapshot(_snapshot.ProcessModel, SetHeadStatus(_snapshot.HeadPreviews, EN_PROCESS_STEP.Stopped), status, EN_PROCESS_STEP.Stopped, result);
+            _snapshot = CreateSnapshot(_snapshot.ProcessModel, SetHeadStatus(_snapshot.HeadPreviews, EN_PROCESS_STEP.Stopped), EN_SCRIPT_STATUS.NotCreated, EN_PROCESS_STEP.Stopped, result);
             MarkRunningAutoSteps(AutoStepStop);
             RefreshSnapshot();
-            SetStationState(EN_STATION_STATE.Stopped, EN_PROCESS_STEP.Stopped, status, review is null ? "Station stopped by operator." : message);
+            SetStationState(EN_STATION_STATE.Stopped, EN_PROCESS_STEP.Stopped, EN_SCRIPT_STATUS.NotCreated, "Station stopped by operator.");
             return _snapshot;
         }
 
@@ -1613,10 +1613,6 @@
         {
             return (value ?? "").Trim().Replace("-", "_", StringComparison.Ordinal).Replace(".", "_", StringComparison.Ordinal).ToUpperInvariant();
         }
-
-        // Pure preview: never touches a station instance, the active RunId or controller state.
-        public static ST_PROCESS_MODEL PreviewAutoMof(string recipeId, IReadOnlyDictionary<string, string> parameters)
-            => BuildProcessModel("PREVIEW", recipeId, "", "", parameters) with { IsAutoRun = true };
 
         private static ST_PROCESS_MODEL BuildProcessModel(string processId, string recipeId, string glassId, string lotId, IReadOnlyDictionary<string, string> sourceParameters)
             => BuildProcessModelForHeads(processId, recipeId, glassId, lotId, sourceParameters, null);
@@ -3447,7 +3443,7 @@
             }
         }
 
-        public Task<ST_MOF_UPLOAD_HOLD?> RunManualMofAsync(ST_STAGE_PROCESS_REQUEST request, IReadOnlySet<int> selectedHeads, CancellationToken token = default)
+        public Task RunManualMofAsync(ST_STAGE_PROCESS_REQUEST request, IReadOnlySet<int> selectedHeads, CancellationToken token = default)
         {
             var heads = selectedHeads.Where(head => head is >= 1 and <= 8).ToHashSet();
             if (heads.Count == 0)
@@ -3471,9 +3467,8 @@
                 _manualMofDirectory = "";
                 _manualMofActions.ResetToWaiting(CManualMofActionIds.All);
                 var runToken = _manualMofCancellation.Token;
-                var execution = Task.Run(() => ExecuteManualMof(frozen, heads, shiftOffsetX, shiftOffsetY, runToken));
-                _manualMofExecution = execution;
-                return execution;
+                _manualMofExecution = Task.Run(() => ExecuteManualMof(frozen, heads, shiftOffsetX, shiftOffsetY, runToken));
+                return _manualMofExecution;
             }
         }
 
@@ -3523,7 +3518,7 @@
             }
         }
 
-        private async Task<ST_MOF_UPLOAD_HOLD?> ExecuteManualMof(
+        private async Task ExecuteManualMof(
             ST_STAGE_PROCESS_REQUEST request,
             HashSet<int> heads,
             double shiftOffsetX,
@@ -3533,7 +3528,6 @@
             CStageReviewSequences.Session? stage = null;
             var success = false;
             var cancelled = false;
-            var held = false;
             var message = "";
             try
             {
@@ -3564,23 +3558,17 @@
                 {
                     token.ThrowIfCancellationRequested();
                     var mode = IsBufferedRunEnabled(model.Parameters) ? "Buffered" : "Standard";
-                    _lastScript = null;
-                    _scriptCreatedAt = null;
                     _lastScript = _automationScriptFile.Build(model, Path.Combine("ManualMOF", mode), token);
                     _scriptCreatedAt = _lastScript.CreatedAt;
                     lock (_sequenceLock)
                         _manualMofDirectory = Path.GetDirectoryName(_lastScript.FilePath) ?? "";
                     return Task.CompletedTask;
                 }).ConfigureAwait(false);
-                var hold = await _manualMofActions.RunWithResultAsync("UPLOAD",
-                    () => Task.FromResult(UploadAutomationScript(model, token, stage: true))).ConfigureAwait(false);
-                if (hold is not null)
+                await _manualMofActions.RunAsync("UPLOAD", () =>
                 {
-                    held = true;
-                    message = $"스크립트 저장 완료 · {hold.StatusText}";
-                    AddProcessLog("WARN", "MANUAL_MOF", message);
-                    return hold;
-                }
+                    UploadAutomationScript(model, token, stage: true);
+                    return Task.CompletedTask;
+                }).ConfigureAwait(false);
                 await _manualMofActions.RunAsync("ZERO", async () =>
                 {
                     CheckManualMofInterlocks(model, heads, token);
@@ -3622,7 +3610,6 @@
                 var completion = CreateManualShiftCompletion(request.ProcessId, request.RecipeId, request.Parameters, shiftOffsetX, shiftOffsetY);
                 var warning = StoreManualShiftCompletion(completion, "MANUAL_MOF");
                 if (warning is not null) message += $" / {warning}";
-                return null;
             }
             catch (Exception exception)
             {
@@ -3649,12 +3636,14 @@
             {
                 stage?.Dispose();
                 var result = new ST_PROCESS_RESULT(success, message, DateTimeOffset.Now);
-                var stopped = cancelled || held;
-                var step = success ? EN_PROCESS_STEP.Completed : stopped ? EN_PROCESS_STEP.Stopped : EN_PROCESS_STEP.Error;
-                var scriptStatus = success ? EN_SCRIPT_STATUS.Completed : held ? EN_SCRIPT_STATUS.Created : EN_SCRIPT_STATUS.Error;
-                _snapshot = CreateSnapshot(_processModel, SetHeadStatus(_snapshot.HeadPreviews, step), scriptStatus, step, result);
-                SetStationState(success ? EN_STATION_STATE.Complete : stopped ? EN_STATION_STATE.Stopped : EN_STATION_STATE.Alarm,
-                    step, scriptStatus, message);
+                _snapshot = CreateSnapshot(
+                    _processModel, 
+                    SetHeadStatus(_snapshot.HeadPreviews, success ? EN_PROCESS_STEP.Completed : cancelled ? EN_PROCESS_STEP.Stopped : EN_PROCESS_STEP.Error), 
+                    success ? EN_SCRIPT_STATUS.Completed : EN_SCRIPT_STATUS.Error, 
+                    success ? EN_PROCESS_STEP.Completed : cancelled ? EN_PROCESS_STEP.Stopped : EN_PROCESS_STEP.Error, 
+                    result
+                );
+                SetStationState(success ? EN_STATION_STATE.Complete : cancelled ? EN_STATION_STATE.Stopped : EN_STATION_STATE.Alarm, _snapshot.ProcessStep, _snapshot.ScriptStatus, message);
                 lock (_sequenceLock)
                 {
                     _manualMofRunning = false;
@@ -4115,10 +4104,11 @@
                     // @흐름 [자동공정] MOF 구분 - MANUAL의 MAIN START도 같은 생성 함수를 사용하므로 Stage 요청에만 AUTO 설정을 적용한다.
                     var model = GetProcessModel() with { IsAutoRun = true };
                     BuildAutomationScript(model, token);
+                    UploadAutomationScript(model, token, stage: true);
+                    token.ThrowIfCancellationRequested();
                 // DoReady uploads only. MOF zero and Task RUN execute after DoReady signal reset,
                 // in Process preparation, once Stage Ready position and Busy OFF are verified.
-                    return UploadAutomationScript(model, token, stage: true);
-                }, token),
+                }, token), 
                     token => ResetProcessMofFeedback(GetProcessModel(), token),
                     RunStageTasks, 
                     review, tpm,
@@ -4126,12 +4116,10 @@
                     {
                         var model = GetProcessModel() with { IsAutoRun = true };
                         var mode = IsBufferedRunEnabled(model.Parameters) ? BufferedRunScriptDirectoryName : StandardScriptDirectoryName;
-                        _lastScript = null;
-                        _scriptCreatedAt = null;
                         _lastScript = _automationScriptFile.LoadLatest(model, mode, token);
                         _scriptCreatedAt = _lastScript.CreatedAt;
                         AddProcessLog("INFO", "SCRIPT", $"Process 단독 실행 · 마지막 {mode} 스크립트: {_lastScript.FilePath} / {_lastScript.HeadScripts.Count} Head / {_lastScript.TotalShots} Shot");
-                        return UploadAutomationScript(model, token, stage: true);
+                        UploadAutomationScript(model, token, stage: true);
                     }, token),
                     distortion
                 );
@@ -4142,7 +4130,7 @@
         internal static ST_MOF_ZERO_TARGET[] ProcessMofTargets(ST_PROCESS_MODEL model, ST_SCRIPT_BUILD_RESULT? script)
         {
             if (script == null) throw new InvalidOperationException("MOF 준비 스크립트가 없습니다.");
-            var heads = script.RunnableHeads.ToArray();
+            var heads = script.HeadScripts.Where(h => h.TotalShots > 0).ToArray();
             if (heads.Length == 0 || heads.DistinctBy(h => h.HeadNo).Count() != heads.Length ||
                 heads.DistinctBy(h => (h.AutomationNo, h.TaskNo)).Count() != heads.Length)
                 throw new InvalidOperationException("MOF 가공 Head 또는 Task 배정이 비어 있거나 중복되었습니다.");
@@ -4173,7 +4161,7 @@
             _stageMachiningCompleted = false;
             if (_lastScript is null)
                 throw new InvalidOperationException("No prepared scripts.");
-            var heads = _lastScript.RunnableHeads.ToArray();
+            var heads = _lastScript.HeadScripts.Where(head => head.TotalShots > 0).ToArray();
             if (heads.Length == 0)
                 throw new InvalidOperationException("No USE head machining scripts.");
             AddProcessLog("INFO", "STAGE_PROCESS", $"가공 대상: {heads.Length} Head / {heads.Sum(head => (long)head.TotalShots):N0} Shot");
@@ -4333,14 +4321,12 @@
                 var laser = ReadTextAny(model.Parameters, x, CreateHeadKeys(head.HeadNo, "LASER_AXIS"));
                 await _automationManager.SetGalvoLaserOutput(laser, false, head.TaskNo, head.AutomationNo, cleanup).ConfigureAwait(false);
                 AddProcessLog("INFO", "A1_RUN", $"Stopped Task Galvo laser OFF command completed. H{head.HeadNo:00}; Automation={head.AutomationNo}; Task={head.TaskNo}; Axis={laser}");
-                if (_automationManager.IsSimul(head.AutomationNo) || ReadBoolAny(model.Parameters, false, "AUTOMATION1_SIMULATOR_USE"))
-                    _stageOwnedTasks.TryRemove((head.AutomationNo, head.TaskNo), out _);
+                _stageOwnedTasks.TryRemove((head.AutomationNo, head.TaskNo), out _);
             }
 
-            var owned = _stageOwnedTasks.Values.OrderBy(head => head.HeadNo).ToArray();
             try
             {
-                await CStageTaskCleanup.Run(_stageBufferedRuns.Keys.ToArray(), owned,
+                await CStageTaskCleanup.Run(_stageBufferedRuns.Keys.ToArray(), _stageOwnedTasks.Values.ToArray(),
                     EndQueue, ConfirmStop, LaserOff, token).ConfigureAwait(false);
             }
             catch (AggregateException error)
@@ -4348,33 +4334,6 @@
                 foreach (var failure in error.InnerExceptions)
                     AddProcessLog("ERROR", "A1_RUN", $"Task STOP cleanup failed. {failure}");
                 throw;
-            }
-
-            // Do not delay another head's STOP/laser OFF behind MELSEC or encoder cleanup.
-            // Stage motion can outlive a cancelled MOF. Never reuse a previous head's idle sample.
-            foreach (var head in owned)
-            {
-                var key = (head.AutomationNo, head.TaskNo);
-                if (!_stageOwnedTasks.ContainsKey(key))
-                    continue;
-                var location = $"H{head.HeadNo:00} A{head.AutomationNo}/T{head.TaskNo}";
-                try
-                {
-                    var parameters = GetProcessModel().Parameters;
-                    var x = ReadTextAny(parameters, "GX", CreateHeadKeys(head.HeadNo, "X_AXIS"));
-                    var axis = ReadTextAny(parameters, x, CreateHeadKeys(head.HeadNo, "ENCODER_AXIS"));
-                    await CStageReadyPositionCheck.RequirePhysicalStageIdle(_interfaceManager, token).ConfigureAwait(false);
-                    token.ThrowIfCancellationRequested();
-                    await _automationManager.ReleaseEncoderScaleFactor(axis, head.TaskNo, head.AutomationNo, token).ConfigureAwait(false);
-                    _stageOwnedTasks.TryRemove(key, out _);
-                    AddProcessLog("INFO", "A1_RUN", $"{location} Stage Y Busy=0 · 엔코더 추종 해제 명령 완료 · Axis={axis}");
-                }
-                catch (Exception error)
-                {
-                    var message = $"{location} STOP 및 Laser OFF 완료 · 엔코더 추종 해제 미확인 · 미완료 Task 소유권 유지. Stage Y 정지 및 통신 확인 후 정지 재시도 필요. {error.Message}";
-                    AddProcessLog("ERROR", "A1_RUN", message);
-                    throw new InvalidOperationException(message, error);
-                }
             }
         }
 
@@ -4468,7 +4427,7 @@
             if (_recipeManager is null)
                 return;
             _zeroLinePrewait ??= new(_interfaceManager, _recipeManager, _settingManager,
-                () => StageRequests.IsRunning && StageRequests.Status.State is not ("STOPPING" or "ERROR" or "STOPPED" or CStageRequestSequence.ScriptReviewState),
+                () => StageRequests.IsRunning && StageRequests.Status.State is not ("STOPPING" or "ERROR" or "STOPPED"),
                 selectedRecipe, message => AddProcessLog("INFO", "ZERO_LINE_PREWAIT", message),
                 () => StageRequests.CanStartPrewait());
             _zeroLinePrewait.Start();
@@ -5121,32 +5080,6 @@
         public const double ToleranceMm = (double)ToleranceValueMm;
         public const string PositionId = "MOTOR_STAGE_Y_CUR_POS";
         public const string BusyId = "MOTOR_STAGE_Y_BUSY";
-
-        internal static async Task RequirePhysicalStageIdle(CInterfaceManager interfaces, CancellationToken token)
-        {
-            var map = interfaces.Melsec.Map;
-            var row = map.SingleOrDefault(item => item.Use && item.Id.Equals(BusyId, StringComparison.OrdinalIgnoreCase));
-            if (!IsInputRoute(row) || CMelsec.IsSimulationOnlyRoute(row))
-                throw new InvalidOperationException($"{BusyId} 실기 입력 맵 확인 필요.");
-
-            void RequireOnline(int deviceNo)
-            {
-                var device = interfaces.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec).SingleOrDefault(item => item.Number == deviceNo);
-                if (device is not { IsSimulation: false, ConnectionState: EN_COMM_STATE.Online })
-                    throw new IOException($"{BusyId} MELSEC_{deviceNo} 실기 연결 미확인.");
-            }
-
-            RequireOnline(row.DeviceNo);
-            var sample = await interfaces.Melsec.RefreshCachedValueAsync(BusyId, token).ConfigureAwait(false);
-            RequireOnline(row.DeviceNo);
-            var values = interfaces.Melsec.GetCachedSnapshot([BusyId], out var currentMap);
-            if (!ReferenceEquals(map, currentMap) || !sample.IsValid || sample.UpdatedAt is null ||
-                !TryNumber(row, values, out var busy) || values[BusyId].ReadCycleNo < sample.ReadCycleNo)
-                throw new IOException($"{BusyId} 최신 실기 수신값 또는 맵 확인 실패.");
-            if (busy != 0)
-                throw new InvalidOperationException($"Stage Y Busy={busy} · 정지 미확인.");
-        }
-
         public ST_STAGE_READY_POSITION_RESULT Evaluate()
         {
             var values = interfaces.Melsec.GetCachedSnapshot([PositionId, BusyId], out var map);
@@ -5261,12 +5194,10 @@
         private bool _cleanupFailed;
         private bool _cleanupTasks;
         private bool _cleanupOutputs;
-        private bool _confirmReviewOutputs;
-        public const string ScriptReviewState = "SCRIPT_REVIEW";
         private bool _tasksIssued;
-        private Func<CancellationToken, Task<ST_MOF_UPLOAD_HOLD?>>? _loadLatestScripts;
+        private Func<CancellationToken, Task>? _loadLatestScripts;
         private ST_STAGE_DISTORTION_ACTIONS? _distortionActions;
-        private bool _distortionOutputsOwned, _requiresFreshDoReady;
+        private bool _distortionOutputsOwned, _distortionNeedsDoReady;
         public ST_DISTORTION_MEASUREMENT_SNAPSHOT? DistortionSnapshot => _distortionActions?.Snapshot?.Invoke();
         public string DistortionGlassId => _distortionActions?.GlassId?.Invoke() ?? "";
         public bool NeedsCleanup => Volatile.Read(ref _cleanupFailed);
@@ -5288,11 +5219,11 @@
 
         public void Start(
             Func<CancellationToken, Task> prepare, 
-            Func<CancellationToken, Task<ST_MOF_UPLOAD_HOLD?>> buildUpload,
+            Func<CancellationToken, Task> buildUpload, 
             Func<CancellationToken, Task> zero, 
             Func<CancellationToken, Task> runTasks, 
             ST_STAGE_REVIEW_ACTIONS? review = null, ST_STAGE_TPM_ACTIONS? tpm = null,
-            Func<CancellationToken, Task<ST_MOF_UPLOAD_HOLD?>>? loadLatestScripts = null,
+            Func<CancellationToken, Task>? loadLatestScripts = null,
             ST_STAGE_DISTORTION_ACTIONS? distortion = null
         )
         {
@@ -5354,7 +5285,7 @@
 
         private async Task Run(
             Func<CancellationToken, Task> prepare, 
-            Func<CancellationToken, Task<ST_MOF_UPLOAD_HOLD?>> buildUpload,
+            Func<CancellationToken, Task> buildUpload, 
             Func<CancellationToken, Task> zero, 
             Func<CancellationToken, Task> runTasks, 
             CancellationToken token
@@ -5362,22 +5293,7 @@
         {
             var outputsOwned = false;
             _tasksIssued = false;
-            _confirmReviewOutputs = false;
             var failed = false;
-
-            async Task<bool> PrepareScripts(Func<CancellationToken, Task<ST_MOF_UPLOAD_HOLD?>> prepareScripts)
-            {
-                var hold = await ActionWithResult(CSequenceActionIds.BuildUploadScript, prepareScripts, token).ConfigureAwait(false);
-                if (hold is null) return true;
-
-                // No DoReady COMPLETE or Process entry. Cleanup must confirm the owned outputs OFF.
-                _requiresFreshDoReady = true;
-                _confirmReviewOutputs = true;
-                LogEvent($"SCRIPT_HOLD {hold.StatusText} {hold.Details} {hold.ActionText}");
-                Set(ScriptReviewState, $"{hold.StatusText} · 조건 확인 후 DoReady 재실행");
-                return false;
-            }
-
             try
             {
                 while (true)
@@ -5455,7 +5371,7 @@
                             if (!CheckStagePermit(token, OpticGate.AcceptStage)) continue;
                             break;
                         }
-                        if (!_requiresFreshDoReady && processMachining is not null && TrySignal(sample, StgProcessAble, out var processAble) && processAble == 1
+                        if (!_distortionNeedsDoReady && processMachining is not null && TrySignal(sample, StgProcessAble, out var processAble) && processAble == 1
                             && TrySignal(sample, StgProcessStart, out var processStart) && processStart == 0
                             && TrySignal(sample, StgProcessComplete, out var processComplete) && processComplete == 0)
                         {
@@ -5478,8 +5394,7 @@
                         Set("PROCESS_SCRIPT_PREPARE", "Preparing conditions for the latest stored AUTO script set.");
                         await Action(CSequenceActionIds.PrepareData, prepare, token).ConfigureAwait(false);
                         Set("PROCESS_SCRIPT_UPLOAD", "Loading and uploading the latest stored AUTO scripts; no script rebuild.");
-                        if (!await PrepareScripts(_loadLatestScripts ?? (_ => throw new InvalidOperationException(
-                            "마지막 AUTO 스크립트를 읽는 기능이 연결되지 않았습니다."))).ConfigureAwait(false)) return;
+                        await Action(CSequenceActionIds.BuildUploadScript, _loadLatestScripts ?? (_ => throw new InvalidOperationException("마지막 AUTO 스크립트를 읽는 기능이 연결되지 않았습니다.")), token).ConfigureAwait(false);
                         actions.ResetToWaiting([CSequenceActionIds.PrepareData, CSequenceActionIds.BuildUploadScript]);
                         await RunProcess(zero, runTasks, token).ConfigureAwait(false);
                         LogEvent("CYCLE_COMPLETE Kind=PROCESS_ONLY");
@@ -5499,8 +5414,8 @@
                     Set("PREPARE", "Preparing the request recipe and coordinates.");
                     await Action(CSequenceActionIds.PrepareData, prepare, token).ConfigureAwait(false);
                     Set("BUILD_UPLOAD", "Building and uploading scripts only; MOF initialization and Task RUN belong to Process preparation.");
-                    if (!await PrepareScripts(buildUpload).ConfigureAwait(false)) return;
-                    _requiresFreshDoReady = false;
+                    await Action(CSequenceActionIds.BuildUploadScript, buildUpload, token).ConfigureAwait(false);
+                    _distortionNeedsDoReady = false;
                     await WriteConfirmed(PrcComplete, 1, token).ConfigureAwait(false);
                     Set("WAIT_COMPLETE", "Scripts uploaded; waiting for Stage DoReady COMPLETE.");
                     await WaitSignal(StgComplete, 1, token).ConfigureAwait(false);
@@ -5582,27 +5497,8 @@
             {
                 await Cleanup(_tasksIssued, outputsOwned).ConfigureAwait(false);
                 EndOpticProcess();
-                if (!failed && !_confirmReviewOutputs && !NeedsCleanup)
+                if (!failed && !NeedsCleanup)
                     Set("STOPPED", "Stage request sequence stopped.");
-            }
-        }
-
-        // Releasing an output must work even if W400A or an unrelated Stage input
-        // has dropped. Verify this output's route, value and post-write timestamp only.
-        private async Task ConfirmReleasedOutput(string id, DateTimeOffset requestedAt, CancellationToken token)
-        {
-            while (true)
-            {
-                token.ThrowIfCancellationRequested();
-                if (refreshSignals is not null)
-                    await refreshSignals([id], token).ConfigureAwait(false);
-                var sample = ReadSignals();
-                if (TrySignal(sample, id, out var actual) && actual == 0 && sample.Values[id].UpdatedAt >= requestedAt)
-                    return;
-                if (!sample.Connected || sample.ConnectedSignalIds is { } routes && !routes.Contains(id) ||
-                    sample.Values.GetValueOrDefault(id)?.State is EN_MELSEC_CACHE_STATE.Error or EN_MELSEC_CACHE_STATE.Offline)
-                    throw new InvalidOperationException("출력 OFF 확인 실패 · " + DescribeSample(sample, id));
-                await CMelsec.WaitForStageChange(sample.Changed, 50, token).ConfigureAwait(false);
             }
         }
 
@@ -5650,14 +5546,8 @@
                     {
                         using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                         LogEvent($"CLEANUP_OUTPUT_REQUEST {SignalRoute(id)}; Logical=0");
-                        var requestedAt = DateTimeOffset.UtcNow;
                         await write(id, 0, cleanup.Token).ConfigureAwait(false);
-                        if (_confirmReviewOutputs)
-                        {
-                            await ConfirmReleasedOutput(id, requestedAt, cleanup.Token).ConfigureAwait(false);
-                            LogEvent($"CLEANUP_OUTPUT_CONFIRMED {SignalRoute(id)}; Logical=0");
-                        }
-                        else LogEvent($"CLEANUP_OUTPUT_SENT {SignalRoute(id)}; Logical=0; Readback=not requested by cleanup policy");
+                        LogEvent($"CLEANUP_OUTPUT_SENT {SignalRoute(id)}; Logical=0; Readback=not requested by cleanup policy");
                     }
                     catch (Exception exception)
                     {
@@ -5674,16 +5564,7 @@
                 Set("STOPPED", "Stage request sequence stop and cleanup confirmed.");
         }
 
-        private Task Action(string id, Func<CancellationToken, Task> action, CancellationToken token, TimeSpan? timeout = null, bool resetToWaitingOnSuccess = false)
-            => ActionWithResult(id, async ct =>
-            {
-                await action(ct).ConfigureAwait(false);
-                return null;
-            }, token, timeout, resetToWaitingOnSuccess);
-
-        private async Task<ST_MOF_UPLOAD_HOLD?> ActionWithResult(string id,
-            Func<CancellationToken, Task<ST_MOF_UPLOAD_HOLD?>> action, CancellationToken token,
-            TimeSpan? timeout = null, bool resetToWaitingOnSuccess = false)
+        private async Task Action(string id, Func<CancellationToken, Task> action, CancellationToken token, TimeSpan? timeout = null, bool resetToWaitingOnSuccess = false)
         {
             var elapsed = Stopwatch.StartNew();
             var deadline = timeout ?? TimeSpan.FromMinutes(2);
@@ -5691,19 +5572,17 @@
             try
             {
                 EnsureOpticAuto(token);
-                var result = await actions.RunWithResultAsync(id, async () =>
+                await actions.RunAsync(id, async () =>
                 {
                     using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
                     limit.CancelAfter(deadline);
                     var actionCompleted = false;
                     try
                     {
-                        var hold = await action(limit.Token).ConfigureAwait(false);
-                        if (hold is not null) return hold;
+                        await action(limit.Token).ConfigureAwait(false);
                         actionCompleted = true;
                         limit.Token.ThrowIfCancellationRequested();
                         await ReadCurrentSignals(limit.Token).ConfigureAwait(false);
-                        return null;
                     }
                     catch (OperationCanceledException error)when (!token.IsCancellationRequested && limit.IsCancellationRequested)
                     {
@@ -5729,9 +5608,7 @@
                     }
 
                 }, resetToWaitingOnSuccess).ConfigureAwait(false);
-                if (result is null)
-                    LogEvent($"ACTION_DONE {id}; ElapsedMs={elapsed.ElapsedMilliseconds}; State={(resetToWaitingOnSuccess ? "WAIT" : "DONE")}");
-                return result;
+                LogEvent($"ACTION_DONE {id}; ElapsedMs={elapsed.ElapsedMilliseconds}; State={(resetToWaitingOnSuccess ? "WAIT" : "DONE")}");
             }
             catch (Exception error)
             {
@@ -6090,7 +5967,7 @@
             await Action(CSequenceActionIds.DistortionLoad, work.Load, token).ConfigureAwait(false);
             Set("DISTORTION_CALCULATE", "Calculating design-coordinate Base-LastLoad Lagrange offsets and tolerance checks.");
             await Action(CSequenceActionIds.DistortionCalculate, work.Calculate, token).ConfigureAwait(false);
-            _requiresFreshDoReady = true;
+            _distortionNeedsDoReady = true;
             Set("DISTORTION_SAVE", "Replacing this Glass's Align Offsets and saving the audit record.");
             await Action(CSequenceActionIds.DistortionSave, work.Save, token).ConfigureAwait(false);
             await WriteConfirmed(PrcDistortionComplete, 1, token).ConfigureAwait(false);

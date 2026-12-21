@@ -12,7 +12,6 @@
     using Drilling.Common.InterLock;
     using Drilling.Common.Station;
     using Drilling.Common.Recipe;
-    using Drilling.File.Script;
     using Drilling.Common.Review;
     using Drilling.Common.Correction;
     using System.Windows.Media;
@@ -27,7 +26,9 @@
             "MAX_CELL_NUMBER", 
             "ESC_EDGE_TO_GLASS_EDGE", 
             "GLASS_CENTER_TO_SCANNER_CENTER",
-            .. CDistortionIndex.GateToRear.Select(CDistortionIndex.PairKey)
+            "DISTORTION_PAIR0_Y",
+            "DISTORTION_PAIR1_Y",
+            "DISTORTION_PAIR2_Y"
         ];
         private const int RecipeFilesPageSize = 10;
         private const int MaximumMaskingHoleCount = 3;
@@ -218,12 +219,6 @@
             }
 
             SaveCommand = new CButtonCommand(SaveCallback, _ => CanEditViewRecipe());
-            MofCheckCommand = new CButtonCommand(async _ => await CheckMof(), _ => !_checkingMof && CanEditViewRecipe());
-            ScriptReviewCommand = new CButtonCommand(async _ =>
-            {
-                var folder = new Microsoft.Win32.OpenFolderDialog { Title = "헤드별 스크립트 검토본 저장 폴더 선택" };
-                if (folder.ShowDialog() == true) await CheckMof(folder.FolderName);
-            }, _ => !_checkingMof && CanEditViewRecipe());
             async void DeleteCallback(object? arg0)
             {
                 await Delete();
@@ -577,12 +572,6 @@
         public CButtonCommand CreateCommand { get; }
         public CButtonCommand ModifyCommand { get; }
         public CButtonCommand SaveCommand { get; }
-        public CButtonCommand MofCheckCommand { get; }
-        public CButtonCommand ScriptReviewCommand { get; }
-        private bool _checkingMof;
-        private bool _savingReview;
-        public string MofCheckLabel => _checkingMof && !_savingReview ? "검사 중…" : "MOF CHECK";
-        public string ScriptReviewLabel => _savingReview ? "저장 중…" : "SCRIPT 저장";
         public CButtonCommand DeleteCommand { get; }
 
         public override async Task<CScreenViewModel> Build(CancellationToken cancellationToken = default)
@@ -1139,100 +1128,6 @@
             return value.ToString("0.######", CultureInfo.InvariantCulture);
         }
 
-        private async Task CheckMof(string? exportParent = null)
-        {
-            if (_checkingMof || !CanEditViewRecipe()) return;
-            var file = SelectedRecipeFile;
-            var epoch = Volatile.Read(ref _previewBuildEpoch);
-            var id = GetRecipeIdFromParameter(file);
-            try
-            {
-                _checkingMof = true;
-                _savingReview = exportParent != null;
-                MofCheckCommand.NotifyCanExecuteChanged();
-                ScriptReviewCommand.NotifyCanExecuteChanged();
-                OnPropertyChanged(nameof(MofCheckLabel));
-                OnPropertyChanged(nameof(ScriptReviewLabel));
-                var draft = BuildRecipeParameters(id);
-                var revision = _savedReviewOffsetPreview?.RevisionIdentity;
-                var (model, buffered) = await Task.Run(async () =>
-                {
-                    // Keep hidden recipe parameters and overlay only the rows edited in this view.
-                    var recipes = await _recipeManager.LoadRecipes().ConfigureAwait(false);
-                    var saved = recipes.SingleOrDefault(r => r.Id.Equals(id, StringComparison.OrdinalIgnoreCase))
-                        ?? throw new InvalidOperationException($"레시피를 찾을 수 없습니다. {id}");
-                    var data = CRootView.CreateProcessParameters(saved, "", "", 0, 0);
-                    foreach (var row in draft)
-                        if (!string.IsNullOrWhiteSpace(row.Key)) data[row.Key] = row.Value;
-                    var settings = _settingManager.LoadSection(EN_SETTING_TAB.Option)
-                        .Concat(_settingManager.LoadSection(EN_SETTING_TAB.Motor));
-                    foreach (var setting in settings)
-                        if (!string.IsNullOrWhiteSpace(setting.Key)) data[setting.Key] = setting.Value;
-                    data["SHIFT_OFFSET_X"] = data["SHIFT_OFFSET_Y"] = "0";
-                    var offsets = _reviewOffsetFile is null ? null : await _reviewOffsetFile.LoadLatest(id).ConfigureAwait(false);
-                    if (offsets is null) CReviewOffsetData.RemoveFromParameters(data);
-                    var parameters = offsets is null ? data : CReviewOffsetData.WithOffsets(data, offsets);
-                    var model = CStationProcess.PreviewAutoMof(id, parameters);
-                    var buffered = data.GetValueOrDefault("SCRIPT_BUFFERED_RUN_USE")?.Trim().ToUpperInvariant()
-                        is "1" or "Y" or "YES" or "TRUE" or "ON" or "USE";
-                    return (model, buffered);
-                });
-                if (!ReferenceEquals(_editScreenProvider(), this)) return;
-                bool Changed() => epoch != Volatile.Read(ref _previewBuildEpoch) || file != SelectedRecipeFile || !CanEditViewRecipe()
-                    || revision != _savedReviewOffsetPreview?.RevisionIdentity
-                    || !draft.Select(p => (p.Key, p.Value)).SequenceEqual(BuildRecipeParameters(id).Select(p => (p.Key, p.Value)));
-                if (Changed())
-                {
-                    _setStatusMessage("검사 중 레시피 또는 보정값이 변경되었습니다. MOF CHECK를 다시 실행하세요.");
-                    return;
-                }
-                // The snapshot has passed the edit/revision checks. Export never enters DoReady.
-                if (exportParent != null)
-                {
-                    var output = await Task.Run(() => CAutomation1ScriptFile.ExportMofReview(
-                        model, buffered, exportParent, CancellationToken.None));
-                    var status = output.Report.Heads.Count == 0 ? "시뮬레이터" : output.Report.Summary;
-                    var saved = $".ascript 저장 완료 · {output.Directory}";
-                    if (!ReferenceEquals(_editScreenProvider(), this) || !CanEditViewRecipe()) return;
-                    _setStatusMessage(saved);
-                    CRecipeConfirmDialog.ShowCompletion($"SCRIPT 저장 · {id}",
-                            $"{saved}\n\n{status}\n저장 요청 시점의 편집값 · AUTO 기준 · Shift 0\n검토용 파일입니다. 장비에서 실행하지 마세요.");
-                    return;
-                }
-                var result = await Task.Run(() => CAutomation1ScriptFile.PreviewMof(model, buffered, CancellationToken.None));
-                if (!ReferenceEquals(_editScreenProvider(), this)) return;
-                if (Changed())
-                {
-                    _setStatusMessage("검사 중 레시피 또는 보정값이 변경되었습니다. MOF CHECK를 다시 실행하세요.");
-                    return;
-                }
-                var title = $"MOF CHECK · {id} · AUTO 기준";
-                var message = $"{result.Summary}\n편집 중인 값과 저장된 Review 보정 기준 · Shift 0 · {result.Heads.Count} Head\n";
-                if (result.Failed)
-                {
-                    var rows = result.Heads.Where(h => h.Failed).Select(h =>
-                        (h.TimingLimit.HasValue ? $"H{h.Head:00}   시간 기준 상한 {h.TimingLimit:0.###} mm/s" : "")
-                        + (h.FieldFailure is null ? "" : (h.TimingLimit.HasValue ? "\n" : "")
-                            + (h.ShotDetail.Length > 0 ? h.ShotDetail : h.FieldFailure)));
-                    CRecipeConfirmDialog.ShowWarning(title, message + "\n" + string.Join("\n\n", rows) + "\n\n" + result.ActionText);
-                }
-                else CRecipeConfirmDialog.ShowCompletion(title, message + "\n검사만 완료했습니다. 저장과 장비 동작은 수행하지 않았습니다.");
-            }
-            catch (Exception ex)
-            {
-                if (ReferenceEquals(_editScreenProvider(), this) && file == SelectedRecipeFile && epoch == Volatile.Read(ref _previewBuildEpoch))
-                    CRecipeConfirmDialog.ShowWarning(exportParent is null ? "MOF CHECK" : "SCRIPT 저장", ex.Message);
-            }
-            finally
-            {
-                _checkingMof = _savingReview = false;
-                MofCheckCommand.NotifyCanExecuteChanged();
-                ScriptReviewCommand.NotifyCanExecuteChanged();
-                OnPropertyChanged(nameof(MofCheckLabel));
-                OnPropertyChanged(nameof(ScriptReviewLabel));
-            }
-        }
-
         private async Task Save(Func<string, string, bool>? confirm = null, Action<string, string>? warn = null, Action<string, string>? completed = null)
         {
             confirm ??= (title, message) => CRecipeConfirmDialog.ShowConfirmation(title, message);
@@ -1495,7 +1390,6 @@
         {
             SelectCommand.NotifyCanExecuteChanged();
             SaveCommand.NotifyCanExecuteChanged();
-            MofCheckCommand.NotifyCanExecuteChanged();
             ModifyCommand.NotifyCanExecuteChanged();
             DeleteCommand.NotifyCanExecuteChanged();
         }
@@ -2189,8 +2083,10 @@
 
         private static IReadOnlyList<ST_RECIPE_DISTORTION_KEY_ITEM> BuildDistortionKeyItems(IReadOnlyList<ST_RECIPE_PARAMETER_EDITOR_ITEM> managedItems)
         {
-            return CDistortionIndex.GateToRear.Select(index =>
-                new ST_RECIPE_DISTORTION_KEY_ITEM(index, FindManagedItem(managedItems, CDistortionIndex.PairKey(index)))).ToArray();
+            return Enumerable.Range(0, 3).Select(index =>
+            {
+                return new ST_RECIPE_DISTORTION_KEY_ITEM(index, FindManagedItem(managedItems, $"DISTORTION_PAIR{index}_Y"));
+            }).ToArray();
         }
 
         private static IReadOnlyList<ST_RECIPE_PARAMETER_EDITOR_ITEM> EnsureCellPlacementItems(IReadOnlyList<ST_RECIPE_PARAMETER_EDITOR_ITEM> managedItems, int cellCount)
@@ -3736,9 +3632,21 @@
 
     public sealed record ST_RECIPE_DISTORTION_KEY_ITEM(int PairIndex, ST_RECIPE_PARAMETER_EDITOR_ITEM? YItem)
     {
-        private int FirstKey => CDistortionIndex.FirstKey(PairIndex);
-        public string DisplayText => $"Index {PairIndex} (DK{FirstKey}/DK{FirstKey + 1})";
-        public string YLabel => $"{DisplayText}의 AK1 기준 설계 Y 거리입니다. 촬영 Stage Y는 Setting > Motor > ALIGN에서 설정합니다.";
+        public string DisplayText
+        {
+            get
+            {
+                return $"Group {PairIndex} · DK{PairIndex * 2 + 1}/{PairIndex * 2 + 2}";
+            }
+        }
+
+        public string YLabel
+        {
+            get
+            {
+                return $"Group {PairIndex} (DK{PairIndex * 2 + 1}/DK{PairIndex * 2 + 2})의 AK1 기준 설계 Y 거리; 실제 촬영 Stage Y와 별개";
+            }
+        }
     }
 
     public sealed class ST_RECIPE_CELL_OVERVIEW_ROW : CBindingBase

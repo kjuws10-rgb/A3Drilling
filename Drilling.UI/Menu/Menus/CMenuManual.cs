@@ -3476,12 +3476,7 @@
                 var execution = _manager.Station().RunManualMofAsync(request, heads);
                 MofRun.RefreshExecution();
                 _refreshShellStatus();
-                var hold = await execution;
-                if (hold is not null)
-                {
-                    _setStatusMessage($"스크립트 저장 완료 · {hold.StatusText}");
-                    return;
-                }
+                await execution;
                 shiftCompleted = true;
                 _setStatusMessage("MOF 가공이 완료되었습니다.");
             }

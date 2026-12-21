@@ -57,7 +57,6 @@ public sealed partial class CJhmiRecipeFile
             }
             lines.Add(line);
         }
-        NormalizeDistortionPairs(values, path);
         var recipe = LoadRecipe(path, form, token, values, recipeOnly: true)
             ?? throw new InvalidDataException("측정 대상 레시피가 없습니다.");
         return (recipe with { DistortionRevision = Convert.ToHexString(hash.GetHashAndReset()) }, lines);

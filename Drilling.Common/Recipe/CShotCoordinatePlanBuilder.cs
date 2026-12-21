@@ -47,7 +47,7 @@
             var assignmentHeadNos = Enumerable.Range(1, headCount).ToArray();
             var glassSizeX = ReadDouble(parameters, 0.0, "GLASS_SIZE_X");
             var glassSizeY = ReadDouble(parameters, 0.0, "GLASS_SIZE_Y");
-            var encoderScale = CScanEncoderScale.Resolve(parameters).Value;
+            var encoderScale = ReadDouble(parameters, 16000.0, "SCAN_ENCODER_SCALE");
             var stageScanDirectionY = ReadDirection(parameters, -1.0, "STAGE_SCAN_DIRECTION_Y");
             var scanStartDelayLengthY = Math.Abs(ReadDouble(parameters, 0.0, "SCAN_START_DELAY_LENGTH_Y"));
             var akMarginY = alignKeyMargins.Y;
@@ -125,7 +125,7 @@
                         ReadHeadCenterY(parameters, headNo), CScannerAxisTransform.Read(parameters, headNo),
                         ReadHeadDefaultOffset(parameters, headNo, "X"), ReadHeadDefaultOffset(parameters, headNo, "Y"),
                         ReadFirstBeamOffset(parameters, headNo, "X"), ReadFirstBeamOffset(parameters, headNo, "Y"),
-                        CScanEncoderScale.Resolve(parameters, headNo).Value);
+                        ReadHeadEncoderScale(parameters, headNo, encoderScale));
                 var stageShotX = scannerReferenceX;
                 var designDistanceYFromAlignKey = designShot.DesignY - akMarginY;
                 var stageShotY = ConvertRecipeYToStageY(designDistanceYFromAlignKey);
@@ -525,6 +525,11 @@
         private static double ReadFirstBeamOffset(IReadOnlyDictionary<string, string> parameters, int headNo, string axis)
         {
             return ReadDouble(parameters, 0.0, $"H{headNo:00}_FIRST_BEAM_OFFSET_{axis}");
+        }
+
+        private static double ReadHeadEncoderScale(IReadOnlyDictionary<string, string> parameters, int headNo, double defaultValue)
+        {
+            return ReadDouble(parameters, defaultValue, $"H{headNo:00}_ENCODER_SCALE", "SCAN_ENCODER_SCALE");
         }
 
         private static double ConvertRecipeYToStageY(double recipeY)
@@ -1341,39 +1346,6 @@
             }
 
             return (x, y);
-        }
-    }
-
-    /// <summary>Stage feedback in counts/mm, shared by the shot plan, MOF tracking and Review timing.</summary>
-    public static class CScanEncoderScale
-    {
-        public const string Key = "SCAN_ENCODER_SCALE";
-
-        public static (string Key, double Value) Resolve(IReadOnlyDictionary<string, string> parameters, int? headNo = null)
-        {
-            // An explicitly configured Stage scale always wins. Never mask a bad setting
-            // with a legacy head value: it would change both following and AUX timing.
-            if (parameters.TryGetValue(Key, out var raw))
-            {
-                if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var scale)
-                    || !double.IsFinite(scale) || scale is < 1 or > 1000000)
-                    throw new InvalidOperationException($"{Key} 설정을 확인하세요. 허용 범위는 1 ~ 1000000 count/mm입니다.");
-                return (Key, scale);
-            }
-
-            // Only snapshots predating the common setting use a head-specific (possibly signed) scale.
-            if (headNo.HasValue)
-            {
-                var legacyKey = $"H{headNo.Value:00}_ENCODER_SCALE";
-                if (parameters.TryGetValue(legacyKey, out raw))
-                {
-                    if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
-                        || !double.IsFinite(value) || value == 0)
-                        throw new InvalidOperationException($"{legacyKey} 설정을 확인하세요.");
-                    return (legacyKey, value);
-                }
-            }
-            return (Key, 16000.0);
         }
     }
 

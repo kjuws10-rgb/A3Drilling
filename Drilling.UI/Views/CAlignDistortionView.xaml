@@ -67,7 +67,7 @@
                     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <StackPanel>
                         <TextBlock Text="Action" Style="{StaticResource PanelTitle}" FontSize="18" />
-                        <TextBlock Text="Distortion Index   ·   Gate → Rear" FontSize="16" FontWeight="SemiBold" Margin="0,6,0,6"
+                        <TextBlock Text="DK Select" FontSize="16" FontWeight="SemiBold" Margin="0,6,0,6"
                                    Foreground="{DynamicResource TextPrimaryBrush}" />
                         <ItemsControl x:Name="DkSelectItems" ItemsSource="{Binding DkSelections}">
                             <ItemsControl.ItemsPanel>

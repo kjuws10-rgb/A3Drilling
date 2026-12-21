@@ -99,10 +99,10 @@ internal static class OpticAutoTests
             if (id == PrcAble && value == 1) words[StgStart] = 1;
             return Task.CompletedTask;
         }
-        Task<ST_MOF_UPLOAD_HOLD?> RunAction(CancellationToken token)
+        Task RunAction(CancellationToken token)
         {
             Interlocked.Increment(ref actions);
-            return Task.FromResult<ST_MOF_UPLOAD_HOLD?>(null);
+            return Task.CompletedTask;
         }
         var sequence = new CStageRequestSequence(Read, Write, new(), message =>
         {
@@ -177,7 +177,7 @@ internal static class OpticAutoTests
 
     private static void StartCycle(CStageRequestSequence sequence)
     {
-        static Task<ST_MOF_UPLOAD_HOLD?> Done(CancellationToken _) => Task.FromResult<ST_MOF_UPLOAD_HOLD?>(null);
+        static Task Done(CancellationToken _) => Task.CompletedTask;
         sequence.Start(Done, Done, Done, Done, loadLatestScripts: Done);
     }
 

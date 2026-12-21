@@ -20,17 +20,9 @@ internal static class DistortionSaveTests
         foreach (var scenario in Enum.GetValues<Scenario>())
         {
             var root = Directory.CreateTempSubdirectory("distortion-save-");
-            try { await CheckCycle(root, scenario, scenario == Scenario.Normal ? 2 : 0); }
+            try { await CheckCycle(root, scenario); }
             finally { root.Delete(recursive: true); }
         }
-        // Exercise sparse and asymmetric physical row masks as well as the middle pair.
-        foreach (int mask in new[] { 0, 1, 3, 4, 5, 6, 7 })
-        {
-            var root = Directory.CreateTempSubdirectory("distortion-mask-");
-            try { await CheckCycle(root, Scenario.Normal, mask); }
-            finally { root.Delete(recursive: true); }
-        }
-        Console.WriteLine("PASS all 8 DK masks in V1, legacy audit, Main and Correction");
         Console.WriteLine("PASS Distortion calculation, recipe, cache, audit, DoReady and model pitch");
         Console.WriteLine("PASS Distortion cancellation, recipe conflict, write lock, blocked audit, missing/duplicate shots");
         Console.WriteLine("PASS Distortion legacy, Init, Main and Correction restore and Step 2 inputs");
@@ -39,7 +31,7 @@ internal static class DistortionSaveTests
 
     // Only the frozen input and camera readings are synthetic. Exercise the actual calculation,
     // recipe manager, JHMI CSV, audit writer and next-cycle request without opening a device.
-    private static async Task CheckCycle(DirectoryInfo root, Scenario scenario, int mask)
+    private static async Task CheckCycle(DirectoryInfo root, Scenario scenario)
     {
         var config = root.CreateSubdirectory("Config");
         var path = Path.Combine(config.CreateSubdirectory("RECIPE").FullName, Id + ".csv");
@@ -53,12 +45,12 @@ internal static class DistortionSaveTests
         // The old shared pitch must not crop shots from a model whose pitch is smaller.
         if (scenario == Scenario.OldPitch) values.Add("PROCESS,PITCH,2");
         var results = new Dictionary<string, double>();
-        var groups = new[] { 3, 2, 1 }.Where((_, slot) => (mask & (1 << slot)) != 0).ToArray();
+        int[] groups = scenario == Scenario.Normal ? [1] : [];
         foreach (var name in new[] { "AK1", "AK2", "AK3", "AK4", "DK1", "DK2", "DK3", "DK4", "DK5", "DK6" })
         {
             values.Add($"PROCESS,ALIGNBASE_{name}_X,1");
             values.Add($"PROCESS,ALIGNBASE_{name}_Y,1");
-            if (name.StartsWith("DK", StringComparison.Ordinal) && (mask & (1 << ((name[2] - '1') / 2))) == 0) continue;
+            if (name.StartsWith("DK", StringComparison.Ordinal) && (groups.Length == 0 || name is not ("DK3" or "DK4"))) continue;
             // The raw LastLoad has a fourth decimal; rounded shot offsets cannot recover this value.
             results[$"ALIGNBASE_{name}_X"] = 0.9877;
             results[$"ALIGNBASE_{name}_Y"] = 1.0207;
@@ -189,7 +181,6 @@ internal static class DistortionSaveTests
             legacy.LastLoads["ALIGNBASE_AK1_X"] == 0.988, "legacy audit restore");
         CheckDisplay(fresh, legacy!);
         File.WriteAllBytes(path, backup);
-        if (mask != 2) return;
 
         // Saving an editor draft without the snapshot must not discard prior measurements.
         var draft = (await restarted.LoadRecipes()).Single() with { SavedDistortion = null };
@@ -278,11 +269,7 @@ internal static class DistortionSaveTests
                     Require(main.Header.Contains("저장본") && main.Preview.IsSavedLastLoad &&
                         main.Preview.LastLoadedAt == frame.LoadedAt &&
                         main.Preview.Keys.First(k => k.Name == "AK1").LastLoadRawX == 0.9877 &&
-                        main.Preview.DkSelections.Where(d => d.IsSelected).Select(d => d.Index).SequenceEqual(groups),
-                        "Main restored frame");
-                    main.Apply(frame, false);
-                    Require(main.Preview.DkSelections.Where(d => d.IsSelected).Select(d => d.Index).SequenceEqual(groups),
-                        "Main live index");
+                        main.Preview.DkSelections[1].IsSelected, "Main restored frame");
                     main.Apply(null);
                     Require(!main.Preview.IsSavedLastLoad && main.Preview.LastLoadedAt == null, "Main clear");
                     var panel = new CAlignDistortionPanel(_ => Task.CompletedTask);
@@ -296,8 +283,6 @@ internal static class DistortionSaveTests
                     panel.Update(savedRecipe, fractional, frame.AlignKeyMargins);
                     Require(!panel.IsSavedLastLoad, "new Stage Y mismatch accepted");
                     Update(savedRecipe);
-                    Require(panel.DkSelections.Select(d => d.Index).SequenceEqual(new[] { 3, 2, 1 }) &&
-                        panel.DkSelections.Where(d => d.IsSelected).Select(d => d.Index).SequenceEqual(groups), "Correction restored index");
                     Require(panel.IsSavedLastLoad && !panel.BaseActionCommand.CanExecute("OFFSET_APPLY") &&
                         !panel.BaseActionCommand.CanExecute("LOAD_TO_BASE"), "saved readings treated as live data");
                     var freshTime = frame.LoadedAt!.Value.AddMinutes(1);

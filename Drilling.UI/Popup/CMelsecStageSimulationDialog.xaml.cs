@@ -156,8 +156,7 @@
             }
 
             var values = interfaces.Melsec.GetCachedSnapshot(out var map);
-            var signals = map.Where(row => CMelsec.IsStageGlassDataSimulationValue(row) || CMelsec.IsStageFlowSimulationSignal(row) || CMelsec.IsStageSimulationSignal(row) || CMelsec.IsStageAlignSimulationSignal(row) || CMelsec.IsStageProtectWindowSimulationSignal(row) || CMelsec.IsDistortionMeasurementSimulationValue(row)).OrderBy(row => ScenarioOrder(row.Group)).ThenBy(row => row.DeviceNo).ThenBy(row => SignalOrder(row.Id))
-                .ThenBy(row => CDistortionSignalOrder.Rank(row.Id)).ThenBy(row => row.Id).ToArray();
+            var signals = map.Where(row => CMelsec.IsStageGlassDataSimulationValue(row) || CMelsec.IsStageFlowSimulationSignal(row) || CMelsec.IsStageSimulationSignal(row) || CMelsec.IsStageAlignSimulationSignal(row) || CMelsec.IsStageProtectWindowSimulationSignal(row) || CMelsec.IsDistortionMeasurementSimulationValue(row)).OrderBy(row => ScenarioOrder(row.Group)).ThenBy(row => row.DeviceNo).ThenBy(row => SignalOrder(row.Id)).ThenBy(row => row.Id).ToArray();
             if (!_map.SequenceEqual(signals))
             {
                 _map = signals;
@@ -314,14 +313,7 @@
             {
                 var parts = data.Id.Split('_'); var position = int.Parse(parts[1].AsSpan(3), CultureInfo.InvariantCulture);
                 var camera = int.Parse(parts[2].AsSpan(3, 1), CultureInfo.InvariantCulture); var axis = data.Id[^1];
-                if (position == 0)
-                    Name = $"AK{camera} {axis} (mm)";
-                else
-                {
-                    var index = CDistortionIndex.FromResultPosition(position);
-                    var key = CDistortionIndex.FirstKey(index) + (camera == 2 ? 0 : 1);
-                    Name = $"Index {index} / DK{key} {axis} (mm)";
-                }
+                Name = position == 0 ? $"AK{camera} {axis} (mm)" : $"Group {position - 1} / DK{(position - 1) * 2 + (camera == 2 ? 1 : 2)} {axis} (mm)";
             }
             Address = CMelsec.IsSimulationOnlyRoute(data) ? $"MELSEC_{data.DeviceNo} / SIM ONLY" : $"MELSEC_{data.DeviceNo} / {data.Address}";
             Description = data.Description;

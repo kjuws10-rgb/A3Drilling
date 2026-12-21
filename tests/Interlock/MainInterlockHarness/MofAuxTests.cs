@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.IO;
 using Drilling.Common.Managers;
 using Drilling.Common.Recipe;
@@ -42,21 +41,6 @@ internal static class MofAuxTests
                 CheckWaits(Generate(Model(automatic, commonFlip: "OFF")), true);
                 Require(on.Where(IsMove).SequenceEqual(off.Where(IsMove)), "FLIP changed the scanner path.");
 
-                // H01=1000 remains the fallback only when SCAN_ENCODER_SCALE is absent.
-                Require(on.Contains(ScaleCommand("GX1", 1000)), "head-only scale lost");
-                var mixed = Model(automatic, scanScale: "16000");
-                Require(mixed.HeadPlans.Single().Shots.Select(s => s.EncoderWaitPosition)
-                    .SequenceEqual(new double[] { -480000, -1440000 }), $"{folder} incorrect 30/90 mm counts");
-                var common = Generate(mixed);
-                Require(common.Contains(ScaleCommand("GX1", 16000)) && !common.Contains(ScaleCommand("GX1", 1000)),
-                    $"{folder} used the head scale instead of Scan Encoder Scale");
-                CheckWaits(common, true, 16000);
-                Require(on.Where(IsMove).SequenceEqual(common.Where(IsMove)), $"{folder} encoder scale changed scanner positions");
-                // A different shared value must also update the denominator and every wait.
-                var changed = Generate(Model(automatic, headFlip: "OFF", scanScale: "12000"));
-                Require(changed.Contains(ScaleCommand("GX1", 12000)), $"{folder} ignored edited Scan Encoder Scale");
-                CheckWaits(changed, false, 12000);
-
                 var origin = head.Shots[0] with { EncoderWaitPosition = 0, ScannerGy = 0 };
                 var zero = Generate(positive with { HeadPlans = [head with { Shots = [origin] }] });
                 Require(!zero.Any(IsAux), "Zero must not produce an AUX wait.");
@@ -64,7 +48,6 @@ internal static class MofAuxTests
                 Require(!sim.Any(IsAux) && sim.Count(line => line == "wait(false, 5)") == 2, "Simulator waits changed.");
             }
             Console.WriteLine("PASS MOF AUX config, AUTO/manual standard/buffered, startup/transition/shots, FLIP precedence, zero and simulator");
-            Console.WriteLine("PASS MOF scan scale overrides H01 in AUTO/manual standard/buffered, all AUX waits and unchanged scanner path");
         }
         finally { root.Delete(recursive: true); }
     }
@@ -84,9 +67,7 @@ internal static class MofAuxTests
             Require(item.Use && item.Value == "ON" && item.DefaultValue == "ON" && saved.Contains($"OPTION,{key},ON"), key);
         }
 
-        var scanScale = options.Single(p => p.Key == "SCAN_ENCODER_SCALE" && p.Use).Value;
-        var countsPerMm = double.Parse(scanScale, CultureInfo.InvariantCulture);
-        var single = Model(scanScale: scanScale);
+        var single = Model();
         var parameters = new Dictionary<string, string>(single.Parameters, StringComparer.OrdinalIgnoreCase);
         foreach (var item in options.Where(p => p.Use)) parameters[item.Key] = item.Value;
         parameters["AUTOMATION1_SIMULATOR_USE"] = "OFF";
@@ -94,12 +75,7 @@ internal static class MofAuxTests
         var plans = Enumerable.Range(1, 8).Select(n => single.HeadPlans.Single() with
         {
             HeadNo = n, AutomationNo = (n - 1) / 4, TaskNo = (n - 1) % 4 + 1, ScriptFileName = $"PROCESS_H{n:00}.ascript",
-            Shots = single.HeadPlans.Single().Shots.Select(shot => shot with
-            {
-                HeadNo = n,
-                ScannerGx = CScannerAxisTransform.Read(parameters, n).Apply(shot.ScannerGx, shot.ScannerGy).X,
-                ScannerGy = CScannerAxisTransform.Read(parameters, n).Apply(shot.ScannerGx, shot.ScannerGy).Y
-            }).ToArray()
+            Shots = single.HeadPlans.Single().Shots.Select(shot => shot with { HeadNo = n }).ToArray()
         }).ToArray();
         var model = single with { HeadPlans = plans, Parameters = parameters };
         var files = new CAutomation1ScriptFile(Path.Combine(root.FullName, "EightHeads"));
@@ -108,13 +84,10 @@ internal static class MofAuxTests
         Require(loaded.HeadScripts.Count == 8 && loaded.MofReadyRunId == built.MofReadyRunId, "8 head replay");
         foreach (var script in loaded.HeadScripts)
         {
-            var lines = File.ReadAllLines(script.FilePath);
-            var waits = lines.Where(IsAux).ToArray();
+            var waits = File.ReadLines(script.FilePath).Where(IsAux).ToArray();
             var axis = parameters[$"H{script.HeadNo:00}_ENCODER_AXIS"];
-            Require(lines.Contains(ScaleCommand(axis, countsPerMm)), $"Scale {axis}");
-            var lastWait = (90 * countsPerMm).ToString("0.######", CultureInfo.InvariantCulture);
             Require(waits.Length >= 2 && waits.All(line => line.StartsWith($"wait(StatusGetAxisItem({axis}, AxisStatusItem.AuxiliaryFeedback) >= ", StringComparison.Ordinal))
-                && waits[^1].EndsWith($">= {lastWait})", StringComparison.Ordinal), $"AUX {axis}");
+                && waits[^1].EndsWith(">= 90000)", StringComparison.Ordinal), $"AUX {axis}");
         }
         Console.WriteLine("PASS H01-H08 configured axes and buffered replay");
     }
@@ -122,7 +95,7 @@ internal static class MofAuxTests
     // Two one-shot cells. With 10 mm jumps, 30 and 90 mm yield two leading waits,
     // both shot waits and five intermediate waits across a gap larger than 110/2 mm.
     internal static ST_PROCESS_MODEL Model(bool automatic = true, string? headFlip = "ON",
-        string commonFlip = "ON", bool simulator = false, string? scanScale = null, string headScale = "1000")
+        string commonFlip = "ON", bool simulator = false)
     {
         var settings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -133,13 +106,11 @@ internal static class MofAuxTests
             ["SPLITED_BEAM_COUNT"] = "1", ["CELL1_ALIGN_TO_1ST_PIXEL_X"] = "10", ["CELL2_ALIGN_TO_1ST_PIXEL_X"] = "10",
             ["CELL1_ALIGN_TO_1ST_PIXEL_Y"] = "30", ["CELL2_ALIGN_TO_1ST_PIXEL_Y"] = "90",
             ["H01_X_AXIS"] = "GX1", ["H01_Y_AXIS"] = "GY1", ["H01_ENCODER_AXIS"] = "GX1",
-            ["H01_SCAN_FIELD_WIDTH_X"] = "110", ["H01_ENCODER_SCALE"] = headScale,
-            ["STAGE_SPEED"] = "100", ["H01_SCAN_FIELD_HEIGHT_Y"] = "55",
+            ["H01_SCAN_FIELD_WIDTH_X"] = "110", ["H01_ENCODER_SCALE"] = "1000",
             ["STAGE_SCAN_DIRECTION_Y"] = "-1", ["SCAN_START_JUMP_STEP"] = "10",
             ["SCAN_ENCODER_FEEDBACK_FLIP"] = commonFlip, ["AUTOMATION1_SIMULATOR_USE"] = simulator ? "ON" : "OFF"
         };
         if (headFlip != null) settings["H01_ENCODER_FEEDBACK_FLIP"] = headFlip;
-        if (scanScale != null) settings["SCAN_ENCODER_SCALE"] = scanScale;
         var plan = automatic ? CShotCoordinatePlanBuilder.Build(settings) : CShotCoordinatePlanBuilder.BuildManualMof(settings);
         var head = new ST_HEAD_PROCESS_PLAN(1, 1, 200, 1, 900, 1500, 100, 100, 100, 10, 100, 0, plan.Shots);
         return new ST_PROCESS_MODEL("P", "R", "G", "L", [head], settings, DateTimeOffset.UtcNow) { IsAutoRun = automatic };
@@ -148,14 +119,11 @@ internal static class MofAuxTests
     private static bool IsAux(string line) => line.Contains("AxisStatusItem.AuxiliaryFeedback", StringComparison.Ordinal);
     private static bool IsMove(string line) => line.StartsWith("MoveRapid(", StringComparison.Ordinal);
 
-    private static string ScaleCommand(string axis, double countsPerMm) =>
-        FormattableString.Invariant($"GalvoEncoderScaleFactorSet({axis}, ParameterGetAxisValue({axis}, AxisParameter.CountsPerUnit) / {countsPerMm:0.######})");
-
-    private static void CheckWaits(string[] script, bool positive, int countsPerMm = 1000)
+    private static void CheckWaits(string[] script, bool positive)
     {
         string comparison = positive ? ">= " : "<= -";
         var expected = Enumerable.Range(1, 9).Select(i =>
-            $"wait(StatusGetAxisItem(GX1, AxisStatusItem.AuxiliaryFeedback) {comparison}{i * 10 * countsPerMm})");
+            $"wait(StatusGetAxisItem(GX1, AxisStatusItem.AuxiliaryFeedback) {comparison}{i * 10000})");
         Require(script.Where(IsAux).SequenceEqual(expected), $"Wrong AUX wait sequence ({comparison}): {string.Join(", ", script.Where(IsAux))}");
     }
 
