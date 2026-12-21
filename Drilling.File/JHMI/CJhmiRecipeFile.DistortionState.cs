@@ -78,7 +78,9 @@ public sealed partial class CJhmiRecipeFile
             foreach (var name in names)
             foreach (var axis in new[] { "X", "Y" })
                 if (!data.Readings.TryGetValue($"ALIGNBASE_{name}_{axis}", out var v) || !double.IsFinite(v)) return null;
-            return new(data.RunId, display, data.GlassId, Array.AsReadOnly(data.Groups),
+            // The signed V1 payload stores physical slots. Convert only after verification.
+            var indices = Array.AsReadOnly(data.Groups.Select(CDistortionIndex.FromSlot).ToArray());
+            return new(data.RunId, display, data.GlassId, indices,
                 new System.Collections.ObjectModel.ReadOnlyDictionary<string, double>(data.Readings), data.LoadedAt)
             {
                 StageYPositions = Array.AsReadOnly(data.StageY), AlignKeyMargins = data.Margins,

@@ -113,7 +113,7 @@ internal static class CLegacyDistortionRestore
             var left = keys[$"DK{2 * group + 1}"];
             var right = keys[$"DK{2 * group + 2}"];
             if (left.Selected != right.Selected || left.Y != right.Y) return null;
-            if (left.Selected) groups.Add(group);
+            if (left.Selected) groups.Add(CDistortionIndex.FromSlot(group));
             stages[group] = CAlignShotOffsetData.RoundValue(keys["AK2"].Y - left.Y);
         }
         var geometry = CAlignKeyGeometry.Create(parameters, stages, margins);
