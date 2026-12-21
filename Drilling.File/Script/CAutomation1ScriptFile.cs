@@ -114,14 +114,13 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             token.ThrowIfCancellationRequested();
             var lines = BuildHeadLines(model, head, createdAt, buffered, 1L, IsMofLaserEnabled(model), out _);
             if (!simulation) checks.Add(CheckMofTiming(lines, model.Parameters, head.HeadNo, token, head.Shots));
-            if (review is not null) SaveHeldScript(review, head.ScriptFileName, lines, token);
+            if (review is not null) SaveHeldScript(review, head.ScriptFileName, lines, "Offline export", token);
         }
         return new CMofPreflight(checks);
     }
 
-    // Mark only the existing file header. Preserve executable syntax and all original line
-    // numbers for offline inspection, without making the set eligible for equipment transfer.
-    private static void SaveHeldScript(string directory, string name, IEnumerable<string> lines, CancellationToken token)
+    // Replace the existing readiness comment, never prepend text to the script or issue a ready header.
+    private static void SaveHeldScript(string directory, string name, IEnumerable<string> lines, string reason, CancellationToken token)
     {
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, Path.GetFileName(name));
@@ -129,14 +128,28 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         using (var writer = new StreamWriter(pending, false, Encoding.UTF8))
         {
             int i = 0;
+            var marked = false;
+            var commentBreak = Environment.NewLine + "// ";
             foreach (var line in lines)
             {
-                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                if (i++ == 0) writer.Write(CMofScriptPath.UploadHoldMarker + " ");
-                writer.WriteLine(line);
+                if ((i++ & 1023) == 0) token.ThrowIfCancellationRequested();
+                if (!marked && line.StartsWith("// MOF Ready: GlobalInteger[", StringComparison.Ordinal))
+                {
+                    writer.WriteLine($"{CMofScriptPath.UploadHoldMarker} DO NOT RUN. {reason}. Check settings and rebuild via DoReady.");
+                    marked = true;
+                }
+                else
+                {
+                    // A copy opened outside this app must never move axes or fire a laser.
+                    // Keep one physical line per original line, including embedded newlines.
+                    if (line.Length != 0 && !line.StartsWith("//", StringComparison.Ordinal)) writer.Write("// ");
+                    writer.WriteLine(line.ReplaceLineEndings(commentBreak));
+                }
             }
         }
         token.ThrowIfCancellationRequested();
+        if (!CMofScriptPath.IsHeld(pending))
+            throw new InvalidDataException($"MOF 검토용 표시를 확인할 수 없습니다. 스크립트 헤더를 확인하세요. {name}");
         System.IO.File.Move(pending, path);
     }
 
@@ -177,7 +190,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             var pending = head.FilePath + CMofScriptPath.PendingSuffix;
             if (report.Failed)
             {
-                SaveHeldScript(targetDirectory, head.FileName, System.IO.File.ReadLines(pending), cancellationToken);
+                SaveHeldScript(targetDirectory, head.FileName, System.IO.File.ReadLines(pending),
+                    "MOF timing or field limit exceeded", cancellationToken);
                 System.IO.File.Delete(pending);
             }
             else System.IO.File.Move(pending, head.FilePath);
@@ -227,13 +241,18 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         var manifest = Path.Combine(directory, ProcessCoordinateListFileName);
         // Older marked sets stay ineligible even if a manifest was copied beside them.
         var legacy = Path.Combine(directory, CMofScriptPath.ReviewFolder, "MOF_CHECK.txt");
-        var hasManifest = System.IO.File.Exists(manifest);
-        if (System.IO.File.Exists(legacy) || (!hasManifest && Directory.EnumerateFiles(directory, "*.ascript").Any(CMofScriptPath.IsHeld)))
+        var heldFile = System.IO.File.Exists(legacy) ? legacy
+            : Directory.EnumerateFiles(directory, "*.ascript").FirstOrDefault(CMofScriptPath.IsHeld);
+        if (heldFile is not null)
         {
-            const string reason = "최근 회차는 업로드 보류 상태입니다. 조건 확인 후 DoReady를 다시 진행하세요.";
-            throw new CMofPreflightException($"{reason} · {directory}", reason, reason) { ReviewDirectory = directory };
+            return new(Path.GetFileName(heldFile), heldFile, 0, Directory.GetCreationTimeUtc(directory), [])
+            {
+                MofReadyRunId = 0,
+                UploadHold = new(directory, "최근 회차는 업로드 보류 상태입니다.", "",
+                    "MOF 추종 시간과 가공 폭을 확인하고 DoReady에서 다시 생성하세요.")
+            };
         }
-        if (!hasManifest)
+        if (!System.IO.File.Exists(manifest))
             throw new InvalidDataException("마지막 스크립트 생성이 완료되지 않았습니다. 생성 오류를 확인하고 DoReady를 다시 진행해 주세요.");
         var lines = System.IO.File.ReadAllLines(manifest);
         string Header(string key) => lines.FirstOrDefault(line => line.StartsWith(key + "=", StringComparison.Ordinal))?[(key.Length + 1)..]
@@ -247,6 +266,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         var simulatorMode = ReadBool(common, false, Automation1SimulatorUseKey);
         long? readyRunId = null;
         var checks = new List<CMofHeadCheck>();
+        var pendingReplays = new List<(int Index, string Text, Encoding Encoding)>();
         for (var i = 0; i < lines.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -289,26 +309,45 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             readyRunId = headRunId;
             var suppressed = i + 1 < lines.Length && lines[i + 1].StartsWith(SuppressedShotLines, StringComparison.Ordinal)
                 ? lines[++i][SuppressedShotLines.Length..] : "";
-            var replayPath = checks.Any(check => check.Failed) ? filePath : PrepareMofReplay(filePath, script, laserEnabled, suppressed, newline, reader.CurrentEncoding, cancellationToken);
-            heads.Add(new(headNo, controller, task, fileName, replayPath, shots, lineCount, createdAt));
+            if (PrepareMofReplay(filePath, script, laserEnabled, suppressed, cancellationToken) && !checks.Any(check => check.Failed))
+                pendingReplays.Add((heads.Count, string.Join(newline, script), reader.CurrentEncoding));
+            heads.Add(new(headNo, controller, task, fileName, filePath, shots, lineCount, createdAt));
         }
-        new CMofPreflight(checks).RequireValid();
         var expectedHeads = processModel.HeadPlans.Where(head => ReadBool(processModel.Parameters, true, CreateHeadKeys(head.HeadNo, "USE")) && head.Shots.Count > 0).Select(head => head.HeadNo).Order().ToArray();
         if (heads.Count != int.Parse(Header("HeadScriptCount"), CultureInfo.InvariantCulture) || heads.Count == 0
             || !heads.Select(head => head.HeadNo).Order().SequenceEqual(expectedHeads)
             || heads.Select(head => (head.AutomationNo, head.TaskNo)).Distinct().Count() != heads.Count)
             throw new InvalidDataException("마지막 스크립트 세트의 Head/Task 구성이 현재 가공 대상과 일치하지 않습니다: " + manifest);
+        cancellationToken.ThrowIfCancellationRequested();
+        var report = new CMofPreflight(checks);
+        if (report.Failed)
+            return new(ProcessCoordinateListFileName, manifest, heads.Sum(head => head.TotalShots), createdAt, [])
+            {
+                MofReadyRunId = 0,
+                UploadHold = new(directory, report.Summary, report.Details, report.ActionText)
+            };
+
+        // 마지막 Head가 보류되면 앞쪽 Head의 실행용 사본도 남기지 않는다.
+        foreach (var replay in pendingReplays)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var head = heads[replay.Index];
+            var folder = Path.Combine(directory, laserEnabled ? "ReplayLaserOn" : "ReplayLaserOff");
+            Directory.CreateDirectory(folder);
+            var copy = Path.Combine(folder, head.FileName);
+            System.IO.File.WriteAllText(copy, replay.Text, replay.Encoding);
+            heads[replay.Index] = head with { FilePath = copy };
+        }
         // @보호 [스크립트] 구성검증 - 현재 Head/Controller/Task와 MOF RunId가 모두 일치해야 저장 Script를 재실행한다.
         return new(ProcessCoordinateListFileName, manifest, heads.Sum(head => head.TotalShots), createdAt, heads) { MofReadyRunId = readyRunId!.Value };
     }
 
-    private static string PrepareMofReplay(string path, string[] lines, bool laserEnabled, string suppressed,
-        string newline, Encoding encoding, CancellationToken token)
+    private static bool PrepareMofReplay(string path, string[] lines, bool laserEnabled, string suppressed, CancellationToken token)
     {
         // @파일 [스크립트] Process 단독 - 직전 회차의 좌표와 RunId를 보존하고, 출력 변경이 필요할 때만 실행용 사본을 만든다.
         if (laserEnabled)
         {
-            if (suppressed.Length == 0) return path;
+            if (suppressed.Length == 0) return false;
             // @보호 [스크립트] 조사복원 - OFF로 생성할 때 기록한 조사 시작만 복원한다. 마스킹, 일반 OFF, 종료 OFF는 그대로 둔다.
             foreach (var entry in suppressed.Split(','))
             {
@@ -335,14 +374,9 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
                 lines[i] = $"GalvoLaserOutput({output.Groups[1].Value},GalvoLaser.Off)";
                 changed = true;
             }
-            if (!changed) return path;
+            return changed;
         }
-
-        var folder = Path.Combine(Path.GetDirectoryName(path)!, laserEnabled ? "ReplayLaserOn" : "ReplayLaserOff");
-        Directory.CreateDirectory(folder);
-        var copy = Path.Combine(folder, Path.GetFileName(path));
-        System.IO.File.WriteAllText(copy, string.Join(newline, lines), encoding);
-        return copy;
+        return true;
     }
 
     private static IReadOnlyList<string> BuildShotCoordinateCsvLines(ST_PROCESS_MODEL processModel, DateTimeOffset createdAt, IReadOnlyList<ST_HEAD_PROCESS_PLAN> activeHeads)

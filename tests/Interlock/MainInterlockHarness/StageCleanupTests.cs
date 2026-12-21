@@ -129,7 +129,7 @@ internal static class StageCleanupTests
             if (value != 0) highWrites++;
             return Task.CompletedTask;
         }
-        static Task Done(CancellationToken _) => Task.CompletedTask;
+        static Task<ST_MOF_UPLOAD_HOLD?> Done(CancellationToken _) => Task.FromResult<ST_MOF_UPLOAD_HOLD?>(null);
         var alarms = new List<string>();
         var sequence = new CStageRequestSequence(Read, Write, new(), _ => { },
             stopTasks: _ => ++stops == 1 && failCleanup

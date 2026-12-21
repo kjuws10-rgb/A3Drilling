@@ -22,7 +22,7 @@
         public ST_MANUAL_MOF_STATUS ManualMofStatus => _processStation.ManualMofStatus;
         public ST_MANUAL_MOF_COMPLETION? LastCompletedManualMof => _processStation.LastCompletedManualMof;
 
-        public Task RunManualMofAsync(ST_STAGE_PROCESS_REQUEST request, IReadOnlySet<int> heads, CancellationToken token = default) => _processStation.RunManualMofAsync(request, heads, token);
+        public Task<ST_MOF_UPLOAD_HOLD?> RunManualMofAsync(ST_STAGE_PROCESS_REQUEST request, IReadOnlySet<int> heads, CancellationToken token = default) => _processStation.RunManualMofAsync(request, heads, token);
         public Task StopManualMofAsync() => _processStation.StopManualMofAsync();
         public CStageRequestSequence StageRequests => _processStation.StageRequests;
         public bool CanReset => _processStation.CanReset;
@@ -201,7 +201,17 @@
             action();
             return Task.CompletedTask;
         }).GetAwaiter().GetResult();
-        public async Task RunAsync(string id, Func<Task> action, bool resetToWaitingOnSuccess = false)
+        public Task RunAsync(string id, Func<Task> action, bool resetToWaitingOnSuccess = false)
+        {
+            ArgumentNullException.ThrowIfNull(action);
+            return RunWithResultAsync(id, async () =>
+            {
+                await action().ConfigureAwait(false);
+                return null;
+            }, resetToWaitingOnSuccess);
+        }
+
+        public async Task<ST_MOF_UPLOAD_HOLD?> RunWithResultAsync(string id, Func<Task<ST_MOF_UPLOAD_HOLD?>> action, bool resetToWaitingOnSuccess = false)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(id);
             ArgumentNullException.ThrowIfNull(action);
@@ -214,13 +224,12 @@
 
             try
             {
-                await action().ConfigureAwait(false);
-                Finish(resetToWaitingOnSuccess ? EN_SEQUENCE_ACTION_STATE.Waiting : EN_SEQUENCE_ACTION_STATE.Completed, "");
-            }
-            catch (CMofPreflightException exception)
-            {
-                Finish(EN_SEQUENCE_ACTION_STATE.Stopped, exception.Message);
-                throw;
+                var hold = await action().ConfigureAwait(false);
+                if (hold is not null)
+                    Finish(EN_SEQUENCE_ACTION_STATE.Stopped, hold.StatusText);
+                else
+                    Finish(resetToWaitingOnSuccess ? EN_SEQUENCE_ACTION_STATE.Waiting : EN_SEQUENCE_ACTION_STATE.Completed, "");
+                return hold;
             }
             catch (OperationCanceledException exception)
             {
@@ -345,18 +354,14 @@
     {
         public long MofReadyRunId { get; init; }
         public ST_MOF_UPLOAD_HOLD? UploadHold { get; init; }
-
-        // A complete local set can still be ineligible for controller transfer.
-        public void RequireUploadable()
-        {
-            if (UploadHold is not { } hold) return;
-            throw new CMofPreflightException(
-                $"스크립트 저장 완료 · {hold.Directory}{Environment.NewLine}{hold.Summary}{Environment.NewLine}{hold.Details}{Environment.NewLine}{hold.ActionText}",
-                hold.Summary, hold.ActionText) { ReviewDirectory = hold.Directory };
-        }
+        internal IEnumerable<ST_HEAD_SCRIPT_RESULT> RunnableHeads =>
+            UploadHold is null ? HeadScripts.Where(head => head.TotalShots > 0) : [];
     }
 
-    public sealed record ST_MOF_UPLOAD_HOLD(string Directory, string Summary, string Details, string ActionText);
+    public sealed record ST_MOF_UPLOAD_HOLD(string Directory, string Summary, string Details, string ActionText)
+    {
+        public string StatusText => $"업로드·가공 보류 · {Summary} · {Directory}";
+    }
 
     public sealed record ST_HEAD_SCRIPT_RESULT(int HeadNo, int AutomationNo, int TaskNo, string FileName, string FilePath, int TotalShots, int TotalLines, DateTimeOffset CreatedAt);
     public enum EN_AEROTECH_PSO_MODE

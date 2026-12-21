@@ -239,8 +239,6 @@
         public ST_CURRENT_ALARM_SNAPSHOT GetCurrentSnapshot() => Volatile.Read(ref _current);
         public void SetSequenceFailure(CSequenceFailureException failure)
         {
-            // An inspection-only stop is not a failed controller upload.
-            if (failure.IsMofReviewOnly) return;
             // Definitions are already loaded at startup. This lookup never rereads the CSV.
             var rows = GetDefinitionsSnapshot().Rows;
             var id = rows.Any(row => row.Id == failure.AlarmId) ? failure.AlarmId
@@ -710,7 +708,6 @@
         public string Scenario { get; }
         public string Subject { get; }
         public string Kind { get; }
-        public bool IsMofReviewOnly => Subject == CSequenceActionIds.BuildUploadScript && InnerException is CMofPreflightException;
         public string AlarmId => Subject.Length == 0 ? $"SEQ_{Scenario}_NG" : $"SEQ_{Scenario}_{Subject}_{Kind}";
         public static string ActionScenario(string id) => id.StartsWith("MOVE_", StringComparison.Ordinal) ? "PROCESS_MOVE"
             : id.StartsWith("DISTORTION_", StringComparison.Ordinal) ? "DISTORTION"

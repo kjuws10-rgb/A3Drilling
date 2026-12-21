@@ -1,5 +1,3 @@
-using Drilling.Common.Automation;
-
 namespace Drilling.File.Script;
 
 public sealed record CMofHeadCheck(int Head, double Speed, double? TimingLimit, string? TimingFailure,
@@ -36,10 +34,4 @@ public sealed class CMofPreflight(IReadOnlyList<CMofHeadCheck> heads)
         + "조건 검증 후 DoReady를 다시 진행하세요.";
 
     public string Details => string.Join(Environment.NewLine, Heads.Where(h => h.Failed).Select(h => h.Detail));
-
-    internal void RequireValid()
-    {
-        if (!Failed) return;
-        throw new CMofPreflightException($"{Summary}{Environment.NewLine}{Details}{Environment.NewLine}{ActionText}", Summary, ActionText);
-    }
 }

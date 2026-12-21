@@ -9,6 +9,8 @@ using Drilling.File.Script;
 
 internal static class MofTrackingTests
 {
+    private const string ScriptTitle = "// Laser Drilling Automation1 head process script";
+
     public static void Run()
     {
         var root = Directory.CreateTempSubdirectory("mof-tracking-");
@@ -37,6 +39,11 @@ internal static class MofTrackingTests
                 var built = files.Build(model, mode);
                 var path = built.HeadScripts.Single().FilePath;
                 var script = File.ReadAllLines(path);
+                Require(script[0] == ScriptTitle && script[5].StartsWith("// MOF Ready: GlobalInteger[")
+                    && !CMofScriptPath.IsHeld(path) && built.MofReadyRunId > 0, "valid script header changed");
+                CMofScriptPath.RequireRunnable(path);
+                if (buffered)
+                    CBufferedCommandFeed.ValidateStageHeader(File.ReadAllBytes(path), built.HeadScripts.Single().TaskNo, built.MofReadyRunId);
                 Require(script.Any(line => line.Contains("GalvoLaser.On)")) == !automatic, "unexpected laser mode");
                 Require(script.Contains("MoveDelay([GX1], 0.8)") && script.Contains("MoveDelay([GX1], 0.2)")
                     && script.Contains("MoveDelay([GX1,GY1], 0.01)"), "missing laser or shot delay");
@@ -46,7 +53,7 @@ internal static class MofTrackingTests
                 if (automatic)
                 {
                     Require(files.LoadLatest(model, mode).MofReadyRunId == built.MofReadyRunId, "valid replay");
-                    ExpectLag(() => files.LoadLatest(Set(model, "STAGE_SPEED", "200"), mode));
+                    ExpectReplayHold(files.LoadLatest(Set(model, "STAGE_SPEED", "200"), mode), "추종 지연");
                     ExpectInvalid(() => files.LoadLatest(Set(model, "H01_ENCODER_SCALE", "2000"), mode));
                     File.WriteAllLines(path, script.Where((_, i) => i != reset));
                     ExpectInvalid(() => files.LoadLatest(model, mode));
@@ -75,13 +82,8 @@ internal static class MofTrackingTests
                     var slow = Set(sample, "STAGE_SPEED", "1");
                     files.Build(slow, mode);
                     files.LoadLatest(slow, mode);
-                    ExpectLag(() => files.LoadLatest(sample, mode));
-                    try
-                    {
-                        files.LoadLatest(Set(slow, "H01_SCAN_FIELD_WIDTH_X", "100"), mode);
-                        throw new InvalidOperationException("Replayed an out-of-field file.");
-                    }
-                    catch (InvalidOperationException ex) when (ex.Message.Contains("GY 목표")) { }
+                    ExpectReplayHold(files.LoadLatest(sample, mode), "추종 지연");
+                    ExpectReplayHold(files.LoadLatest(Set(slow, "H01_SCAN_FIELD_WIDTH_X", "100"), mode), "GY 목표");
                 }
                 Console.WriteLine($"PASS {mode} three 61-point rows, 1.536 mm pitch, 100 mm/s overrun");
 
@@ -111,10 +113,8 @@ internal static class MofTrackingTests
                     {
                         var edgeScript = files.Build(Edge(value), mode);
                         VerifySavedHold(edgeScript);
-                        try { edgeScript.RequireUploadable(); }
-                        catch (InvalidOperationException ex) when (ex.Message.Contains(flip ? "GY 목표" : "GX 목표")
-                            && ex.Message.Contains("할당 폭")) { continue; }
-                        throw new InvalidOperationException("Corrected transverse point outside the scan field was accepted.");
+                        Require(edgeScript.UploadHold!.Details.Contains(flip ? "GY 목표" : "GX 목표")
+                            && edgeScript.UploadHold.Details.Contains("할당 폭"), "missing transverse field hold");
                     }
                 }
                 files.Build(Pair(75, 0), mode);
@@ -206,8 +206,6 @@ internal static class MofTrackingTests
         var list = new CAlarmListFile(root.FullName);
         File.WriteAllText(list.FilePath, "CODE,GROUP,ID,LEVEL,CAUSE,SOLUTION,CIM_ADRESS\n" +
             "1206,DOREADY,SEQ_DOREADY_DOREADY_SCRIPT_BUILD_UPLOAD_NG,HEAVY,upload failure,original,\n");
-        var alarms = new CAlarmManager();
-        alarms.InitializeDefinitions(list);
         var standalone = CAutomation1ScriptFile.ExportMofReview(seed3, false, root.FullName, default);
         Require(standalone.Report.Failed && !Directory.Exists(Path.Combine(root.FullName, "BufferedRun")),
             "export altered AUTO history");
@@ -218,34 +216,48 @@ internal static class MofTrackingTests
         var review = files.Build(seed3, "BufferedRun");
         VerifySavedHold(review);
         Require(review.HeadScripts.Count == 3 && review.TotalShots == 5, "missing heads or shots");
-        var actions = new CSequenceActionStatusStore();
-        try { actions.Run("UPLOAD", review.RequireUploadable); throw new Exception("unsafe upload allowed"); }
-        catch (CMofPreflightException error)
-        {
-            Require(error.Message.Contains("H01") && error.Message.Contains("H02") && error.Message.Contains("H03"),
-                "build did not include every head");
-            alarms.SetSequenceFailure(CSequenceFailureException.Action(CSequenceActionIds.BuildUploadScript, error));
-            Require(!alarms.CurAlarm.Any(), "review-only conditions raised 1206");
-            Require(actions.GetSnapshot()["UPLOAD"].State == EN_SEQUENCE_ACTION_STATE.Stopped,
-                "hold incorrectly reported as successful upload or device fault");
-            VerifyReview(error.ReviewDirectory!, true);
-        }
+        var hold = review.UploadHold!;
+        Require(hold.Details.Contains("H01") && hold.Details.Contains("H02") && hold.Details.Contains("H03"),
+            "build did not include every head");
+        VerifyReview(hold.Directory, true);
         var unchanged = new CAlarmManager();
         unchanged.InitializeDefinitions(list);
         unchanged.SetSequenceFailure(CSequenceFailureException.Action(CSequenceActionIds.BuildUploadScript, new IOException("disk")));
         Require(unchanged.CurAlarm.Single().Message == "upload failure", "generic failure overwritten");
         Require(root.EnumerateFiles("PROCESS.txt", SearchOption.AllDirectories).Single().FullName == previous.FilePath,
             "published rejected build");
-        try { files.LoadLatest(seed, "BufferedRun"); throw new Exception("previous run selected"); }
-        catch (CMofPreflightException ex) when (ex.ReviewDirectory != null) { }
-        var legacyFolder = Directory.CreateDirectory(Path.Combine(review.UploadHold!.Directory, "MOF_REVIEW"));
+        ExpectReplayHold(files.LoadLatest(seed, "BufferedRun"), hold.Directory);
+        File.Copy(previous.FilePath, Path.Combine(hold.Directory, "PROCESS.txt"));
+        ExpectReplayHold(files.LoadLatest(seed, "BufferedRun"), hold.Directory);
+        var legacyFolder = Directory.CreateDirectory(Path.Combine(hold.Directory, "MOF_REVIEW"));
         File.WriteAllText(Path.Combine(legacyFolder.FullName, "MOF_CHECK.txt"), "legacy");
-        File.Copy(previous.FilePath, Path.Combine(review.UploadHold.Directory, "PROCESS.txt"));
-        try { files.LoadLatest(seed, "BufferedRun"); throw new Exception("older marked set was replayed"); }
-        catch (CMofPreflightException ex) when (ex.ReviewDirectory != null) { }
+        ExpectReplayHold(files.LoadLatest(seed, "BufferedRun"), hold.Directory);
         var next = files.Build(seed, "BufferedRun");
         Require(files.LoadLatest(seed, "BufferedRun").MofReadyRunId == next.MofReadyRunId, "new valid build blocked");
-        Console.WriteLine("PASS complete .ascript set only, no review subfolder or report, no 1206, copy/queue blocked, valid rebuild accepted");
+        // Older generators prepended a non-command token to the first line. Never reissue a run ID for it.
+        var oldPath = next.HeadScripts.Single().FilePath;
+        File.WriteAllText(oldPath, "[UPLOAD_HOLD] :: DO NOT RUN " + File.ReadAllText(oldPath));
+        Require(CMofScriptPath.IsHeld(oldPath), "lost old hold marker");
+        RejectReview(() => CMofScriptPath.RequireRunnable(oldPath));
+        var oldBytes = File.ReadAllBytes(oldPath);
+        RejectReview(() => CBufferedCommandFeed.ValidateStageHeader(oldBytes, 1, next.MofReadyRunId));
+        RejectReview(() => { using var feed = new CBufferedCommandFeed(oldBytes, 5); });
+        ExpectReplayHold(files.LoadLatest(seed, "BufferedRun"), Path.GetDirectoryName(oldPath)!);
+
+        // A width failure on H02 must prevent copying H01 even when the laser mode changes.
+        var wide = Set(Set(Set(seed3, "STAGE_SPEED", "1"), "H02_SCAN_FIELD_WIDTH_X", "120"),
+            CSettingManager.AutoRunMofLaserKey, "ON");
+        var saved = files.Build(wide, "BufferedRun");
+        Require(saved.UploadHold == null && saved.MofReadyRunId > 0, "expected valid multi-head set");
+        var laserOff = Set(wide, CSettingManager.AutoRunMofLaserKey, "OFF");
+        var narrow = Set(laserOff, "H02_SCAN_FIELD_WIDTH_X", "110");
+        ExpectReplayHold(files.LoadLatest(narrow, "BufferedRun"), "H02");
+        var replay = Path.Combine(Path.GetDirectoryName(saved.FilePath)!, "ReplayLaserOff");
+        Require(!Directory.Exists(replay), "partial replay copy on hold");
+        var accepted = files.LoadLatest(laserOff, "BufferedRun");
+        Require(accepted.UploadHold == null && accepted.MofReadyRunId == saved.MofReadyRunId
+            && accepted.HeadScripts.Count == 3 && Directory.Exists(replay), "valid laser-off replay lost");
+        Console.WriteLine("PASS held .ascript set, no review report or fallback, copy/queue blocked, valid rebuild and replay accepted");
 
         void VerifyReview(string folder, bool buffered)
         {
@@ -257,13 +269,14 @@ internal static class MofTrackingTests
             {
                 var path = Path.Combine(folder, plan.ScriptFileName);
                 var lines = File.ReadAllLines(path);
-                Require(lines[0].StartsWith(CMofScriptPath.UploadHoldMarker, StringComparison.Ordinal)
-                    && lines.Any(l => l.StartsWith("MoveRapid("))
+                VerifyHeldHeader(lines);
+                Require(lines.Any(l => l.StartsWith("// MoveRapid("))
                     && lines.Contains($"// Head=H{plan.HeadNo:00}")
-                    && lines.Contains(buffered ? "CommandQueueStop()" : "end"), "missing script commands");
+                    && lines.Contains(buffered ? "// CommandQueueStop()" : "// end"), "missing script commands");
                 RejectReview(() => CMofScriptPath.RequireRunnable(path));
                 var copy = Path.Combine(root.FullName, "copied.ascript");
                 File.WriteAllText(copy, "\r\n // copied\r\n   \uFEFF " + File.ReadAllText(path));
+                Require(CMofScriptPath.IsHeld(copy), "copy lost its hold marker");
                 RejectReview(() => CMofScriptPath.RequireRunnable(copy));
                 var bytes = File.ReadAllBytes(copy);
                 RejectReview(() => CBufferedCommandFeed.ValidateStageHeader(bytes, plan.TaskNo, 1));
@@ -282,27 +295,45 @@ internal static class MofTrackingTests
         }
     }
 
+    private static void VerifyHeldHeader(string[] lines)
+    {
+        Require(lines.All(line => line.Length == 0 || line.StartsWith("//", StringComparison.Ordinal)),
+            "offline copy contains an active command");
+        Require(lines[0] == ScriptTitle && lines[5].StartsWith(CMofScriptPath.UploadHoldMarker, StringComparison.Ordinal)
+            && lines[5].StartsWith("// ") && lines[5].Contains("DO NOT RUN") && lines[5].Contains("DoReady")
+            && lines[5].All(c => c >= ' ' && c <= '~')
+            && lines.Count(line => line.StartsWith(CMofScriptPath.UploadHoldMarker, StringComparison.Ordinal)) == 1
+            && !lines.Any(line => line.Contains("[UPLOAD_HOLD]") || line.StartsWith("// MOF Ready:")),
+            "invalid review header or runnable readiness marker");
+    }
+
     private static void VerifySavedHold(ST_SCRIPT_BUILD_RESULT result)
     {
         Require(result.UploadHold is not null && result.MofReadyRunId == 0 && File.Exists(result.FilePath)
-            && result.HeadScripts.All(h => File.Exists(h.FilePath) && h.FilePath.EndsWith(".ascript")
-                && File.ReadLines(h.FilePath).Count() == h.TotalLines), "local script set missing or ready for transfer");
+            && result.HeadScripts.Count != 0, "local script set missing or ready for transfer");
+        foreach (var head in result.HeadScripts)
+        {
+            var lines = File.ReadAllLines(head.FilePath);
+            Require(head.FilePath.EndsWith(".ascript") && lines.Length == head.TotalLines
+                && CMofScriptPath.IsHeld(head.FilePath), "script path, line count or marker changed");
+            VerifyHeldHeader(lines);
+        }
     }
 
     private static void ExpectSavedLag(ST_SCRIPT_BUILD_RESULT result)
     {
         VerifySavedHold(result);
-        ExpectLag(result.RequireUploadable);
+        Require(result.UploadHold!.Details.Contains("H01") && result.UploadHold.Details.Contains("추종 지연"),
+            "MOF tracking overrun was accepted");
     }
 
     private static ST_PROCESS_MODEL Set(ST_PROCESS_MODEL model, string key, string value) =>
         model with { Parameters = new Dictionary<string, string>(model.Parameters) { [key] = value } };
 
-    private static void ExpectLag(Action action)
+    private static void ExpectReplayHold(ST_SCRIPT_BUILD_RESULT result, string expected)
     {
-        try { action(); }
-        catch (InvalidOperationException ex) when (ex.Message.Contains("H01") && ex.Message.Contains("추종 지연")) { return; }
-        throw new InvalidOperationException("MOF tracking overrun was accepted");
+        Require(result.MofReadyRunId == 0 && result.HeadScripts.Count == 0 && result.UploadHold is { } hold
+            && (hold.Directory == expected || hold.Details.Contains(expected)), "unsafe replay or missing hold: " + expected);
     }
 
     private static void ExpectInvalid(Action action)

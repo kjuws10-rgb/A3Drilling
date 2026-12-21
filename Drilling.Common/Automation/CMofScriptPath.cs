@@ -3,9 +3,9 @@ namespace Drilling.Common.Automation;
 public static class CMofScriptPath
 {
     public const string ReviewFolder = "MOF_REVIEW";
-    // Non-command first line. Review files retain their commands and line numbers
-    // but must not be mistaken for controller input outside the application either.
-    public const string UploadHoldMarker = "[UPLOAD_HOLD] :: DO NOT RUN";
+    // A review set replaces the run-ID comment, leaving the first line and command positions intact.
+    public const string UploadHoldMarker = "// MOF REVIEW ONLY:";
+    private const string LegacyUploadHoldMarker = "[UPLOAD_HOLD] :: DO NOT RUN";
     public const string PendingSuffix = ".building";
 
     // Applies to normal upload, buffered upload and local runs including raw commands.
@@ -35,7 +35,7 @@ public static class CMofScriptPath
     public static void CheckHeader(TextReader reader)
     {
         if (HasHoldMarker(reader))
-            throw new InvalidOperationException("검토용 스크립트는 장비로 전송하거나 실행할 수 없습니다.");
+            throw new InvalidOperationException("검토용 스크립트는 장비로 전송하거나 실행할 수 없습니다. MOF 추종 시간과 가공 폭을 확인하고 DoReady에서 다시 생성하세요.");
     }
 
     private static bool HasHoldMarker(TextReader reader)
@@ -44,7 +44,8 @@ public static class CMofScriptPath
         {
             var text = line.AsSpan().TrimStart().TrimStart('\uFEFF').TrimStart();
             if (text.IsEmpty) continue;
-            if (text.StartsWith(UploadHoldMarker, StringComparison.Ordinal)) return true;
+            if (text.StartsWith(UploadHoldMarker, StringComparison.OrdinalIgnoreCase) ||
+                text.StartsWith(LegacyUploadHoldMarker, StringComparison.Ordinal)) return true;
             if (!text.StartsWith("//", StringComparison.Ordinal)) break;
         }
         return false;
