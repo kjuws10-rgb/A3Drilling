@@ -123,7 +123,7 @@
                 LastReceived = response;
                 LastError = "";
                 SetState(EN_COMM_STATE.Online);
-                return LastReceived;
+                return response;
             }
             catch (OperationCanceledException)when (executeCancellationToken.IsCancellationRequested)
             {
@@ -131,7 +131,7 @@
                 throw;
             }
             catch (Exception ex) when (ex is Aerotech.Automation1.ControllerOperationException ||
-                ex.GetBaseException() is Aerotech.Automation1.ControllerOperationException)
+                ex.GetBaseException() is Aerotech.Automation1.ControllerOperationException or CBufferedTaskException)
             {
                 var response = CreateErrorResponse(ex);
                 LastSent = function;
@@ -762,8 +762,8 @@
             return command switch
             {
                 "UPLOAD" or "UPLOAD_BUFFERED" => UploadScript(controller, fields),
-                "RUN" => RunControllerScript(controller, fields),
-                "RUN_IF_IDLE" => RunControllerScript(controller, fields, requireIdle: true),
+                "RUN" => RunControllerScript(controller, fields, cancellationToken),
+                "RUN_IF_IDLE" => RunControllerScript(controller, fields, cancellationToken, requireIdle: true),
                 "RUN_LOCAL" => RunLocalScript(controller, fields),
                 "BUFFERED_RUN" => RunBufferedScript(controller, fields, cancellationToken),
                 "BUFFERED_RUN_GROUP" or "BUFFERED_RUN_STAGE" => RunBufferedScriptGroup(controller, fields, cancellationToken),
@@ -856,7 +856,15 @@
             return $"OK:SCRIPT:UPLOAD:{Sanitize(controllerFile)}";
         }
 
-        private static string RunControllerScript(Controller controller, IReadOnlyList<string> fields, bool requireIdle = false)
+        private static string? StartRejection(Controller controller, int taskIndex, string file)
+        {
+            var status = controller.Runtime.Tasks[taskIndex].Status;
+            if (status.Error is null && CStageTaskStart.CanStart(status.TaskState.ToString()))
+                return null;
+            return CStageTaskStart.Rejected + Sanitize($"T{taskIndex} {file} · {status.TaskState} {status.Error}");
+        }
+
+        private static string RunControllerScript(Controller controller, IReadOnlyList<string> fields, CancellationToken token, bool requireIdle = false)
         {
             if (fields.Count < 4)
             {
@@ -867,14 +875,11 @@
             var controllerFile = fields[3];
             ValidateTask(controller, taskIndex);
             var compiled = controller.Compiler.CompileControllerFile(controllerFile, compileWithDebugInformation: true);
-            if (requireIdle)
-            {
-                var status = ReadTaskStatus(controller, taskIndex);
-                var state = status.Split(':')[3];
-                if (!state.Equals("Idle", StringComparison.OrdinalIgnoreCase) && !state.Equals("ProgramComplete", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException($"Task {taskIndex} is not idle: {state}");
-            }
-
+            // A previous file can be loaded but not executing. Always run the requested
+            // compiled file, never resume the previous program. Compilation can take seconds.
+            if (requireIdle && StartRejection(controller, taskIndex, controllerFile) is { } rejection)
+                return rejection;
+            token.ThrowIfCancellationRequested();
             controller.Runtime.Tasks[taskIndex].Program.Run(compiled);
             return ReadTaskStatus(controller, taskIndex);
         }
@@ -951,7 +956,16 @@
             }
 
             if (stage)
+            {
+                // No queue was opened if the whole group is explicitly rejected.
+                foreach (var request in requests)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (StartRejection(controller, request.TaskIndex, request.ControllerFile) is { } rejection)
+                        return rejection;
+                }
                 foreach (var request in requests) _preparedFiles.Remove(request.TaskIndex);
+            }
             return RunBufferedControllerFiles(controller, requests, queueSize, linesPerCommand, timeoutMs, cancellationToken);
         }
 
@@ -969,13 +983,35 @@
                     cancellationToken.ThrowIfCancellationRequested();
                     phase = $"T{request.TaskIndex} prepare";
                     var source = request.Bytes ?? controller.Files.ReadBytes(request.ControllerFile);
-                    var feed = new CBufferedCommandFeed(source, linesPerCommand);
+                    var feed = new CBufferedCommandFeed(source, linesPerCommand, stageMof: request.Bytes is not null);
                     feeds.Add(feed);
                     if (feed.Complete) throw new InvalidOperationException("Empty buffered file.");
+                }
+                // Read both scanner axes in one request per controller before the first queue.
+                // Refuse a pre-existing fault without claiming or clearing any live axis.
+                if (requests.All(request => request.Bytes is not null))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    for (int i = 0; i < feeds.Count; i++)
+                    {
+                        if (feeds[i].ScannerAxes.Distinct(StringComparer.OrdinalIgnoreCase).Count() != 2)
+                            return CStageTaskStart.Rejected + $"T{requests[i].TaskIndex} · MOF X/Y 축 확인 불가";
+                    }
+                    var axes = feeds.SelectMany(feed => feed.ScannerAxes).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                    var check = new StatusItemConfiguration();
+                    foreach (var axis in axes) check.Axis.Add(AxisStatusItem.AxisFault, axis);
+                    var sample = controller.Runtime.Status.GetStatusItems(check);
+                    foreach (var axis in axes)
+                    {
+                        var fault = Convert.ToInt64(sample.Axis[AxisStatusItem.AxisFault, axis].Value, CultureInfo.InvariantCulture);
+                        if (fault != 0)
+                            return CStageTaskStart.Rejected + Sanitize($"Before queue · {axis} {CAutomationAxisFault.Describe(fault)}");
+                    }
                 }
                 foreach (var request in requests)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    CheckPeerController();
                     phase = $"T{request.TaskIndex} BeginCommandQueue";
                     var queue = controller.Runtime.Commands.BeginCommandQueue(request.TaskIndex, queueSize, shouldBlockIfFull: false);
                     var entry = new CBufferedRunQueue(request, queue, 0);
@@ -988,6 +1024,8 @@
             catch (Exception ex)
             {
                 runException = ex;
+                if (ex is not OperationCanceledException)
+                    CStageFeedGroup.Report($"Buffered {phase} · {ex.Message}");
             }
             finally
             {
@@ -1010,96 +1048,151 @@
             return string.Join(":", "OK", "SCRIPT", "BUFFERED_RUN", requests.Count.ToString(CultureInfo.InvariantCulture), queueSize.ToString(CultureInfo.InvariantCulture), linesPerCommand.ToString(CultureInfo.InvariantCulture));
         }
 
+        private sealed class CBufferedTaskException(string message) : InvalidOperationException(message);
+
+        private static void CheckPeerController()
+        {
+            if (CStageFeedGroup.PeerFailure is { } first)
+                throw new CBufferedTaskException($"A{first.Controller} 오류로 추가 전송 중지 · {first.Reason}");
+        }
+
         private void FeedAndDrain(Controller controller, IReadOnlyList<CBufferedRunQueue> queues,
             IReadOnlyList<CBufferedCommandFeed> feeds, int capacity, int timeoutMs, CancellationToken token)
         {
             var startedAt = Environment.TickCount64;
+            var states = new CBufferedRunTaskState[queues.Count];
             while (true)
             {
                 token.ThrowIfCancellationRequested();
-                var states = ReadBufferedRunTaskStates(controller, queues);
-                for (var i = 0; i < states.Length; i++)
+                CheckPeerController();
+                var sent = 0;
+                for (var i = 0; i < queues.Count; i++)
                 {
-                    var state = states[i];
-                    states[i] = state with
+                    token.ThrowIfCancellationRequested();
+                    var item = queues[i];
+                    var task = item.Request.TaskIndex;
+                    var feed = feeds[i];
+
+                    try
                     {
-                        Drained = feeds[i].Drained(state.IsQueueEmpty, state.NumberOfUnexecutedCommands, state.NumberOfExecutedCommands)
-                    };
+                        // Inspect each Task every round, even after its last block was sent.
+                        var actual = controller.Runtime.Tasks[task].Status;
+                        var error = actual.Error is { } e ? $"{e.Error} {e.Message}" : "";
+                        if (actual.Error is not null || actual.TaskState is TaskState.Error or TaskState.Inactive or TaskState.Unavailable)
+                            throw new CBufferedTaskException($"{actual.TaskState} {error}");
+                        var status = item.Queue.Status;
+                        var state = new CBufferedRunTaskState(task, item.Request.ControllerFile,
+                            status.IsPaused ? TaskState.QueuePaused : actual.TaskState,
+                            status.NumberOfTimesEmptied, item.InitialNumberOfTimesEmptied, status.NumberOfExecutedCommands,
+                            status.NumberOfUnexecutedCommands, status.IsEmpty, error)
+                        {
+                            Drained = feed.Drained(status.IsEmpty, status.NumberOfUnexecutedCommands, status.NumberOfExecutedCommands)
+                        };
+                        states[i] = state;
+                        if (IsBufferedRunQueueComplete(state) || state.State is TaskState.QueueRunning or TaskState.QueuePaused)
+                            continue;
+                        if (state.State == TaskState.Idle && feed.Submitted == 0 && Environment.TickCount64 - startedAt < 2000)
+                            continue;
+                        throw new CBufferedTaskException($"QueueRunning required, received {state.State}.");
+                    }
+                    catch (Exception ex) when (ex is CBufferedTaskException or Aerotech.Automation1.ControllerOperationException)
+                    {
+                        var detail = ReadFailureBeforeQueueEnd(controller, item, feed);
+                        throw new InvalidOperationException($"T{task} {item.Request.ControllerFile} · submitted={feed.Submitted} · {ex.Message} · {detail}", ex);
+                    }
                 }
                 SetActiveBufferedRunTaskStates(states);
-                var error = FindBufferedRunErrorState(states);
-                if (error is not null)
-                    throw new InvalidOperationException($"T{error.TaskIndex} {error.State} · {error.Error}");
                 if (AreBufferedRunQueuesComplete(states)) return;
                 ThrowIfBufferedRunTimeout(startedAt, timeoutMs, states);
 
-                // The first wait in every file depends on Stage START. Give all Tasks a turn
-                // before waiting for space. Never wait inside the SDK for a full queue.
-                var sent = 0;
-                for (var i = 0; i < states.Length; i++)
+                // Inspect the whole group before adding work to the first queue.
+                for (var i = 0; i < queues.Count; i++)
                 {
-                    var state = states[i];
+                    var item = queues[i];
+                    var task = item.Request.TaskIndex;
                     var feed = feeds[i];
-                    if (feed.Complete) continue;
+                    var state = states[i];
+                    if (feed.Complete || state.State != TaskState.QueueRunning) continue;
+                    var submitting = false;
                     try
                     {
-                        sent += feed.Refill(Math.Min(capacity, queues[i].Queue.CommandCapacity), state.NumberOfExecutedCommands,
-                            state.NumberOfUnexecutedCommands, text => queues[i].Queue.Commands.Execute(text), token);
+                        sent += feed.Refill(Math.Min(capacity, item.Queue.CommandCapacity), state.NumberOfExecutedCommands,
+                            state.NumberOfUnexecutedCommands, text =>
+                            {
+                                token.ThrowIfCancellationRequested();
+                                ThrowIfBufferedRunTimeout(startedAt, timeoutMs, states);
+                                // A Task can fault after the group sample, while formatting this block.
+                                var current = controller.Runtime.Tasks[task].Status;
+                                if (current.Error is not null || current.TaskState != TaskState.QueueRunning)
+                                    throw new CBufferedTaskException($"QueueRunning required before send · {current.TaskState} {current.Error}");
+                                token.ThrowIfCancellationRequested();
+                                CheckPeerController();
+                                submitting = true;
+                                item.Queue.Commands.Execute(text);
+                                submitting = false;
+                            }, token);
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        throw new InvalidOperationException($"T{state.TaskIndex} command {feed.Submitted + 1} · line {feed.Lines} · {ex.Message}", ex);
+                        // EndCommandQueue discards pending data. Capture the failure before cleanup.
+                        // An SDK rejection is not proof of which file line was executing. Never replay it.
+                        var range = submitting ? $"send #{feed.Submitted + 1} · source {feed.FirstLine}-{feed.Lines}" : $"submitted={feed.Submitted}";
+                        var detail = submitting || ex is CBufferedTaskException or Aerotech.Automation1.ControllerOperationException
+                            ? ReadFailureBeforeQueueEnd(controller, item, feed) : $"last={state.State}";
+                        throw new InvalidOperationException($"T{task} {item.Request.ControllerFile} · {range} · {detail} · {ex.Message}", ex);
                     }
                 }
                 if (sent == 0)
                 {
-                    if (capacity < 10 && !feeds.All(f => f.Complete)) token.WaitHandle.WaitOne(10);
+                    if (!feeds.All(f => f.Complete)) token.WaitHandle.WaitOne(10);
                     else WaitBufferedRunPollInterval(startedAt, timeoutMs, token);
                 }
             }
         }
 
-        private static CBufferedRunTaskState ReadBufferedRunTaskState(Controller controller, CBufferedRunQueue commandQueue)
+        private static string ReadFailureBeforeQueueEnd(Controller controller, CBufferedRunQueue item, CBufferedCommandFeed feed)
         {
-            var request = commandQueue.Request;
-            ValidateTask(controller, request.TaskIndex);
-            var taskStatus = controller.Runtime.Tasks[request.TaskIndex].Status;
-            var queueStatus = commandQueue.Queue.Status;
-            return new CBufferedRunTaskState(
-                request.TaskIndex, 
-                request.ControllerFile, 
-                taskStatus.TaskState, 
-                queueStatus.NumberOfTimesEmptied, 
-                commandQueue.InitialNumberOfTimesEmptied, 
-                queueStatus.NumberOfExecutedCommands, 
-                queueStatus.NumberOfUnexecutedCommands, 
-                queueStatus.IsEmpty, 
-                taskStatus.Error?.ToString() ?? ""
-            );
-        }
-
-        private static CBufferedRunTaskState[] ReadBufferedRunTaskStates(Controller controller, IReadOnlyList<CBufferedRunQueue> commandQueues)
-        {
-            var states = new CBufferedRunTaskState[commandQueues.Count];
-            for (var index = 0; index < commandQueues.Count; index++)
+            string task, queue;
+            try
             {
-                states[index] = ReadBufferedRunTaskState(controller, commandQueues[index]);
+                var status = controller.Runtime.Tasks[item.Request.TaskIndex].Status;
+                task = status.TaskState.ToString();
+                if (status.Error is { } error) task += $" · {error.Error} {error.Message}";
             }
-
-            return states;
-        }
-
-        private static CBufferedRunTaskState? FindBufferedRunErrorState(IReadOnlyList<CBufferedRunTaskState> states)
-        {
-            foreach (var state in states)
+            catch (Exception ex) { task = $"Task status unavailable ({ex.GetType().Name})"; }
+            try
             {
-                if (state.State is TaskState.Error or TaskState.Unavailable or TaskState.Inactive)
+                var status = item.Queue.Status;
+                queue = $"executedLines={status.CommandQueueLineNumber} done={status.NumberOfExecutedCommands} pending={status.NumberOfUnexecutedCommands} emptied={status.NumberOfTimesEmptied}";
+            }
+            catch (Exception ex) { queue = $"Queue status unavailable ({ex.GetType().Name})"; }
+            var detail = $"{task} · {queue}";
+            if (feed.ScannerAxes.Count == 0) return detail;
+            try
+            {
+                // One status request only on a Task fault/rejection. No motion command or fault reset.
+                var config = new StatusItemConfiguration();
+                var axes = feed.ScannerAxes.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                foreach (var name in axes)
                 {
-                    return state;
+                    config.Axis.Add(AxisStatusItem.AxisFault, name);
+                    config.Axis.Add(AxisStatusItem.PositionCommand, name);
+                    config.Axis.Add(AxisStatusItem.PositionFeedback, name);
+                    config.Axis.Add(AxisStatusItem.AuxiliaryFeedback, name);
+                }
+                var data = controller.Runtime.Status.GetStatusItems(config);
+                foreach (var name in axes)
+                {
+                    var fault = Convert.ToInt64(data.Axis[AxisStatusItem.AxisFault, name].Value, CultureInfo.InvariantCulture);
+                    var command = data.Axis[AxisStatusItem.PositionCommand, name].Value;
+                    var position = data.Axis[AxisStatusItem.PositionFeedback, name].Value;
+                    var aux = data.Axis[AxisStatusItem.AuxiliaryFeedback, name].Value;
+                    var cause = fault == 0 ? "0x0" : Sanitize(CAutomationAxisFault.Describe(fault));
+                    detail += FormattableString.Invariant($" · {name} AxisFault={cause} PCMD={command} FPOS={position} AUX={aux}");
                 }
             }
-
-            return null;
+            catch (Exception ex) { detail += $" · Axis status unavailable ({ex.GetType().Name})"; }
+            return detail;
         }
 
         private static bool AreBufferedRunQueuesComplete(IReadOnlyList<CBufferedRunTaskState> states)
@@ -1196,7 +1289,7 @@
         }
 
         private static bool IsBufferedRunQueueComplete(CBufferedRunTaskState state) =>
-            state.Drained && state.State is not (TaskState.Error or TaskState.Inactive or TaskState.Unavailable or TaskState.QueuePaused);
+            state.Drained && state.State is TaskState.QueueRunning or TaskState.Idle;
 
         private static string FormatBufferedRunTaskStates(IReadOnlyList<CBufferedRunTaskState> states)
         {

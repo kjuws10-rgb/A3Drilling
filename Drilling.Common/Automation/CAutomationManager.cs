@@ -495,6 +495,7 @@
             }
 
             var response = await ExecuteRaw(string.Join("|", fields), number, cancellationToken).ConfigureAwait(false);
+            if (stageSession) CStageTaskStart.CheckRejection(response, number);
             EnsureAutomationResponseSucceeded(response, "Buffered script run failed.");
             return response;
         }
@@ -1110,8 +1111,9 @@
 #region AuxiliaryFeedback
         public async Task RunStagePreparedScript(string file, int task, int controller, CancellationToken token)
         {
-            // @흐름 [Automation] Task시작 - 이미 Upload된 파일을 Idle Task에서만 RUN하고 Status Cache를 즉시 무효화한다.
+            // @흐름 [Automation] Task시작 - 대기 상태인 Task에 이번에 Upload한 파일을 RUN하고 Status Cache를 즉시 무효화한다.
             var response = await RunScriptIfIdle(file, task, controller, token).ConfigureAwait(false);
+            CStageTaskStart.CheckRejection(response, controller);
             EnsureAutomationResponseSucceeded(response, $"Stage script RUN failed: {file}.");
             if (IsSimul(controller))
                 RegisterStageSimulationTask(controller, task, file, buffered: false);
@@ -1322,8 +1324,7 @@
             {
                 var state = previous.State;
                 // @시뮬 [Automation] 재시작 - STOP이 끝난 가상 Task는 기존처럼 다시 실행하되 실행 중 상태와 Fault는 덮어쓰지 않는다.
-                if (!(state.Equals("Idle", StringComparison.OrdinalIgnoreCase) || state.Equals("ProgramComplete", StringComparison.OrdinalIgnoreCase) || state.Equals("QueueComplete", StringComparison.OrdinalIgnoreCase))
-                    && state != "Stopped")
+                if (!CStageTaskStart.CanStart(state, simulated: true))
                     throw new InvalidOperationException($"Simulated Task is not idle: A{controller}/T{task}. State={state}");
                 return session;
             });

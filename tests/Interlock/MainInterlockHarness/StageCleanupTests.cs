@@ -25,11 +25,50 @@ internal static class StageCleanupTests
 
     public static async Task Run()
     {
+        await CheckFeedGroup();
         await CheckQueueDelay();
         await CheckTaskFailures();
         await CheckStage(false);
         await CheckStage(true);
         Console.WriteLine("PASS independent queue cleanup, STOP before OFF, retained failures, 1224/1229 and cleanup retry");
+    }
+
+    private static async Task CheckFeedGroup()
+    {
+        var type = typeof(CStationProcess).Assembly.GetType("Drilling.Common.Automation.CStageFeedGroup", true)!;
+        var batch = Activator.CreateInstance(type, nonPublic: true)!;
+        var run = type.GetMethod("Run", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .CreateDelegate<Func<int, Func<Task<string>>, Task<string>>>(batch);
+        var report = type.GetMethod("Report", BindingFlags.NonPublic | BindingFlags.Static)!.CreateDelegate<Action<string>>();
+        var peer = type.GetProperty("PeerFailure", BindingFlags.NonPublic | BindingFlags.Static)!;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var fault = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = run(1, async () =>
+        {
+            await Task.Run(() => report("T4 GX8 AxisFault"));
+            fault.SetResult();
+            await ended.Task.WaitAsync(deadline.Token);
+            Require(peer.GetValue(null) is null, "Original controller lost its failure.");
+            return "A1";
+        });
+        try
+        {
+            await fault.Task.WaitAsync(deadline.Token);
+            Require(peer.GetValue(null) is null, "Unrelated command inherited the failed group.");
+            await run(0, async () =>
+            {
+                var lost = await Task.Run(() => peer.GetValue(null));
+                Require(lost != null && !first.IsCompleted, "No stop before A1 EndCommandQueue completed.");
+                report("T3 command 30 rejected");
+                Require(ReferenceEquals(lost, peer.GetValue(null)) && lost!.ToString()!.Contains("T4 GX8"),
+                    "Secondary rejection overwrote first fault.");
+                return "A0";
+            });
+        }
+        finally { ended.TrySetResult(); }
+        await first;
+        Console.WriteLine("PASS A1/T4 fault before queue end blocks A0 feed, preserves first fault and isolates unrelated commands");
     }
 
     private static async Task CheckQueueDelay()

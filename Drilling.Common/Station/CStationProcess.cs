@@ -4029,7 +4029,8 @@
             _interfaceManager.Melsec.ReadOpticAutoPermit,
             onProcessReleased: () => SetStationState(EN_STATION_STATE.Complete, EN_PROCESS_STEP.Completed,
                 EN_SCRIPT_STATUS.Completed, "Stage Process handshake completed and tasks released."),
-            describeOpticLoss: _interfaceManager.Melsec.DescribeOpticLoss
+            describeOpticLoss: _interfaceManager.Melsec.DescribeOpticLoss,
+            verifyBeforeProcessAble: RecheckBeforeProcessAble
         );
         private string DescribeSequenceSignal(string id)
         {
@@ -4156,6 +4157,22 @@
                     .Select(p => $"A{p.Key.Controller}/T{p.Key.Task} {p.Key.Axis}={p.Value:G9}")));
         }
 
+        private async Task RequireStageTasksAvailable(ST_HEAD_SCRIPT_RESULT[] heads, CancellationToken token)
+        {
+            // Check all assigned Tasks before changing any readiness slot or claiming ownership.
+            foreach (var head in heads)
+            {
+                token.ThrowIfCancellationRequested();
+                var label = $"H{head.HeadNo:00} A{head.AutomationNo}/T{head.TaskNo}";
+                var response = await _automationManager.ReadTaskStatus(head.TaskNo, head.AutomationNo, token)
+                    .WaitAsync(token).ConfigureAwait(false);
+                var status = ParseAutomationTaskStatus(response);
+                if (status.TaskNo != head.TaskNo || status.ErrorMessage.Length != 0 ||
+                    !CStageTaskStart.CanStart(status.State, _automationManager.IsSimul(head.AutomationNo)))
+                    throw new InvalidOperationException($"{label} Task 시작 불가 · {response}");
+            }
+        }
+
         private async Task RunStageTasks(CancellationToken token)
         {
             _stageMachiningCompleted = false;
@@ -4171,6 +4188,7 @@
             if (readyRunId <= 0)
                 throw new InvalidOperationException("Prepared scripts have no MOF readiness run ID. Rebuild the scripts before RUN.");
             var buffered = IsBufferedRunEnabled(GetProcessModel().Parameters);
+            await RequireStageTasksAvailable(heads, token).ConfigureAwait(false);
             // Reset every controller-local slot before starting any queue. A write must never wait behind a running queue.
             foreach (var head in heads)
             {
@@ -4183,12 +4201,21 @@
             {
                 token.ThrowIfCancellationRequested();
                 // Register before issuing: a lost acknowledgement can follow an accepted RUN.
-                _stageOwnedTasks[(head.AutomationNo, head.TaskNo)] = head;
                 _automationManager.StatusSnapshots.InvalidateTask(head.TaskNo, head.AutomationNo);
                 if (!buffered)
                 {
                     AddProcessLog("INFO", "A1_RUN", $"Task RUN requested. H{head.HeadNo:00}; Automation={head.AutomationNo}; Task={head.TaskNo}; File={head.FileName}; RunId={readyRunId}");
-                    await _automationManager.RunStagePreparedScript(head.FileName, head.TaskNo, head.AutomationNo, token).ConfigureAwait(false);
+                    var key = (head.AutomationNo, head.TaskNo);
+                    _stageOwnedTasks[key] = head;
+                    try
+                    {
+                        await _automationManager.RunStagePreparedScript(head.FileName, head.TaskNo, head.AutomationNo, token).ConfigureAwait(false);
+                    }
+                    catch (CStageStartRejectedException)
+                    {
+                        _stageOwnedTasks.TryRemove(key, out _);
+                        throw;
+                    }
                     AddProcessLog("INFO", "A1_RUN", $"Task RUN command accepted. H{head.HeadNo:00}; Automation={head.AutomationNo}; Task={head.TaskNo}; awaiting encoder-wait readiness.");
                 }
             }
@@ -4196,6 +4223,7 @@
             if (buffered)
             {
                 var parameters = GetProcessModel().Parameters;
+                var batch = new CStageFeedGroup();
                 foreach (var group in heads.GroupBy(head => head.AutomationNo))
                 {
                     token.ThrowIfCancellationRequested();
@@ -4207,14 +4235,30 @@
                     // This lifetime must outlive Process preparation's RUN-verification action token.
                     // STOP owns cancellation and retains the session until its queue worker finishes.
                     var stop = new CancellationTokenSource();
-                    var run = new CStageBufferedRun(stop);
+                    var run = new CStageBufferedRun(stop, batch);
                     if (!_stageBufferedRuns.TryAdd(controller, run))
                     {
                         stop.Dispose();
                         throw new InvalidOperationException($"Buffered group already exists: Automation1 #{controller}.");
                     }
 
-                    run.Completion = Task.Run(() => _automationManager.RunStagePreparedBufferedScripts(scripts, controller, ReadBufferedRunQueueSize(parameters), ReadBufferedRunLinesPerCommand(parameters), ReadBufferedRunTimeoutMs(parameters), stop.Token));
+                    foreach (var head in group)
+                        _stageOwnedTasks[(controller, head.TaskNo)] = head;
+                    run.Completion = Task.Run(() => batch.Run(controller, async () =>
+                    {
+                        try
+                        {
+                            return await _automationManager.RunStagePreparedBufferedScripts(scripts, controller,
+                                ReadBufferedRunQueueSize(parameters), ReadBufferedRunLinesPerCommand(parameters),
+                                ReadBufferedRunTimeoutMs(parameters), stop.Token).ConfigureAwait(false);
+                        }
+                        catch (CStageStartRejectedException)
+                        {
+                            foreach (var head in group)
+                                _stageOwnedTasks.TryRemove((controller, head.TaskNo), out _);
+                            throw;
+                        }
+                    }));
                     AddProcessLog("INFO", "A1_RUN", $"Stage buffered group started. Automation1 #{controller}, Tasks={string.Join(",", scripts.Select(script => script.TaskIndex))} · Queue={ReadBufferedRunQueueSize(parameters)} · Lines={ReadBufferedRunLinesPerCommand(parameters)} · SourceLines={string.Join(",", group.Select(h => h.TotalLines))}");
                 }
             }
@@ -4222,7 +4266,27 @@
             await VerifyStageReadiness(heads, readyRunId, buffered, token).ConfigureAwait(false);
         }
 
-        private async Task VerifyStageReadiness(ST_HEAD_SCRIPT_RESULT[] heads, long readyRunId, bool buffered, CancellationToken token)
+        private async Task RecheckBeforeProcessAble(CancellationToken token)
+        {
+            var script = _lastScript ?? throw new InvalidOperationException("MOF 준비 파일이 없습니다.");
+            var heads = script.HeadScripts.Where(head => head.TotalShots > 0).ToArray();
+            if (script.MofReadyRunId <= 0 || heads.Length == 0 || heads.Length != _stageOwnedTasks.Count ||
+                heads.Any(h => !_stageOwnedTasks.TryGetValue((h.AutomationNo, h.TaskNo), out var owned) || owned != h))
+                throw new InvalidOperationException("Process ABLE 대기 중 MOF 실행 대상이 변경되었습니다.");
+
+            // Read only. Never reset the slots, re-upload, or run a second time.
+            await VerifyStageReadinessCore(heads, script.MofReadyRunId, !_stageBufferedRuns.IsEmpty, token, recheck: true)
+                .ConfigureAwait(false);
+            var position = new CStageReadyPositionCheck(_interfaceManager, _settingManager).Evaluate();
+            if (!position.IsReady)
+                throw new InvalidOperationException($"Process ABLE 전 Stage Y 준비 상태 변경 · {position.Detail}");
+        }
+
+        private Task VerifyStageReadiness(ST_HEAD_SCRIPT_RESULT[] heads, long readyRunId, bool buffered, CancellationToken token) =>
+            VerifyStageReadinessCore(heads, readyRunId, buffered, token, recheck: false);
+
+        private async Task VerifyStageReadinessCore(ST_HEAD_SCRIPT_RESULT[] heads, long readyRunId, bool buffered,
+            CancellationToken token, bool recheck)
         {
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
             limit.CancelAfter(TimeSpan.FromSeconds(15));
@@ -4267,10 +4331,13 @@
                     limit.Token.ThrowIfCancellationRequested();
                     if (waiting.Count == 0)
                     {
-                        AddProcessLog("INFO", "MOF_READY", $"All participating Tasks initialized for RunId={readyRunId}. Heads={string.Join(",", heads.Select(head => head.HeadNo))}");
+                        if (!recheck)
+                            AddProcessLog("INFO", "MOF_READY", $"All participating Tasks initialized for RunId={readyRunId}. Heads={string.Join(",", heads.Select(head => head.HeadNo))}");
                         return;
                     }
                     pending = string.Join(", ", waiting);
+                    if (recheck)
+                        throw new InvalidOperationException($"Process ABLE 전 MOF 준비 상태 변경 · {pending} · 요청번호={readyRunId}");
                     if (watch.ElapsedMilliseconds >= nextReport)
                     {
                         AddProcessLog("INFO", "MOF_READY", $"MOF 대기 {watch.ElapsedMilliseconds} ms · 요청번호={readyRunId} · {pending}");
@@ -4309,6 +4376,8 @@
 
             async Task ConfirmStop(ST_HEAD_SCRIPT_RESULT head, CancellationToken cleanup)
             {
+                // An explicit rejection can arrive while EndQueue waits for its worker.
+                if (!_stageOwnedTasks.ContainsKey((head.AutomationNo, head.TaskNo))) return;
                 AddProcessLog("WARN", "A1_RUN", $"Task STOP requested. H{head.HeadNo:00}; Automation={head.AutomationNo}; Task={head.TaskNo}");
                 await _automationManager.StopStagePreparedTask(head.TaskNo, head.AutomationNo, cleanup).ConfigureAwait(false);
                 AddProcessLog("INFO", "A1_RUN", $"Task STOP confirmed. H{head.HeadNo:00}; Automation={head.AutomationNo}; Task={head.TaskNo}");
@@ -4316,17 +4385,20 @@
 
             async Task LaserOff(ST_HEAD_SCRIPT_RESULT head, CancellationToken cleanup)
             {
+                if (!_stageOwnedTasks.ContainsKey((head.AutomationNo, head.TaskNo))) return;
                 var model = GetProcessModel();
                 var x = ReadTextAny(model.Parameters, "GX", CreateHeadKeys(head.HeadNo, "X_AXIS"));
                 var laser = ReadTextAny(model.Parameters, x, CreateHeadKeys(head.HeadNo, "LASER_AXIS"));
                 await _automationManager.SetGalvoLaserOutput(laser, false, head.TaskNo, head.AutomationNo, cleanup).ConfigureAwait(false);
                 AddProcessLog("INFO", "A1_RUN", $"Stopped Task Galvo laser OFF command completed. H{head.HeadNo:00}; Automation={head.AutomationNo}; Task={head.TaskNo}; Axis={laser}");
-                _stageOwnedTasks.TryRemove((head.AutomationNo, head.TaskNo), out _);
+                if (_automationManager.IsSimul(head.AutomationNo) || ReadBoolAny(model.Parameters, false, "AUTOMATION1_SIMULATOR_USE"))
+                    _stageOwnedTasks.TryRemove((head.AutomationNo, head.TaskNo), out _);
             }
 
+            var owned = _stageOwnedTasks.Values.OrderBy(head => head.HeadNo).ToArray();
             try
             {
-                await CStageTaskCleanup.Run(_stageBufferedRuns.Keys.ToArray(), _stageOwnedTasks.Values.ToArray(),
+                await CStageTaskCleanup.Run(_stageBufferedRuns.Keys.ToArray(), owned,
                     EndQueue, ConfirmStop, LaserOff, token).ConfigureAwait(false);
             }
             catch (AggregateException error)
@@ -4335,23 +4407,57 @@
                     AddProcessLog("ERROR", "A1_RUN", $"Task STOP cleanup failed. {failure}");
                 throw;
             }
+
+            // Do not delay another head's STOP/laser OFF behind MELSEC or encoder cleanup.
+            // Stage motion can outlive a cancelled MOF. Never reuse a previous head's idle sample.
+            var failures = new List<Exception>();
+            foreach (var head in owned)
+            {
+                var key = (head.AutomationNo, head.TaskNo);
+                if (!_stageOwnedTasks.ContainsKey(key))
+                    continue;
+                var location = $"H{head.HeadNo:00} A{head.AutomationNo}/T{head.TaskNo}";
+                try
+                {
+                    var parameters = GetProcessModel().Parameters;
+                    var x = ReadTextAny(parameters, "GX", CreateHeadKeys(head.HeadNo, "X_AXIS"));
+                    var axis = ReadTextAny(parameters, x, CreateHeadKeys(head.HeadNo, "ENCODER_AXIS"));
+                    await CStageReadyPositionCheck.RequirePhysicalStageIdle(_interfaceManager, token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    await _automationManager.ReleaseEncoderScaleFactor(axis, head.TaskNo, head.AutomationNo, token).ConfigureAwait(false);
+                    _stageOwnedTasks.TryRemove(key, out _);
+                    AddProcessLog("INFO", "A1_RUN", $"{location} Stage Y Busy=0 · 엔코더 추종 해제 명령 완료 · Axis={axis}");
+                }
+                catch (Exception error)
+                {
+                    var message = $"{location} STOP 및 Laser OFF 완료 · 엔코더 추종 해제 미확인 · 미완료 Task 소유권 유지. Stage Y 정지 및 통신 확인 후 정지 재시도 필요. {error.Message}";
+                    AddProcessLog("ERROR", "A1_RUN", message);
+                    failures.Add(new InvalidOperationException(message, error));
+                    if (token.IsCancellationRequested) break;
+                }
+            }
+            if (failures.Count != 0)
+                throw new AggregateException("MOF encoder cleanup failed.", failures);
         }
 
         private void CheckStageBufferedRuns()
         {
             foreach (var pair in _stageBufferedRuns)
             {
-                if (!pair.Value.Completion.IsCompleted)
+                var first = pair.Value.Batch.FirstFailure;
+                if (first is null && !pair.Value.Completion.IsCompleted)
                     continue;
                 try
                 {
+                    if (first is not null) throw new InvalidOperationException(first.Reason);
                     var response = pair.Value.Completion.GetAwaiter().GetResult();
                     if (!IsProcessControlSuccessResponse(response) && !(response.StartsWith("SIM:", StringComparison.OrdinalIgnoreCase) && response.EndsWith(":OK", StringComparison.OrdinalIgnoreCase)))
                         throw new InvalidOperationException(response);
                 }
                 catch (Exception exception)
                 {
-                    var error = new InvalidOperationException($"Buffered run failed. Automation1 #{pair.Key}: {exception.Message}", exception);
+                    first ??= pair.Value.Batch.FirstFailure;
+                    var error = new InvalidOperationException($"Buffered run failed. Automation1 #{first?.Controller ?? pair.Key}: {first?.Reason ?? exception.Message}", exception);
                     var action = _sequenceActions.GetSnapshot().GetValueOrDefault(CSequenceActionIds.ProcessMachining)?.State == EN_SEQUENCE_ACTION_STATE.Running ? CSequenceActionIds.ProcessMachining : CSequenceActionIds.ProcessTaskRun;
                     if (!_manualMofRunning)
                         _sequenceActions.SetError(action, error.Message);
@@ -4360,8 +4466,9 @@
             }
         }
 
-        private sealed class CStageBufferedRun(CancellationTokenSource stop)
+        private sealed class CStageBufferedRun(CancellationTokenSource stop, CStageFeedGroup batch)
         {
+            public CStageFeedGroup Batch { get; } = batch;
             public CancellationTokenSource Stop { get; } = stop;
             public Task<string> Completion { get; set; } = Task.FromResult("OK:STARTING");
         }
@@ -5080,6 +5187,31 @@
         public const double ToleranceMm = (double)ToleranceValueMm;
         public const string PositionId = "MOTOR_STAGE_Y_CUR_POS";
         public const string BusyId = "MOTOR_STAGE_Y_BUSY";
+        internal static async Task RequirePhysicalStageIdle(CInterfaceManager interfaces, CancellationToken token)
+        {
+            var map = interfaces.Melsec.Map;
+            var row = map.SingleOrDefault(item => item.Use && item.Id.Equals(BusyId, StringComparison.OrdinalIgnoreCase));
+            if (!IsInputRoute(row) || CMelsec.IsSimulationOnlyRoute(row))
+                throw new InvalidOperationException($"{BusyId} 실기 입력 맵 확인 필요.");
+
+            void RequireOnline(int deviceNo)
+            {
+                var device = interfaces.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec).SingleOrDefault(item => item.Number == deviceNo);
+                if (device is not { IsSimulation: false, ConnectionState: EN_COMM_STATE.Online })
+                    throw new IOException($"{BusyId} MELSEC_{deviceNo} 실기 연결 미확인.");
+            }
+
+            RequireOnline(row.DeviceNo);
+            var sample = await interfaces.Melsec.RefreshCachedValueAsync(BusyId, token).ConfigureAwait(false);
+            RequireOnline(row.DeviceNo);
+            var values = interfaces.Melsec.GetCachedSnapshot([BusyId], out var currentMap);
+            if (!ReferenceEquals(map, currentMap) || !sample.IsValid || sample.UpdatedAt is null ||
+                !TryNumber(row, values, out var busy) || values[BusyId].ReadCycleNo < sample.ReadCycleNo)
+                throw new IOException($"{BusyId} 최신 실기 수신값 또는 맵 확인 실패.");
+            if (busy != 0)
+                throw new InvalidOperationException($"Stage Y Busy={busy} · 정지 미확인.");
+        }
+
         public ST_STAGE_READY_POSITION_RESULT Evaluate()
         {
             var values = interfaces.Melsec.GetCachedSnapshot([PositionId, BusyId], out var map);
@@ -5170,7 +5302,8 @@
         Func<IReadOnlyList<string>, CancellationToken, Task>? refreshSignals = null,
         Func<ST_OPTIC_AUTO_PERMIT>? readOpticPermit = null,
         System.Action? onProcessReleased = null,
-        Func<string>? describeOpticLoss = null
+        Func<string>? describeOpticLoss = null,
+        Func<CancellationToken, Task>? verifyBeforeProcessAble = null
     )
     {
         private readonly Func<string>? _describeOpticLoss = describeOpticLoss;
@@ -5624,7 +5757,9 @@
             LogEvent($"OUTPUT_REQUEST {SignalRoute(id)}; Logical={value}");
             try
             {
-                await ReadCurrentSignals(token).ConfigureAwait(false);
+                var current = await ReadCurrentSignals(token).ConfigureAwait(false);
+                if (id == PrcProcessAble && value == 1)
+                    RequireProcessRequest(current);
                 EnsureOpticAuto(token, commitProcess: id == PrcProcessStart && value == 1);
                 var acknowledgedAt = DateTimeOffset.UtcNow;
                 await write(id, value, token).ConfigureAwait(false);
@@ -5840,6 +5975,39 @@
             await Action(CSequenceActionIds.ProcessTaskRun, runTasks, token).ConfigureAwait(false);
         }
 
+        private static readonly TimeSpan ProcessAbleDelay = TimeSpan.FromSeconds(30);
+        internal TimeProvider ProcessAbleClock { get; init; } = TimeProvider.System;
+
+        private void RequireProcessRequest(ST_STAGE_SIGNAL_SNAPSHOT sample)
+        {
+            CheckActiveWork();
+            if (!TrySignal(sample, StgProcessAble, out var able) || able != 1 ||
+                !TrySignal(sample, StgProcessStart, out var start) || start != 0 ||
+                !TrySignal(sample, StgProcessComplete, out var complete) || complete != 0)
+                throw new InvalidOperationException("Process ABLE 전 Stage 요청 변경 · ABLE/START/COMPLETE 1/0/0 필요 · " +
+                    string.Join(" | ", InputsFor("PROCESS").Select(id => DescribeSample(sample, id))));
+        }
+
+        private async Task WaitBeforeProcessAble(CancellationToken token)
+        {
+            // Keep the hold outside Task RUN and PLC acknowledgement deadlines.
+            // Observe cached signals during the delay. WriteConfirmed refreshes them just before ON.
+            var origin = ProcessAbleClock.GetTimestamp();
+            Set("PROCESS_ABLE_DELAY", "Task 준비 완료 · Process PC ABLE ON 전 30초 대기");
+            while (true)
+            {
+                EnsureOpticAuto(token);
+                RequireProcessRequest(ReadSignals());
+                var remaining = ProcessAbleDelay - ProcessAbleClock.GetElapsedTime(origin);
+                if (remaining <= TimeSpan.Zero) break;
+                await Task.Delay(Math.Clamp((int)Math.Ceiling(remaining.TotalMilliseconds), 1, 100), token).ConfigureAwait(false);
+            }
+
+            if (verifyBeforeProcessAble is not null)
+                await verifyBeforeProcessAble(token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+        }
+
         private async Task RunProcess(Func<CancellationToken, Task> zero, Func<CancellationToken, Task> runTasks, CancellationToken token)
         {
             // @통신 [자동공정] Process핸드셰이크 - STG ABLE -> PRC ABLE -> STG START -> PRC START -> PRC COMPLETE 순서를 유지한다.
@@ -5861,6 +6029,7 @@
                 _initializedOutputs.Add("PROCESS");
             }
             await PrepareProcessTasks(zero, runTasks, token).ConfigureAwait(false);
+            await WaitBeforeProcessAble(token).ConfigureAwait(false);
             await WriteConfirmed(PrcProcessAble, 1, token).ConfigureAwait(false);
             Set("PROCESS_WAIT_START", "Process preparation complete and ABLE acknowledged; waiting for Stage START.", true);
             await WaitSignal(StgProcessStart, 1, token).ConfigureAwait(false);

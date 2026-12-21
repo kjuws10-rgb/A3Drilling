@@ -24,7 +24,8 @@ internal static class MofAuxTests
                 {
                     var file = writer.Build(model, folder).HeadScripts.Single();
                     var lines = File.ReadAllLines(file.FilePath);
-                    Require(lines.Contains("CommandQueueStop()") == buffered && lines.Contains("program") != buffered, folder);
+                    Require(!lines.Contains("CommandQueueStop()") && lines.Contains("program") != buffered, folder);
+                    Require(lines[^1] == (buffered ? "WaitForMotionDone([GX1,GY1])" : "end"), $"{folder} termination");
                     return lines;
                 }
 

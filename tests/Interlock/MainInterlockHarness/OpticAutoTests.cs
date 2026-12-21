@@ -4,6 +4,13 @@ using static Drilling.Common.Station.CStageRequestSequence;
 
 internal static class OpticAutoTests
 {
+    // Optic tests focus on permit transitions. ProcessAbleDelayTests exercises the real 30 s.
+    private sealed class FastClock : TimeProvider
+    {
+        private long _stamp;
+        public override long GetTimestamp() => Interlocked.Add(ref _stamp, 31 * TimestampFrequency);
+    }
+
     private enum Scenario
     {
         Normal, BeforeStart, StaleBeforeStart, Fault, RecoveredBetweenChecks, DelayBetweenChecks,
@@ -279,6 +286,8 @@ internal static class OpticAutoTests
                 Require(releases == 1 && completes == 1 && results == 1, "publish Complete after release");
                 published++;
             });
+        typeof(CStageRequestSequence).GetProperty("ProcessAbleClock",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(sequence, new FastClock());
         sequence.Failed += _ => failures++;
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         async Task Until(Func<bool> ready)

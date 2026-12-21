@@ -18,6 +18,30 @@ internal static class BufferedFeedTests
         CheckBoundaries();
         CheckCancellationAndFailure();
         Console.WriteLine("PASS buffered feed BOM, newlines, command size, cancellation and submit failure without retry");
+        using (var probe = new CBufferedCommandFeed(Encoding.UTF8.GetBytes(
+            "SetupAxisSpeed(GX6, 1500)\nSetupAxisSpeed(GY_6, 1500)\nwait(false)\n"), 2))
+        {
+            Require(probe.Refill(10, 0, 0, _ => { }, CancellationToken.None) == 1, "multiple commands per status");
+            Require(probe.ScannerAxes.SequenceEqual(["GX6", "GY_6"]), "fault diagnostic axes");
+        }
+        const string oldTail = "SetupAxisSpeed(GX8, 1500)\nSetupAxisSpeed(GY_8, 1500)\nMoveRapid([GX8,GY_8], [0,0])\nCommandQueueStop()\n";
+        using (var legacy = new CBufferedCommandFeed(Encoding.UTF8.GetBytes(oldTail), 2))
+        {
+            Require(legacy.ScannerAxes.SequenceEqual(["GX8", "GY_8"]), "Missing axes before RUN");
+            var sent = new List<string>();
+            legacy.Pump(4, sent.Add, CancellationToken.None);
+            Require(string.Concat(sent) == oldTail.Replace("CommandQueueStop()", "WaitForMotionDone([GX8,GY_8])"), "Unowned queue stop");
+        }
+        using (var bad = new CBufferedCommandFeed(Encoding.UTF8.GetBytes(oldTail + "POST\n"), 1000))
+        {
+            try { bad.Pump(1, _ => throw new Exception("Mid-file stop submitted"), CancellationToken.None); }
+            catch (InvalidDataException) { }
+            Require(!bad.Complete && bad.Submitted == 0, "Mid-file queue stop accepted");
+        }
+        Console.WriteLine("PASS H08 scanner axes before first submit and single queue owner for legacy MOF");
+        CheckRejectedTaskRange();
+        CheckLaserPulses();
+        Console.WriteLine("PASS T2 command 12 lines 11010-12009, no replay, complete laser pulses at budgets 1/2/1000");
     }
 
     private static void CheckEncoderWait()
@@ -162,6 +186,67 @@ internal static class BufferedFeedTests
         try { failed.Pump(1, _ => attempts++, CancellationToken.None); }
         catch (InvalidOperationException) { blocked = true; }
         Require(blocked && attempts == 2, "A failed queue resumed after an uncertain submission.");
+    }
+
+    private static void CheckRejectedTaskRange()
+    {
+        var script = new StringBuilder();
+        for (int i = 0; i < 9; i++) script.AppendLine("// Task=2");
+        for (int i = 1; i <= 12_000; i++) script.Append("WAIT ").Append(i).AppendLine();
+        using var feed = new CBufferedCommandFeed(Encoding.UTF8.GetBytes(script.ToString()), LinesPerCommand);
+        int attempts = 0;
+        var rejection = new IOException("T2 command 12 rejected");
+        try
+        {
+            for (int round = 0; round < 12; round++)
+                feed.Refill(Capacity, 0, feed.Submitted, command =>
+                {
+                    if (++attempts != 12) return;
+                    Require(command.StartsWith("WAIT 11001\n", StringComparison.Ordinal)
+                        && command.EndsWith("WAIT 12000\n", StringComparison.Ordinal), "Wrong T2 payload.");
+                    throw rejection;
+                }, CancellationToken.None);
+            throw new InvalidOperationException("Missing T2 rejection.");
+        }
+        catch (IOException error) when (ReferenceEquals(error, rejection)) { }
+        Require(feed.Submitted == 11 && feed.FirstLine == 11_010 && feed.Lines == 12_009, "Wrong rejected source range.");
+        bool blocked = false;
+        try { feed.Refill(Capacity, 0, 0, _ => attempts++, CancellationToken.None); }
+        catch (InvalidOperationException) { blocked = true; }
+        Require(blocked && attempts == 12, "T2 resumed after rejection.");
+    }
+
+    private static void CheckLaserPulses()
+    {
+        const string on = "GalvoLaserOutput(GX2,GalvoLaser.On)\n";
+        const string delay = "MoveDelay([GX2,GY2], 0.005)\n";
+        const string off = "GalvoLaserOutput(GX2,GalvoLaser.Off)\n";
+        const string pulse = on + delay + off;
+        foreach (int budget in new[] { 1, 2, LinesPerCommand })
+        {
+            for (int room = 1; room <= Math.Min(2, budget); room++)
+            {
+                var script = string.Concat(Enumerable.Repeat("PRE\n", budget - room)) + pulse + "POST\n";
+                using var feed = new CBufferedCommandFeed(Encoding.UTF8.GetBytes(script), budget);
+                var commands = new List<string>();
+                feed.Pump(4, commands.Add, CancellationToken.None);
+                Require(feed.Complete && string.Concat(commands) == script && commands.Count(c => c.Contains(pulse)) == 1
+                    && commands.All(c => c == pulse || c.Count(ch => ch == '\n') <= budget), $"Split or lost pulse at budget {budget}.");
+            }
+            foreach (var invalid in new[] { on, on + delay, on + "WAIT\n" + off, on + delay + off.Replace("GX2", "GX3"),
+                         pulse.Replace("0.005", "NaN"), pulse.Replace("0.005", "-1") })
+            {
+                using var feed = new CBufferedCommandFeed(Encoding.UTF8.GetBytes("PRE\n" + invalid), budget);
+                var commands = new List<string>();
+                try
+                {
+                    feed.Pump(4, commands.Add, CancellationToken.None);
+                    throw new InvalidOperationException("Malformed pulse accepted.");
+                }
+                catch (InvalidDataException) { }
+                Require(commands.All(c => c == "PRE\n"), "Malformed pulse reached the queue.");
+            }
+        }
     }
 
     private static void Require(bool condition, string reason)

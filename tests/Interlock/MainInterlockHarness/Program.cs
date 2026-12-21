@@ -18,6 +18,7 @@ static class Program
             BufferedFeedTests.Run();
             await StageCleanupTests.Run();
             await StageReadinessTests.Run();
+            await ProcessAbleDelayTests.Run();
             return;
         }
         if (args is ["--mof-zero"] or ["--mof-zero", _])

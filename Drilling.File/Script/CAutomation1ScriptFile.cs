@@ -650,7 +650,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         lines.Add($"MoveRapid([{xAxis},{yAxis}], [0,0])");
         if (bufferedRun)
         {
-            lines.Add("CommandQueueStop()");
+            // The .NET queue owner drains the final move and calls EndCommandQueue once.
+            lines.Add($"WaitForMotionDone([{xAxis},{yAxis}])");
         }
         else
         {

@@ -12,9 +12,12 @@ internal static class StageReadinessTests
     private sealed class Fake(CInterfaceManager device) : CAutomationManager(device)
     {
         public string Mode = "running";
+        public string? H05Response;
         public int Samples;
         public override Task<string> ReadTaskStatus(int taskIndex, int number, CancellationToken cancellationToken)
         {
+            if (number == 1 && taskIndex == 1 && H05Response is { } response)
+                return Task.FromResult(response);
             var state = Mode switch
             {
                 "stop" => "Idle",
@@ -56,6 +59,28 @@ internal static class StageReadinessTests
             var station = new CStationProcess(device, null!, null!, null!, null!, manager, dataDirectory: root.FullName);
             var heads = Enumerable.Range(0, 8).Select(i => new ST_HEAD_SCRIPT_RESULT(i + 1, i / 4, i % 4 + 1,
                 $"H{i + 1}", "", 58890, 117780, DateTimeOffset.UtcNow)).ToArray();
+            var available = typeof(CStationProcess).GetMethod("RequireStageTasksAvailable", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            Task CheckBeforeRun() => (Task)available.Invoke(station, [heads, CancellationToken.None])!;
+            manager.Mode = "stop";
+            foreach (var state in new[] { "Idle", "ProgramReady", "ProgramComplete" })
+            {
+                manager.H05Response = $"OK:TASK:1:{state}:script:";
+                await CheckBeforeRun();
+            }
+            foreach (var response in new[]
+            {
+                "OK:TASK:1:ProgramRunning:script:", "OK:TASK:1:ProgramPaused:script:", "OK:TASK:1:ProgramFeedhold:script:",
+                "OK:TASK:1:QueueRunning:script:", "OK:TASK:1:QueuePaused:script:", "OK:TASK:1:Error:script:",
+                "OK:TASK:1:Inactive::", "OK:TASK:1:Unavailable::", "OK:TASK:2:ProgramReady:script:",
+                "OK:TASK:1:ProgramReady:script:Axis fault"
+            })
+            {
+                manager.H05Response = response;
+                try { await CheckBeforeRun(); throw new Exception($"H05 A1/T1 accepted before RUN: {response}"); }
+                catch (InvalidOperationException e) when (e.Message.Contains("H05")) { }
+            }
+            manager.H05Response = null;
+            manager.Mode = "running";
             var method = typeof(CStationProcess).GetMethod("VerifyStageReadiness", BindingFlags.NonPublic | BindingFlags.Instance)!;
             Task Check(CancellationToken token = default) =>
                 (Task)method.Invoke(station, [heads, 23L, manager.Mode != "standard", token])!;
@@ -63,6 +88,17 @@ internal static class StageReadinessTests
             if (manager.Samples != 16) throw new Exception("Mismatched run ID was accepted");
             manager.Mode = "standard";
             await Check();
+            // All readiness slots now match. A loaded H05 program must still prevent START.
+            manager.H05Response = "OK:TASK:1:ProgramReady:script:";
+            foreach (var mode in new[] { "standard", "running" })
+            {
+                manager.Mode = mode;
+                using var deadline = new CancellationTokenSource(200);
+                try { await Check(deadline.Token); throw new Exception($"H05 ProgramReady accepted after RUN ({mode})"); }
+                catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+            }
+            manager.H05Response = null;
+            Console.WriteLine("PASS H05 A1/T1 pre-RUN states, task identity, fault field and ProgramReady blocking START in both modes");
             manager.Mode = "paused";
             using var cancel = new CancellationTokenSource(200);
             try { await Check(cancel.Token); throw new Exception("Paused Task accepted"); }
