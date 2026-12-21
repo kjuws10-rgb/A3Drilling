@@ -489,9 +489,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             encoderAxis = ValidateAeroScriptAxisName("ENCODER_AXIS", encoderAxis);
         }
 
-        var encoderScaleKeys = CreateEncoderScaleKeys(head.HeadNo);
-        var encoderScaleName = ResolveParameterName(common, encoderScaleKeys, $"H{head.HeadNo:00}_ENCODER_SCALE");
-        var encoderScale = ReadDouble(common, 16000.0, encoderScaleKeys);
+        var (encoderScaleName, encoderScale) = CScanEncoderScale.Resolve(common, head.HeadNo);
         if (!simulatorMode)
         {
             ValidateEncoderScale(encoderScaleName, encoderScale);
@@ -575,8 +573,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             // Emit both setup pauses in milliseconds, without seconds conversion.
             lines.Add($"DriveSetAuxiliaryFeedback({encoderAxis}, 0)");
             lines.Add($"MoveDelay([{xAxis},{yAxis}], {Format(MofSetupDelayMsec)})");
-            // Encoder scale is recipe-managed at 0.000001 resolution; the standard Automation format is sufficient here.
-            lines.Add($"GalvoEncoderScaleFactorSet({encoderAxis}, ParameterGetAxisValue({encoderAxis}, AxisParameter.CountsPerUnit) / {Format(encoderScale)})");
+            lines.Add(EncoderScaleCommand(encoderAxis, encoderScale));
             lines.Add($"MoveDelay([{xAxis},{yAxis}], {Format(MofSetupDelayMsec)})");
             lines.Add($"GalvoConfigureLaserOutputPeriod({laserAxis}, {Format(laserOutputPeriodUsec)})");
             lines.Add($"AnalogOutputSet({laserAxis}, 0, {Format(laserOutputRate)})");
@@ -1045,6 +1042,9 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
 
     private static string EncoderFeedbackHeader(bool flip) => $"// EncoderFeedbackFlip={(flip ? "ON" : "OFF")}";
 
+    private static string EncoderScaleCommand(string axis, double scale) =>
+        $"GalvoEncoderScaleFactorSet({axis}, ParameterGetAxisValue({axis}, AxisParameter.CountsPerUnit) / {Format(scale)})";
+
     private static void ValidateSavedEncoderWait(string[] script, IReadOnlyDictionary<string, string> common,
         int headNo, CancellationToken token)
     {
@@ -1056,11 +1056,23 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
 
         var increasing = (CScannerAxisTransform.ReadStageDirection(common) < 0) == flip;
         var axis = ReadEncoderAxis(common, headNo, ReadText(common, "GX", CreateHeadKeys(headNo, "X_AXIS")));
+        // Replay must use the same counts/mm as the current shot plan. Ignore the exit resets.
+        var (key, scale) = CScanEncoderScale.Resolve(common, headNo);
+        ValidateEncoderScale(key, scale);
+        var expectedScale = EncoderScaleCommand(axis, scale);
+        var matchedScale = false;
         var prefix = $"wait(StatusGetAxisItem({axis}, AxisStatusItem.AuxiliaryFeedback) {(increasing ? ">=" : "<=")} ";
         for (var i = 0; i < script.Length; i++)
         {
             token.ThrowIfCancellationRequested();
             var line = script[i];
+            if (line.StartsWith("GalvoEncoderScaleFactorSet(", StringComparison.Ordinal)
+                && !line.EndsWith(", 0)", StringComparison.Ordinal))
+            {
+                if (matchedScale || !line.Equals(expectedScale, StringComparison.Ordinal))
+                    throw new InvalidDataException($"HEAD {headNo:00} 저장본의 AUX 배율이 {key}={Format(scale)}와 다릅니다. DoReady를 다시 진행해 주세요.");
+                matchedScale = true;
+            }
             if (!line.Contains("AxisStatusItem.AuxiliaryFeedback", StringComparison.OrdinalIgnoreCase) || line.StartsWith("//", StringComparison.Ordinal))
                 continue;
             if (!line.StartsWith(prefix, StringComparison.Ordinal) || !line.EndsWith(')')
@@ -1069,6 +1081,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
                 || !double.IsFinite(threshold) || (increasing ? threshold <= 0 : threshold >= 0))
                 throw new InvalidDataException($"HEAD {headNo:00}의 AUX 대기 조건이 현재 설정과 다릅니다. {i + 1}행을 확인하고 DoReady를 다시 진행해 주세요.");
         }
+        if (!matchedScale)
+            throw new InvalidDataException($"HEAD {headNo:00} 저장본에 AUX 배율이 없습니다. DoReady를 다시 진행해 주세요.");
     }
 
     private static void AppendEncoderWait(List<string> lines, string encoderAxis, double waitPosition, bool encoderFeedbackFlip)
@@ -1226,31 +1240,11 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return names.Select(SelectItem).ToArray();
     }
 
-    private static IReadOnlyList<string> CreateEncoderScaleKeys(int headNo)
-    {
-        return CreateHeadKeys(headNo, "ENCODER_SCALE")
-            .Concat(["SCAN_ENCODER_SCALE"])
-            .ToArray();
-    }
-
     private static IReadOnlyList<string> CreateEncoderFeedbackFlipKeys(int headNo)
     {
         return CreateHeadKeys(headNo, "ENCODER_FEEDBACK_FLIP")
             .Concat(["SCAN_ENCODER_FEEDBACK_FLIP"])
             .ToArray();
-    }
-
-    private static string ResolveParameterName(IReadOnlyDictionary<string, string> parameters, IEnumerable<string> keys, string defaultName)
-    {
-        foreach (var key in keys)
-        {
-            if (!string.IsNullOrWhiteSpace(key) && parameters.ContainsKey(key))
-            {
-                return key;
-            }
-        }
-
-        return defaultName;
     }
 
     private static string ReadText(IReadOnlyDictionary<string, string> parameters, string defaultValue, IEnumerable<string> keys)

@@ -99,9 +99,7 @@
 
         private (double Scale, double Seconds) ReadHeadTiming(int head)
         {
-            var scale = Math.Abs(Read($"H{head:00}_ENCODER_SCALE", Read("SCAN_ENCODER_SCALE", 16000)));
-            if (scale <= 0)
-                throw new InvalidOperationException($"H{head:00}: Encoder Scale을 확인해 주세요.");
+            var scale = Math.Abs(CScanEncoderScale.Resolve(Parameters, head).Value);
             var frequency = Read($"H{head:00}_LASER_FREQUENCY", 100) * 1000;
             var shotCount = Read($"H{head:00}_SHOT_COUNT", 1);
             if (frequency <= 0 || shotCount < 0)
