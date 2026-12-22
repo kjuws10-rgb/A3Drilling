@@ -1123,6 +1123,8 @@
                 _writes[id] = Field(text, "Logical");
             if (source == "STAGE_SEQUENCE")
             {
+                if (text.StartsWith("DoReady PrepareData+Build+Upload ", StringComparison.Ordinal))
+                    return new("DOREADY_TIME", text);
                 var action = ActionPattern.Match(text);
                 if (action.Success)
                 {
@@ -1186,8 +1188,6 @@
                     return new("Sequence", "AUTO 시퀀스 중지 완료");
                 if (text.StartsWith("STOPPING:"))
                     return new("Sequence", "장치 동작 중지 완료 대기");
-                if (text.StartsWith("PROCESS_ABLE_DELAY:", StringComparison.Ordinal))
-                    return new("Process", text[(text.IndexOf(':') + 1)..].Trim());
                 if (text.StartsWith("WAIT_REQUEST:") || text.StartsWith("WAIT_DOREADY:"))
                     return new("Sequence", "Stage PC 요청 대기");
                 // Request/send/readback polling and UI-state diagnostics describe the same events already recorded above.

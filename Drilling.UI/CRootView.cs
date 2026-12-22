@@ -101,12 +101,16 @@ namespace Drilling.UI
         private EN_SYSTEM_MODE _operationMode = EN_SYSTEM_MODE.Manual;
         private EN_AUTO_CYCLE_STATE _autoCycleState = EN_AUTO_CYCLE_STATE.Ready;
         private bool _isAutoSequenceInitializing;
+        private bool _preparingAutoTasks;
         private CancellationTokenSource? _autoCycleCts;
         private TaskCompletionSource<bool>? _autoCycleCompletion;
         private EN_UI_THEME _currentTheme = EN_UI_THEME.Light;
         private bool _statusRefreshRunning;
         private int _screenRefreshRunning;
         private bool _screenRefreshPending;
+        private TaskCompletionSource? _recipeRefreshCompletion;
+        private bool RecipeOperationInProgress =>
+            _menus.TryGetValue(EN_MENU.Recipe, out var recipe) && recipe is CMenuRecipe { IsRecipeOperationInProgress: true };
         private CancellationTokenSource _screenBuildCts = new();
         private bool _monitorLiveRefreshRunning;
         private bool _manualScannerStatusRefreshRunning;
@@ -239,7 +243,7 @@ namespace Drilling.UI
 
             bool CanExecuteToggleOperationModeCommand(object? arg0)
             {
-                return !_pmLockStatus.IsLocked && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && !_isAutoSequenceInitializing;
+                return !_pmLockStatus.IsLocked && !_preparingAutoTasks && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && !_isAutoSequenceInitializing;
             }
 
             ToggleOperationModeCommand = new CButtonCommand(ToggleOperationModeCallback, CanExecuteToggleOperationModeCommand);
@@ -345,6 +349,13 @@ namespace Drilling.UI
 
             set
             {
+                // A queued command can still reach the setter while the modal progress window is open.
+                if (value is not null && value.Menu != _selectedMenu.Menu && RecipeOperationInProgress)
+                {
+                    OnPropertyChanged(nameof(SelectedMenu));
+                    return;
+                }
+
                 // Reject delayed navigation before opening a PM or review dialog.
                 if (value is not null && _operationMode == EN_SYSTEM_MODE.Auto && !IsAutoMenu(value.Menu))
                 {
@@ -625,7 +636,7 @@ namespace Drilling.UI
 
         private bool CanStartAutoCycle()
         {
-            return !_isAutoSequenceInitializing && !_isShiftOffsetDialogOpen && !_manualShiftOffsets.IsPending && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && IsManualStartEligible();
+            return !_preparingAutoTasks && !_isAutoSequenceInitializing && !_isShiftOffsetDialogOpen && !_manualShiftOffsets.IsPending && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && IsManualStartEligible();
         }
 
         private bool CanStopAutoCycle()
@@ -638,6 +649,16 @@ namespace Drilling.UI
         private bool IsManualStartEligible()
         {
             return _operationMode == EN_SYSTEM_MODE.Manual;
+        }
+
+        private Task RefreshRecipeScreen()
+        {
+            // SELECT/SAVE must wait for the queued rebuild as well as any build already in flight.
+            if (!RecipeOperationInProgress || Volatile.Read(ref _screenRefreshRunning) == 0)
+                return RefreshCurrentScreen();
+
+            _screenRefreshPending = true;
+            return (_recipeRefreshCompletion ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
         }
 
         private async Task RefreshCurrentScreen()
@@ -707,9 +728,16 @@ namespace Drilling.UI
                 }
                 while (_screenRefreshPending);
             }
+            catch (Exception error)
+            {
+                _recipeRefreshCompletion?.TrySetException(error);
+                throw;
+            }
             finally
             {
                 Interlocked.Exchange(ref _screenRefreshRunning, 0);
+                _recipeRefreshCompletion?.TrySetResult();
+                _recipeRefreshCompletion = null;
                 if (_screenRefreshPending)
                 {
                     _ = RefreshCurrentScreen();
@@ -789,8 +817,20 @@ namespace Drilling.UI
             StatusMessage = $"{ThemeModeText} applied.";
         }
 
+        private static bool ConfirmAutoTaskClear(string tasks, Func<string, string, bool>? confirm)
+        {
+            const string title = "AUTO 전환 · Task Clear";
+            var message = $"다음 Task가 Idle 상태가 아닙니다.\n\n{tasks}\n\n" +
+                "목록의 모든 Task에 STOP을 보냅니다. 실행 중인 작업과 외부 프로그램도 중단되며, 대기 중인 Queue 명령은 취소됩니다.\n" +
+                "모두 Idle 상태가 되면 Auto 모드로 전환하시겠습니까?";
+            return confirm?.Invoke(title, message)
+                ?? CRecipeConfirmDialog.ShowConfirmation(title, message, "전체 Clear 후 Auto 전환", useDangerStyle: false);
+        }
+
         private async Task ToggleOperationMode(Func<string, string, bool>? confirm = null, Action<string, string>? warn = null)
         {
+            if (_preparingAutoTasks) return;
+            var customConfirm = confirm;
             confirm ??= (title, message) => CRecipeConfirmDialog.ShowConfirmation(title, message);
             warn ??= (title, message) => CRecipeConfirmDialog.ShowWarning(title, message);
             if (_autoCycleState != EN_AUTO_CYCLE_STATE.Ready)
@@ -801,25 +841,45 @@ namespace Drilling.UI
 
             var previousMode = _operationMode;
             var nextMode = previousMode == EN_SYSTEM_MODE.Auto ? EN_SYSTEM_MODE.Manual : EN_SYSTEM_MODE.Auto;
-            if (nextMode == EN_SYSTEM_MODE.Auto && !await CheckAutoModeInterlocks(warn))
-                return;
             var nextModeText = OperationModeValue(nextMode);
-            if (!confirm("MODE 변경", $"{nextModeText} Mode로 전환하시겠습니까?"))
+            var modeQuestion = $"{nextModeText} Mode로 전환하시겠습니까?";
+            if (nextMode == EN_SYSTEM_MODE.Auto)
             {
-                return;
+                if (!await CheckAutoModeInterlocks(warn)) return;
             }
-
-            // The confirmation dialog can remain open while device snapshots change.
-            if (nextMode == EN_SYSTEM_MODE.Auto && !await CheckAutoModeInterlocks(warn))
+            else if (!confirm("MODE 변경", modeQuestion))
                 return;
-            if (_autoCycleState != EN_AUTO_CYCLE_STATE.Ready || _operationMode != previousMode)
+            if (_preparingAutoTasks || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready || _operationMode != previousMode)
                 return;
             try
             {
                 if (nextMode == EN_SYSTEM_MODE.Auto)
                 {
+                    _preparingAutoTasks = true;
+                    ToggleOperationModeCommand.NotifyCanExecuteChanged();
+                    StartCommand.NotifyCanExecuteChanged();
                     await WaitForInitialProcessModelPreparation(CancellationToken.None);
-                    if (!await CheckAutoModeInterlocks(warn))
+                    if (_pmLockStatus.IsLocked || _operationMode != previousMode || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready)
+                        return;
+                    try
+                    {
+                        async Task<bool> ConfirmAuto(string tasks)
+                        {
+                            var accepted = tasks.Length == 0
+                                ? confirm("MODE 변경", modeQuestion)
+                                : ConfirmAutoTaskClear(tasks, customConfirm);
+                            return accepted && !_pmLockStatus.IsLocked && _operationMode == previousMode &&
+                                _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && await CheckAutoModeInterlocks(warn);
+                        }
+                        if (!await _stationManager.PrepareAutoTasks(ConfirmAuto)) return;
+                    }
+                    catch (Exception error)
+                    {
+                        StatusMessage = $"AUTO 전환 불가 · {error.Message}";
+                        warn("AUTO 전환 불가", error.Message);
+                        return;
+                    }
+                    if (_pmLockStatus.IsLocked || !await CheckAutoModeInterlocks(warn))
                         return;
                     // A mode change, PM lock or alarm can occur while awaiting the final status read.
                     if (_operationMode != previousMode || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready ||
@@ -841,6 +901,12 @@ namespace Drilling.UI
                 StatusMessage = $"Stage sequence mode change failed: {exception.Message}";
                 warn("MODE 변경 불가", "Stage 시퀀스를 준비할 수 없습니다.");
                 return;
+            }
+            finally
+            {
+                _preparingAutoTasks = false;
+                ToggleOperationModeCommand.NotifyCanExecuteChanged();
+                StartCommand.NotifyCanExecuteChanged();
             }
 
             ApplyOperationMode(nextMode);
@@ -2833,7 +2899,7 @@ namespace Drilling.UI
                 SetRecipeStatusMessage, 
                 ShowRecipeLoadingScreen, 
                 RefreshShellStatusItems,
-                RefreshCurrentScreen,
+                RefreshRecipeScreen,
                 _manager.ReviewOffsetFile()
             ),
                 new CMenuSetting(
@@ -2894,6 +2960,7 @@ namespace Drilling.UI
             reviewMenu.OperationAllowed = CheckHeavyAlarmForOperation;
             var mainStatus = menus.OfType<CMenuMain>().Single();
             var manual = menus.OfType<CMenuManual>().Single();
+            manual.OperationAllowed = operation => !_preparingAutoTasks && CheckHeavyAlarmForOperation(operation);
             manual.ConfigureAutomationStatusReader(mainStatus.ReadAutomationControllerStatusSnapshot);
             manual.MotionAuxZeroAllowed = () => _operationMode == EN_SYSTEM_MODE.Manual && !_pmLockStatus.IsLocked
                 && !TryGetManualOperationBlocker(out _);

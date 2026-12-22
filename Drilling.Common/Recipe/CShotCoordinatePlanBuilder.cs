@@ -47,7 +47,6 @@
             var assignmentHeadNos = Enumerable.Range(1, headCount).ToArray();
             var glassSizeX = ReadDouble(parameters, 0.0, "GLASS_SIZE_X");
             var glassSizeY = ReadDouble(parameters, 0.0, "GLASS_SIZE_Y");
-            var encoderScale = CScanEncoderScale.Resolve(parameters).Value;
             var stageScanDirectionY = ReadDirection(parameters, -1.0, "STAGE_SCAN_DIRECTION_Y");
             var scanStartDelayLengthY = Math.Abs(ReadDouble(parameters, 0.0, "SCAN_START_DELAY_LENGTH_Y"));
             var akMarginY = alignKeyMargins.Y;
@@ -266,7 +265,7 @@
             }
 
             var shots = OrderShots(calculatedShots, stageScanDirectionY).Select(SelectItem).ToArray();
-            return new ST_SHOT_COORDINATE_PLAN(headCount, cellCount, glassSizeX, glassSizeY, encoderScale, shots);
+            return new ST_SHOT_COORDINATE_PLAN(headCount, cellCount, glassSizeX, glassSizeY, shots);
         }
 
         private static double ReadOffsetScale(IReadOnlyDictionary<string, string> parameters, string key)
@@ -1344,36 +1343,19 @@
         }
     }
 
-    /// <summary>Stage feedback in counts/mm, shared by the shot plan, MOF tracking and Review timing.</summary>
+    /// <summary>헤드별 count/mm. MOF 배율에는 부호를 유지하고 AUX 대기와 Review 시간에는 절댓값을 사용한다.</summary>
     public static class CScanEncoderScale
     {
-        public const string Key = "SCAN_ENCODER_SCALE";
-
-        public static (string Key, double Value) Resolve(IReadOnlyDictionary<string, string> parameters, int? headNo = null)
+        public static (string Key, double Value) Resolve(IReadOnlyDictionary<string, string> parameters, int headNo)
         {
-            // An explicitly configured Stage scale always wins. Never mask a bad setting
-            // with a legacy head value: it would change both following and AUX timing.
-            if (parameters.TryGetValue(Key, out var raw))
-            {
-                if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var scale)
-                    || !double.IsFinite(scale) || scale is < 1 or > 1000000)
-                    throw new InvalidOperationException($"{Key} 설정을 확인하세요. 허용 범위는 1 ~ 1000000 count/mm입니다.");
-                return (Key, scale);
-            }
+            var key = $"H{headNo:00}_ENCODER_SCALE";
+            if (!parameters.TryGetValue(key, out var raw))
+                return (key, 16000.0);
 
-            // Only snapshots predating the common setting use a head-specific (possibly signed) scale.
-            if (headNo.HasValue)
-            {
-                var legacyKey = $"H{headNo.Value:00}_ENCODER_SCALE";
-                if (parameters.TryGetValue(legacyKey, out raw))
-                {
-                    if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
-                        || !double.IsFinite(value) || value == 0)
-                        throw new InvalidOperationException($"{legacyKey} 설정을 확인하세요.");
-                    return (legacyKey, value);
-                }
-            }
-            return (Key, 16000.0);
+            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+                || !double.IsFinite(value) || value == 0)
+                throw new InvalidOperationException($"{key} 설정을 확인하세요. 0이 아닌 유한한 count/mm 값이 필요합니다.");
+            return (key, value);
         }
     }
 
@@ -1514,7 +1496,7 @@
         public double AlignScannerOffsetY { get; init; }
     }
 
-    public sealed record ST_SHOT_COORDINATE_PLAN(int HeadCount, int CellCount, double GlassSizeX, double GlassSizeY, double EncoderScale, IReadOnlyList<ST_HEAD_SHOT_POINT> Shots);
+    public sealed record ST_SHOT_COORDINATE_PLAN(int HeadCount, int CellCount, double GlassSizeX, double GlassSizeY, IReadOnlyList<ST_HEAD_SHOT_POINT> Shots);
     public sealed record ST_DESIGN_SHOT_POINT(
         string ShotKey, 
         int CellNo, 

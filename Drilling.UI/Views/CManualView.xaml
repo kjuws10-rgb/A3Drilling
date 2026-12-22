@@ -772,25 +772,34 @@
                                                    HorizontalAlignment="Center" Margin="0,0,0,5" />
                                         <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
                                         <Button Content="RESET"
                                                 Margin="2,0" Height="32" MinWidth="0" FontSize="12"
                                                 menu:CButtonCommandBehavior.Command="{Binding DataContext.CurrentScreen.Manual.ResetAutomationControllerCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                 CommandParameter="{Binding}"
                                                 Style="{StaticResource ManualControllerResetButton}" />
-                                        <Button Grid.Column="1" Content="ALL HOME"
+                                        <Button Grid.Column="1" Content="ALL ENABLE"
+                                                Margin="2,0" Height="32" MinWidth="0" FontSize="12"
+                                                Background="{DynamicResource ButtonSuccessBrush}" BorderBrush="{DynamicResource StatusReadyBrush}"
+                                                menu:CButtonCommandBehavior.Command="{Binding DataContext.CurrentScreen.Manual.EnableAutomationControllerAxesCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                CommandParameter="{Binding}"
+                                                Style="{StaticResource ManualControllerAllHomeButton}" />
+                                        <Button Grid.Column="2" Content="ALL HOME"
                                                 Margin="2,0" Height="32" MinWidth="0" FontSize="12"
                                                 menu:CButtonCommandBehavior.Command="{Binding DataContext.CurrentScreen.Manual.HomeAutomationControllerAxesCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                 CommandParameter="{Binding}"
                                                 Style="{StaticResource ManualControllerAllHomeButton}" />
-                                        <Button Grid.Column="2" Content="MOF Disable"
+                                        <Button Grid.Column="3" Content="MOF Disable"
                                                 Margin="2,0" Height="32" MinWidth="0" FontSize="12"
                                                 menu:CButtonCommandBehavior.Command="{Binding DataContext.CurrentScreen.Manual.DisableControllerMofCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                 CommandParameter="{Binding}"
                                                 Style="{StaticResource ManualControllerAllHomeButton}" />
-                                        <Button Grid.Column="3" Content="HOME SPEED SET" Margin="2,0" Height="32" MinWidth="0" FontSize="12"
+                                        <Button Grid.Column="4" Content="HOME SPEED SET" Margin="2,0" Height="32" MinWidth="0" FontSize="12"
                                                 Command="{Binding DataContext.CurrentScreen.Manual.OpenHomeSpeedSettingsCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                 CommandParameter="{Binding}" Style="{StaticResource ManualControllerAllHomeButton}" />
                                         </Grid>

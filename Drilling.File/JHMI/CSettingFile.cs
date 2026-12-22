@@ -455,9 +455,14 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
 
     // @파일 [Distortion] 구형 0·1·2와 신규 3·2·1은 1·2의 의미가 다르다.
     // 양식/값 파일과 사용 여부/위치 세트를 각각 판별한다. 읽을 때는 원본을 쓰지 않는다.
+    // 구형 외부 양식에 남은 공통 배율은 설정 목록과 저장 대상에서 제외한다.
+    private static bool IsRetiredEncoderScale(IReadOnlyDictionary<string, string> row) =>
+        NormalizeTab(CCsvParser.Get(row, "TAB")) == "OPTION" &&
+        CCsvParser.Get(row, "NAME").Trim().Equals("SCAN_ENCODER_SCALE", StringComparison.OrdinalIgnoreCase);
+
     private static IReadOnlyList<IReadOnlyDictionary<string, string>> ReadSettingRows(string path, bool isForm)
     {
-        var rows = CCsvParser.Read(path).ToArray();
+        var rows = CCsvParser.Read(path).Where(row => !IsRetiredEncoderScale(row)).ToArray();
         Normalize("OPTION", "RUNOPTION_DISTORTION_GROUP0_USE", CDistortionIndex.UseKey);
         Normalize("MOTOR", "DK0_STAGE_Y_POSITION", CDistortionIndex.MotorKey);
         return rows;
@@ -492,7 +497,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
     private void WriteWapageOptions(IReadOnlyList<ST_SYSTEM_PARAMETER> edits)
     {
         var path = GetValuePath();
-        var rows = CCsvParser.Read(path).ToList();
+        var rows = CCsvParser.Read(path).Where(row => !IsRetiredEncoderScale(row)).ToList();
         foreach (var edit in edits)
         {
             var index = rows.FindLastIndex(row => CCsvParser.Get(row, "TAB").Equals("OPTION", StringComparison.OrdinalIgnoreCase) &&

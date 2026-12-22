@@ -40,6 +40,7 @@
         public IReadOnlyList<ST_AUTOMATION_CONTROLLER_STATUS_ITEM> AutomationControllerStatusItems { get; private set; } = [];
 
         private bool _mofDisableBusy;
+        private readonly HashSet<int> _controllerAxisBusy = [];
         public CManualMofPreviewPanel MofPreview { get; } = new();
 
         private const int ManualTaskIndex = 1;
@@ -373,12 +374,12 @@
             }
 
             ResetAutomationControllerCommand = new CButtonCommand(ResetAutomationControllerCallback);
-            async void HomeAutomationControllerAxesCallback(object? parameter)
-            {
-                await HomeAutomationControllerAxes(parameter);
-            }
-
-            HomeAutomationControllerAxesCommand = new CButtonCommand(HomeAutomationControllerAxesCallback);
+            bool CanRunControllerAxes(object? parameter) =>
+                parameter is ST_MANUAL_HEAD_GROUP group && !_controllerAxisBusy.Contains(group.AutomationNo);
+            EnableAutomationControllerAxesCommand = new CButtonCommand(
+                async parameter => await RunControllerAxes(parameter, enableOnly: true), CanRunControllerAxes);
+            HomeAutomationControllerAxesCommand = new CButtonCommand(
+                async parameter => await RunControllerAxes(parameter, enableOnly: false), CanRunControllerAxes);
             async void DisableControllerMofCallback(object? parameter) => await DisableControllerMof(parameter);
             DisableControllerMofCommand = new CButtonCommand(DisableControllerMofCallback);
             ShowResetSequenceCommand = new CButtonCommand(ShowResetSequenceDialog);
@@ -1051,6 +1052,7 @@
         public CButtonCommand ScannerAxisEnableCommand { get; }
         public CButtonCommand ScannerAxisDisableCommand { get; }
         public CButtonCommand ResetAutomationControllerCommand { get; }
+        public CButtonCommand EnableAutomationControllerAxesCommand { get; }
         public CButtonCommand HomeAutomationControllerAxesCommand { get; }
         public CButtonCommand DisableControllerMofCommand { get; }
         public CButtonCommand ShowResetSequenceCommand { get; }
@@ -1666,7 +1668,10 @@
 
         private static void ShowManualWarning(string message)
         {
-            MessageBox.Show(GetActiveWindow(), message, "수동 스캔 경고", MessageBoxButton.OK, MessageBoxImage.Warning);
+            if (GetActiveWindow() is { } owner)
+                MessageBox.Show(owner, message, "수동 스캔 경고", MessageBoxButton.OK, MessageBoxImage.Warning);
+            else
+                CRecipeConfirmDialog.ShowWarning("수동 스캔 경고", message);
         }
 
         private static Window? GetActiveWindow()
@@ -2624,6 +2629,128 @@
             return targets;
         }
 
+        private async Task RunControllerAxes(object? parameter, bool enableOnly)
+        {
+            if (parameter is not ST_MANUAL_HEAD_GROUP group || !_controllerAxisBusy.Add(group.AutomationNo))
+                return;
+            try
+            {
+                EnableAutomationControllerAxesCommand.NotifyCanExecuteChanged();
+                HomeAutomationControllerAxesCommand.NotifyCanExecuteChanged();
+                if (enableOnly)
+                    await EnableAutomationControllerAxes(group, _menuLifetimeCancellation.Token);
+                else
+                    await HomeAutomationControllerAxes(group);
+            }
+            finally
+            {
+                _controllerAxisBusy.Remove(group.AutomationNo);
+                EnableAutomationControllerAxesCommand.NotifyCanExecuteChanged();
+                HomeAutomationControllerAxesCommand.NotifyCanExecuteChanged();
+            }
+        }
+
+        private async Task EnableAutomationControllerAxes(ST_MANUAL_HEAD_GROUP group, CancellationToken token)
+        {
+            var controller = group.AutomationNo;
+            var command = $"CONTROLLER_{controller + 1}_ALL_ENABLE";
+            if (TryBlockManualAutomationCommand(command)) return;
+            var automation = _manager.automation;
+            var started = new List<int>();
+            try
+            {
+                var simulated = automation.IsSimul(controller);
+                if (!simulated && !automation.IsConnect(controller))
+                    throw new InvalidOperationException($"{group.Title} Automation 장비가 연결되어 있지 않습니다.");
+
+                var settings = _manager.Setting().LoadSection(EN_SETTING_TAB.Option, token);
+                var axes = BuildResetSequenceAxisTargets(settings, controller);
+                var tasks = GroupControllerAxes(settings, axes);
+                if (tasks.Count == 0)
+                    throw new InvalidOperationException($"{group.Title}에 사용 설정된 스캐너 축이 없습니다.");
+
+                var message = $"{group.Title}의 다음 축을 ENABLE 하시겠습니까?\n\n{FormatControllerHomeTaskSummary(tasks)}";
+                if (!CRecipeConfirmDialog.ShowConfirmation("컨트롤러 ALL ENABLE", message)) return;
+                bool CanContinue()
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (automation.IsSimul(controller) != simulated || (!simulated && !automation.IsConnect(controller)))
+                        throw new InvalidOperationException("컨트롤러 연결 상태가 변경되어 ALL ENABLE을 중단했습니다.");
+                    if (!ReferenceEquals(settings, _manager.Setting().LoadSection(EN_SETTING_TAB.Option, token)))
+                        throw new InvalidOperationException("축 설정이 변경되었습니다. 다시 확인해 주세요.");
+                    if (!TryBlockManualAutomationCommand(command)) return true;
+                    _lastResult = "ALL ENABLE blocked";
+                    _setStatusMessage($"{group.Title} ALL ENABLE 중단 · 축 상태를 확인해 주세요.");
+                    return false;
+                }
+
+                if (!CanContinue()) return;
+                _lastCommand = command;
+                _lastResult = "Checking tasks";
+                RefreshCommandStateRows();
+                _refreshShellStatus();
+                // 먼저 전체 Task를 확인하고 실제 RUN 직전에도 컨트롤러에서 대기 상태를 재검사한다.
+                foreach (var task in tasks)
+                {
+                    await automation.EnsureTaskCanStart(task.TaskNo, controller, token);
+                }
+
+                foreach (var task in tasks)
+                {
+                    if (!CanContinue()) return;
+                    var saved = SaveControllerAxisScript(group, task, enableOnly: true, token);
+                    var upload = await automation.UploadScript(saved.FilePath, saved.FileName, controller, token);
+                    EnsureAutomationResponse(upload, $"{command} upload T{task.TaskNo}");
+                    if (!CanContinue()) return;
+                    var response = await automation.RunEnableScriptIfIdle(saved.FileName, task.TaskNo, controller, task.AxisReferences, token);
+                    EnsureAutomationResponse(response, $"{command} run T{task.TaskNo}");
+                    started.Add(task.TaskNo);
+                    // Enable은 첫 조회 전에 완료될 수 있다. Task 완료 후 실제 축별 Able/Fault를 별도로 확인한다.
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    timeout.CancelAfter(ResetSequenceEnableTimeout);
+                    await WaitManualTaskCompleted(response, false, controller, task.TaskNo, timeout.Token);
+                }
+
+                await WaitAxesReady(new(group.Title, controller, false), axes, status => status.Able && !status.HasError,
+                    "ALL ENABLE", ResetSequenceEnableTimeout, token);
+                foreach (var axis in axes)
+                    automation.StatusSnapshots.InvalidateAxis(axis.AxisReference, controller, axis.AioNo, axis.ReadExtendedStatus);
+                _lastResult = $"Completed {axes.Count} axes";
+                _setStatusMessage($"{group.Title} ALL ENABLE 완료 · {FormatControllerHomeAxisList(tasks)}");
+                await _refreshCurrentScreen();
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                _lastResult = "ALL ENABLE verification cancelled";
+                _setStatusMessage($"{group.Title} ALL ENABLE 확인 중단 · 축 상태를 확인해 주세요.");
+            }
+            catch (Exception error)
+            {
+                var reason = error is OperationCanceledException ? "Task 완료 확인 시간이 초과되었습니다." : error.Message;
+                var detail = started.Count == 0 ? reason : $"{reason}\n실행 요청된 TASK {string.Join(", ", started)}의 축 상태를 확인해 주세요.";
+                _lastResult = $"ERROR: {reason}";
+                _setStatusMessage($"{group.Title} ALL ENABLE 실패 · {reason}");
+                CRecipeConfirmDialog.ShowWarning("컨트롤러 ALL ENABLE 실패", detail);
+            }
+            finally
+            {
+                RefreshCommandStateRows();
+                _refreshShellStatus();
+            }
+        }
+
+        private ST_SCRIPT_BUILD_RESULT SaveControllerAxisScript(ST_MANUAL_HEAD_GROUP group, ST_CONTROLLER_HOME_TASK task,
+            bool enableOnly, CancellationToken token)
+        {
+            var operation = enableOnly ? "ENABLE" : "HOME";
+            var heads = FormatControllerHomeHeadSummary(task.HeadNos);
+            var script = _scriptFile.Create($"MANUAL_{heads}_ALL_{operation}.ascript");
+            script.Start($"Manual {group.Title} {heads} ALL {operation}");
+            script.AddLine($"{(enableOnly ? "Enable" : "Home")}([{string.Join(",", task.AxisReferences)}])");
+            script.End();
+            return script.Save(token);
+        }
+
         private async Task HomeAutomationControllerAxes(object? parameter, CancellationToken cancellationToken = default)
         {
             if (parameter is not ST_MANUAL_HEAD_GROUP group)
@@ -2698,13 +2825,7 @@
                 var runItems = new List<ST_CONTROLLER_HOME_RUN>(homeTasks.Count);
                 foreach (var homeTask in homeTasks)
                 {
-                    var taskAxisList = string.Join(",", homeTask.AxisReferences);
-                    var scriptFileName = BuildControllerHomeScriptFileName(homeTask);
-                    var script = _scriptFile.Create(scriptFileName);
-                    script.Start($"Manual {group.Title} {FormatControllerHomeHeadSummary(homeTask.HeadNos)} ALL HOME");
-                    script.AddLine($"Home([{taskAxisList}])");
-                    script.End();
-                    var savedScript = script.Save(cancellationToken);
+                    var savedScript = SaveControllerAxisScript(group, homeTask, enableOnly: false, cancellationToken);
                     var uploadResponse = await _manager.automation.UploadScript(savedScript.FilePath, savedScript.FileName, group.AutomationNo, cancellationToken);
                     EnsureAutomationResponse(uploadResponse, $"{commandName} upload T{homeTask.TaskNo}");
                     var runResponse = await _manager.automation.RunScript(savedScript.FileName, homeTask.TaskNo, group.AutomationNo, cancellationToken);
@@ -3150,70 +3271,16 @@
         }
 
         private static IReadOnlyList<ST_CONTROLLER_HOME_TASK> BuildControllerHomeTasks(IReadOnlyList<ST_SYSTEM_PARAMETER> settings, int automationNo)
-        {
-            const int headCount = 8;
-            var axesByTask = new SortedDictionary<int, List<string>>();
-            var headsByTask = new SortedDictionary<int, List<int>>();
-            var axisSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (var headNo = 1; headNo <= headCount; headNo++)
-            {
-                var taskNo = ReadManualHeadAutomationTaskNo(settings, headNo);
-                var definitions = CScannerStatusSnapshotReader.BuildAxisDefinitions(settings, headNo);
-                var headHasAxis = false;
-                for (var index = 0; index < definitions.Count; index++)
-                {
-                    var definition = definitions[index];
-                    if (definition.AutomationNo != automationNo)
-                    {
-                        continue;
-                    }
+            => GroupControllerAxes(settings, BuildResetSequenceAxisTargets(settings, automationNo));
 
-                    if (!definition.IsUsed)
-                    {
-                        continue;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(definition.ConfigurationError))
-                    {
-                        throw new InvalidOperationException(definition.ConfigurationError);
-                    }
-
-                    if (string.IsNullOrWhiteSpace(definition.AxisReference))
-                    {
-                        throw new InvalidOperationException($"H{headNo:00} {definition.AxisName} axis name is not configured.");
-                    }
-
-                    if (!axisSet.Add(definition.AxisReference))
-                    {
-                        continue;
-                    }
-
-                    if (!axesByTask.TryGetValue(taskNo, out var axes))
-                    {
-                        axes = [];
-                        axesByTask.Add(taskNo, axes);
-                        headsByTask.Add(taskNo, []);
-                    }
-
-                    axes.Add(definition.AxisReference);
-                    headHasAxis = true;
-                }
-
-                if (headHasAxis && headsByTask.TryGetValue(taskNo, out var heads) && !heads.Contains(headNo))
-                {
-                    heads.Add(headNo);
-                }
-            }
-
-            var tasks = new List<ST_CONTROLLER_HOME_TASK>(axesByTask.Count);
-            foreach (var item in axesByTask)
-            {
-                var heads = headsByTask.TryGetValue(item.Key, out var taskHeads) ? taskHeads : [];
-                tasks.Add(new ST_CONTROLLER_HOME_TASK(item.Key, heads, item.Value));
-            }
-
-            return tasks;
-        }
+        private static IReadOnlyList<ST_CONTROLLER_HOME_TASK> GroupControllerAxes(
+            IReadOnlyList<ST_SYSTEM_PARAMETER> settings, IReadOnlyList<ST_RESET_SEQUENCE_AXIS_TARGET> axes)
+            => axes.GroupBy(axis => ReadManualHeadAutomationTaskNo(settings, axis.HeadNo))
+                .OrderBy(group => group.Key)
+                .Select(group => new ST_CONTROLLER_HOME_TASK(group.Key,
+                    group.Select(axis => axis.HeadNo).Distinct().ToArray(),
+                    group.Select(axis => axis.AxisReference).ToArray()))
+                .ToArray();
 
         private static string FormatControllerHomeAxisList(IReadOnlyList<ST_CONTROLLER_HOME_TASK> homeTasks)
         {
@@ -3238,11 +3305,6 @@
             }
 
             return string.Join(Environment.NewLine, items);
-        }
-
-        private static string BuildControllerHomeScriptFileName(ST_CONTROLLER_HOME_TASK homeTask)
-        {
-            return $"MANUAL_{FormatControllerHomeHeadSummary(homeTask.HeadNos)}_ALL_HOME.ascript";
         }
 
         private static string FormatControllerHomeHeadSummary(IReadOnlyList<int> headNos)

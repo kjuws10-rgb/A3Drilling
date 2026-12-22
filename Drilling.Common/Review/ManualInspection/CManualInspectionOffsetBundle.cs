@@ -84,7 +84,7 @@ public static class CManualInspectionOffsetBundle
     };
     private static readonly HashSet<string> ProtectedGlobalKeys = new(StringComparer.OrdinalIgnoreCase)
     {
-        "HeadGapX", "HeadGapY", "REVIEW_TO_HEAD1_GAP_Y", "SCAN_ENCODER_SCALE", "STAGE_SCAN_DIRECTION_Y",
+        "HeadGapX", "HeadGapY", "REVIEW_TO_HEAD1_GAP_Y", "STAGE_SCAN_DIRECTION_Y",
         "ESC_EDGE_TO_GLASS_EDGE", "ESC_EDGE_TO_GLASS_EDGE_X", "GLASS_CENTER_TO_SCANNER_CENTER", "GLASS_CENTER_TO_SCANNER_CENTER_X",
         "REVIEW_CAMERA_ALIGN_KEY_POS_X", "REVIEW_CAMERA_ALIGN_KEY_POS_Y",
         "ALIGN_KEY_MARGIN_X", "ALIGN_KEY_MARGIN_Y", "AK_MARGIN_X", "AK_MARGIN_Y",
@@ -152,8 +152,10 @@ public static class CManualInspectionOffsetBundle
                 || !row.IsMeasurementOffsetInitialized && row.MeasurementInitializedAt.HasValue
                 || rowKeys.Contains(RowKey(row.CellNo,row.ShotId)) || !historicalKeys.Add(RowKey(row.CellNo,row.ShotId)))
                 throw new InvalidDataException("참고용 이전 Offset 행이 유효하지 않거나 현재 맵과 중복됩니다.");
+        // 기존 통합 Offset 파일만 구형 공통 Scale 키를 읽도록 허용한다.
         foreach(var pair in value.ProtectedParameters)
-            if(!IsProtectedParameter(pair.Key) || string.IsNullOrWhiteSpace(pair.Value))
+            if((!IsProtectedParameter(pair.Key) && !pair.Key.Equals("SCAN_ENCODER_SCALE", StringComparison.OrdinalIgnoreCase))
+                || string.IsNullOrWhiteSpace(pair.Value))
                 throw new InvalidDataException("통합 Offset 보호 설정에 허용되지 않은 항목이 있습니다.");
         var coordinateKeys = new HashSet<(int,int)>();
         foreach(var shot in value.FinalCoordinates)

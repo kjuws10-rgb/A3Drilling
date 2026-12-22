@@ -11,7 +11,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
 {
     public const string DefaultScriptFileName = "PROCESS.ascript";
     public const string ProcessCoordinateListFileName = "PROCESS.txt";
-    public const string ProcessShotCoordinateCsvFileName = "PROCESS_COORDINATES.csv";
+    private const string LegacyShotCoordinateCsvFileName = "PROCESS_COORDINATES.csv";
     private const string StandardDirectoryName = "Standard";
     private const string BufferedRunDirectoryName = "BufferedRun";
     private const string SuppressedShotLines = "SuppressedMofShotLines=";
@@ -53,7 +53,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
 
     public override ST_SCRIPT_BUILD_RESULT Build(ST_PROCESS_MODEL processModel, string subDirectoryName, CancellationToken cancellationToken = default)
     {
-        // @흐름 [스크립트] 세트생성 - 한 Build 회차에 공통 MOF RunId, Head Script, 좌표 CSV, Manifest를 같은 폴더에 묶는다.
+        // @흐름 [스크립트] 세트생성 - 한 Build 회차에 공통 MOF RunId, Head Script, 재실행용 Manifest를 같은 폴더에 묶는다.
         cancellationToken.ThrowIfCancellationRequested();
         var createdAt = DateTimeOffset.Now;
         var readyRunId = CMofReadiness.CreateRunId();
@@ -91,36 +91,42 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         var targetDirectory = ResolveScriptBuildDirectory(subDirectoryName, createdAt, processModel.GlassId);
         var isBufferedRun = IsBufferedRunDirectory(subDirectoryName);
         var laserEnabled = IsMofLaserEnabled(processModel);
-        var suppressedByHead = new Dictionary<int, List<int>>();
         Directory.CreateDirectory(targetDirectory);
-        var headScripts = new List<ST_HEAD_SCRIPT_RESULT>();
+        var headScripts = new ST_HEAD_SCRIPT_RESULT[activeHeads.Length];
+        var suppressed = new List<int>[activeHeads.Length];
 
-        var shotCoordinateCsvLines = BuildShotCoordinateCsvLines(processModel, createdAt, activeHeads);
-        var shotCoordinateCsvPath = Path.Combine(targetDirectory, ProcessShotCoordinateCsvFileName);
-        cancellationToken.ThrowIfCancellationRequested();
-        System.IO.File.WriteAllLines(shotCoordinateCsvPath, shotCoordinateCsvLines, Encoding.UTF8);
-
-        // @파일 [스크립트] 회차분리 - Upload와 실행은 이번 Build 폴더의 Manifest 경로만 사용해 Head별 파일 혼합을 막는다.
-        foreach (var head in activeHeads)
+        // @파일 [스크립트] Head별 파일과 결과 슬롯을 분리하고 모든 파일이 닫힌 뒤 원래 순서로 재실행 목록을 게시한다.
+        var options = new ParallelOptions
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var headLines = BuildHeadLines(processModel, head, createdAt, isBufferedRun, readyRunId, laserEnabled, out var suppressed);
-            if (suppressed.Count > 0) suppressedByHead.Add(head.HeadNo, suppressed);
-            var headFilePath = Path.Combine(targetDirectory, head.ScriptFileName);
-            System.IO.File.WriteAllLines(headFilePath, headLines, Encoding.UTF8);
-            headScripts.Add(new ST_HEAD_SCRIPT_RESULT(head.HeadNo, head.AutomationNo, head.TaskNo, head.ScriptFileName, headFilePath, head.Shots.Count, headLines.Count, createdAt));
+            CancellationToken = cancellationToken,
+            MaxDegreeOfParallelism = Math.Min(4, Environment.ProcessorCount)
+        };
+        try
+        {
+            Parallel.For(0, activeHeads.Length, options, index =>
+            {
+                var head = activeHeads[index];
+                var path = Path.Combine(targetDirectory, head.ScriptFileName);
+                using var writer = new StreamWriter(path, false, Encoding.UTF8, 32768);
+                var lines = new HeadLines(writer, cancellationToken);
+                WriteHeadLines(lines, processModel, head, createdAt, isBufferedRun, readyRunId, laserEnabled, out suppressed[index]);
+                headScripts[index] = new ST_HEAD_SCRIPT_RESULT(head.HeadNo, head.AutomationNo, head.TaskNo,
+                    head.ScriptFileName, path, head.Shots.Count, lines.Count, createdAt);
+            });
+        }
+        catch (AggregateException error) when (error.InnerExceptions.Count == 1)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error.InnerExceptions[0]).Throw();
+            throw;
         }
 
-        var lines = BuildCoordinateListLines(processModel, createdAt, activeHeads, headScripts, suppressedByHead);
+        cancellationToken.ThrowIfCancellationRequested();
+        var suppressedByHead = new Dictionary<int, List<int>>();
+        for (var i = 0; i < headScripts.Length; i++)
+            if (suppressed[i].Count > 0) suppressedByHead.Add(headScripts[i].HeadNo, suppressed[i]);
         var filePath = Path.Combine(targetDirectory, ProcessCoordinateListFileName);
-        cancellationToken.ThrowIfCancellationRequested();
-        System.IO.File.WriteAllLines(filePath, lines, Encoding.UTF8);
-        int SelectTotalShots(global::Drilling.Common.Station.ST_HEAD_SCRIPT_RESULT script)
-        {
-            return script.TotalShots;
-        }
-
-        return new ST_SCRIPT_BUILD_RESULT(ProcessCoordinateListFileName, filePath, headScripts.Sum(SelectTotalShots), createdAt, headScripts)
+        System.IO.File.WriteAllLines(filePath, BuildManifest(processModel, createdAt, headScripts, suppressedByHead), Encoding.UTF8);
+        return new ST_SCRIPT_BUILD_RESULT(ProcessCoordinateListFileName, filePath, headScripts.Sum(script => script.TotalShots), createdAt, headScripts)
             { MofReadyRunId = readyRunId };
     }
 
@@ -243,221 +249,20 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return copy;
     }
 
-    private static IReadOnlyList<string> BuildShotCoordinateCsvLines(ST_PROCESS_MODEL processModel, DateTimeOffset createdAt, IReadOnlyList<ST_HEAD_PROCESS_PLAN> activeHeads)
+    // PROCESS 단독 실행에서 읽는 항목만 기록한다. 이전 회차의 ShotList는 LoadLatest가 건너뛴다.
+    private static IEnumerable<string> BuildManifest(ST_PROCESS_MODEL model, DateTimeOffset createdAt,
+        IReadOnlyList<ST_HEAD_SCRIPT_RESULT> scripts, IReadOnlyDictionary<int, List<int>> suppressedByHead)
     {
-        var lines = new List<string>();
-        var common = CReviewOffsetData.Snapshot(processModel.Parameters);
-        var simulatorMode = ReadBool(common, false, Automation1SimulatorUseKey);
-        var maskingPlan = CRecipeShotMaskingPlan.Build(common);
-        lines.Add(CreateCsvLine(
-
-            "RecipeId",
-
-            "GlassId",
-
-            "CreatedAt",
-
-            "Automation1SimulatorUse",
-
-            "HeadNo",
-
-            "AutomationNo",
-
-            "TaskNo",
-
-            "ScriptFileName",
-
-            "ShotName",
-
-            "CellNo",
-
-            "ShotRowNo",
-
-            "ShotColNo",
-
-            "DesignX",
-
-            "DesignY",
-
-            "ScannerGx",
-
-            "ScannerGy",
-
-            "RecipeOffsetX",
-
-            "RecipeOffsetY",
-
-            "HeadDefaultOffsetX",
-
-            "HeadDefaultOffsetY",
-
-            "FirstBeamOffsetX",
-
-            "FirstBeamOffsetY",
-
-            "ReviewOffsetX",
-
-            "ReviewOffsetY",
-
-            "AlignOffsetX",
-
-            "AlignOffsetY",
-
-            "ShiftOffset X",
-
-            "ShiftOffset Y",
-
-            "TotalScannerX",
-
-            "TotalScannerY",
-
-            "가공여부"
-        ));
-
-        foreach (var head in activeHeads)
+        yield return $"RecipeId={model.RecipeId}";
+        yield return $"CreatedAt={createdAt:yyyy-MM-dd HH:mm:ss.fff zzz}";
+        yield return $"HeadScriptCount={scripts.Count}";
+        foreach (var script in scripts)
         {
-            var orderedShots = head.Shots
-                .OrderBy(ShotCellNo)
-                .ThenBy(ShotRowNo)
-                .ThenBy(ShotColumnNo)
-                .ThenBy(ShotHeadNo)
-                .ToArray();
-            foreach (var point in orderedShots)
-            {
-                var totalScannerY = ReadScriptScannerY(point, simulatorMode);
-                lines.Add(CreateCsvLine(
-
-                    processModel.RecipeId,
-
-                    processModel.GlassId,
-
-                    createdAt.ToString("yyyy-MM-dd HH:mm:ss.fff zzz", CultureInfo.InvariantCulture),
-
-                    simulatorMode ? "1" : "0",
-
-                    head.HeadNo.ToString(CultureInfo.InvariantCulture),
-
-                    head.AutomationNo.ToString(CultureInfo.InvariantCulture),
-
-                    head.TaskNo.ToString(CultureInfo.InvariantCulture),
-
-                    head.ScriptFileName,
-
-                    FormatShotName(point),
-
-                    point.CellNo.ToString(CultureInfo.InvariantCulture),
-
-                    point.GroupRow.ToString(CultureInfo.InvariantCulture),
-
-                    point.GroupColumn.ToString(CultureInfo.InvariantCulture),
-
-                    Format(point.DesignX),
-
-                    Format(point.DesignY),
-
-                    Format(point.ScannerGx),
-
-                    Format(point.ScannerGy),
-
-                    Format(point.RecipeOffsetX),
-
-                    Format(point.RecipeOffsetY),
-
-                    Format(point.HeadDefaultOffsetX),
-
-                    Format(point.HeadDefaultOffsetY),
-
-                    Format(point.FirstBeamOffsetX),
-
-                    Format(point.FirstBeamOffsetY),
-
-                    Format(point.ReviewOffsetX),
-
-                    Format(point.ReviewOffsetY),
-
-                    CAlignShotOffsetData.FormatValue(point.AlignScannerOffsetX),
-
-                    CAlignShotOffsetData.FormatValue(point.AlignScannerOffsetY),
-
-                    Format(point.ShiftScannerOffsetX),
-
-                    Format(point.ShiftScannerOffsetY),
-
-                    Format(point.ScannerGx),
-
-                    Format(totalScannerY),
-
-                    maskingPlan.EvaluateShot(point).ShouldSkipLaser ? "미가공" : "가공"
-                ));
-            }
+            yield return $"[H{script.HeadNo:00}]";
+            yield return $"Automation={script.AutomationNo} Task={script.TaskNo} Script={script.FileName} Shots={script.TotalShots}";
+            if (suppressedByHead.TryGetValue(script.HeadNo, out var suppressed))
+                yield return SuppressedShotLines + string.Join(",", suppressed);
         }
-
-        return lines;
-    }
-
-    private static int ShotCellNo(ST_HEAD_SHOT_POINT point)
-    {
-        return point.CellNo;
-    }
-
-    private static int ShotRowNo(ST_HEAD_SHOT_POINT point)
-    {
-        return point.GroupRow;
-    }
-
-    private static int ShotColumnNo(ST_HEAD_SHOT_POINT point)
-    {
-        return point.GroupColumn;
-    }
-
-    private static int ShotHeadNo(ST_HEAD_SHOT_POINT point)
-    {
-        return point.HeadNo;
-    }
-
-    private static string ReadParameterText(IReadOnlyDictionary<string, string> parameters, string key, string defaultValue)
-    {
-        return parameters.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value)
-            ? value
-            : defaultValue;
-    }
-
-    private static IReadOnlyList<string> BuildCoordinateListLines(ST_PROCESS_MODEL processModel, DateTimeOffset createdAt, IReadOnlyList<ST_HEAD_PROCESS_PLAN> activeHeads, IReadOnlyList<ST_HEAD_SCRIPT_RESULT> headScripts, IReadOnlyDictionary<int, List<int>> suppressedByHead)
-    {
-        var lines = new List<string>();
-        int SelectHeadNo(global::Drilling.Common.Station.ST_HEAD_SCRIPT_RESULT script)
-        {
-            return script.HeadNo;
-        }
-
-        var scriptByHead = headScripts.ToDictionary(SelectHeadNo);
-        lines.Add("Laser Drilling Process Coordinate List");
-        lines.Add($"ProcessId={processModel.ProcessId}");
-        lines.Add($"RecipeId={processModel.RecipeId}");
-        lines.Add($"GlassId={processModel.GlassId}");
-        lines.Add($"CreatedAt={createdAt:yyyy-MM-dd HH:mm:ss.fff zzz}");
-        lines.Add($"ShiftOffsetX={ReadParameterText(processModel.Parameters, "SHIFT_OFFSET_X", "0")}");
-        lines.Add($"ShiftOffsetY={ReadParameterText(processModel.Parameters, "SHIFT_OFFSET_Y", "0")}");
-        int SelectTotalShots(global::Drilling.Common.Station.ST_HEAD_SCRIPT_RESULT script)
-        {
-            return script.TotalShots;
-        }
-
-        lines.Add($"TotalShots={headScripts.Sum(SelectTotalShots)}");
-        lines.Add($"HeadScriptCount={headScripts.Count}");
-        lines.Add("");
-        foreach (var head in activeHeads)
-        {
-            var script = scriptByHead[head.HeadNo];
-            lines.Add($"[H{head.HeadNo:00}]");
-            lines.Add($"Automation={script.AutomationNo} Task={script.TaskNo} Script={script.FileName} Shots={script.TotalShots}");
-            if (suppressedByHead.TryGetValue(head.HeadNo, out var suppressed))
-                lines.Add(SuppressedShotLines + string.Join(",", suppressed));
-            AppendHeadShotList(lines, head);
-            lines.Add("");
-        }
-
-        return lines;
     }
 
     private static bool IsMofLaserEnabled(ST_PROCESS_MODEL model)
@@ -465,12 +270,23 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return !model.IsAutoRun || ReadOnOff(model.Parameters, false, [CSettingManager.AutoRunMofLaserKey]);
     }
 
-    private static IReadOnlyList<string> BuildHeadLines(ST_PROCESS_MODEL processModel, ST_HEAD_PROCESS_PLAN head,
+    // Keep the same 1-based suppressed-line references without retaining millions of strings.
+    private sealed class HeadLines(StreamWriter writer, CancellationToken token)
+    {
+        public int Count { get; private set; }
+        public void Add(string command)
+        {
+            if ((Count & 1023) == 0) token.ThrowIfCancellationRequested();
+            writer.WriteLine(command);
+            Count++;
+        }
+    }
+
+    private static void WriteHeadLines(HeadLines lines, ST_PROCESS_MODEL processModel, ST_HEAD_PROCESS_PLAN head,
         DateTimeOffset createdAt, bool bufferedRun, long readyRunId, bool laserEnabled, out List<int> suppressedShotLines)
     {
         // @흐름 [스크립트] Head생성 - Head별 축, Encoder, Laser 지연, Shot 순서와 MOF 준비번호를 한 Script로 고정한다.
         suppressedShotLines = [];
-        var lines = new List<string>();
         var common = CReviewOffsetData.Snapshot(processModel.Parameters);
         var simulatorMode = ReadBool(common, false, Automation1SimulatorUseKey);
         var xAxis = ReadText(common, "GX", CreateHeadKeys(head.HeadNo, "X_AXIS"));
@@ -591,6 +407,17 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             AppendStartFollowMoves(lines, common, head, xAxis, yAxis, encoderAxis, encoderScale, encoderFeedbackFlip);
 
         var maskingPlan = CRecipeShotMaskingPlan.Build(common);
+        // Head별 고정값을 SHOT 루프 밖에서 계산한다. 숫자 형식과 전환 경계는 기존 스크립트와 동일하다.
+        var jumpStep = Math.Abs(ReadDouble(common, 5.0, "SCAN_START_JUMP_STEP", "MOF_START_JUMP_STEP", "SCAN_JUMP_SCALE"));
+        var followAxis = !simulatorMode && head.Shots.Count > 1 && jumpStep > 0.000001
+            ? ResolveFollowAxis(CScannerAxisTransform.Read(common, head.HeadNo)) : EN_SCRIPT_FOLLOW_AXIS.X;
+        var settlingDelay = $"MoveDelay([{xAxis},{yAxis}], {Format(settlingDelaySeconds)})";
+        var onDelay = $"MoveDelay([{xAxis}], {Format(laserOnDelayMsec)})";
+        var offDelay = $"MoveDelay([{xAxis}], {Format(laserOffDelayMsec)})";
+        var gate = $"GalvoLaserOutput({laserAxis},GalvoLaser.{(laserEnabled ? "On" : "Off")})";
+        var shotDelay = $"MoveDelay([{xAxis},{yAxis}], {Format(shotDelaySeconds)})";
+        var laserOff = $"GalvoLaserOutput({laserAxis},GalvoLaser.Off)";
+        var simulatorWait = $"wait(false, {Automation1SimulatorWaitMilliseconds})";
         ST_HEAD_SHOT_POINT? previousPoint = null;
         for (var index = 0; index < head.Shots.Count; index++)
         {
@@ -598,7 +425,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             var scannerGy = ReadScriptScannerY(point, simulatorMode);
             if (!simulatorMode && previousPoint is not null)
             {
-                AppendFollowTransitionMoves(lines, common, head, xAxis, yAxis, encoderAxis, encoderFeedbackFlip, previousPoint, point);
+                AppendFollowTransitionMoves(lines, jumpStep, linePreApproachLimit, followAxis, xAxis, yAxis, encoderAxis, encoderFeedbackFlip, previousPoint, point);
             }
 
             if (linePreApproachUse && linePreApproachDistance > 0.000001 && IsScanLineFirstShot(previousPoint, point))
@@ -608,29 +435,29 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
                 AppendLinePreApproachMove(lines, xAxis, yAxis, point, nextPoint, linePreApproachAxis, linePreApproachDistance, linePreApproachLimit, simulatorMode);
             }
 
-            lines.Add($"MoveRapid([{xAxis},{yAxis}], [{Format(point.ScannerGx)},{Format(scannerGy)}])");
+            lines.Add(string.Create(CultureInfo.InvariantCulture, $"MoveRapid([{xAxis},{yAxis}], [{point.ScannerGx:0.######},{scannerGy:0.######}])"));
             if (simulatorMode)
             {
-                lines.Add($"wait(false, {Automation1SimulatorWaitMilliseconds})");
+                lines.Add(simulatorWait);
             }
             else
             {
                 AppendEncoderWait(lines, encoderAxis, point.EncoderWaitPosition, encoderFeedbackFlip);
                 if (settlingDelaySeconds > 0.0)
                 {
-                    lines.Add($"MoveDelay([{xAxis},{yAxis}], {Format(settlingDelaySeconds)})");
+                    lines.Add(settlingDelay);
                 }
 
                 var maskingState = maskingPlan.EvaluateShot(point);
                 if (!maskingState.ShouldSkipLaser)
                 {
-                    AppendSingleAxisMoveDelay(lines, xAxis, laserOnDelayMsec);
+                    if (laserOnDelayMsec > 0) lines.Add(onDelay);
                     // @보호 [스크립트] 모의조사 - 시작 명령만 OFF로 대체한다. 행 번호는 Manifest에만 기록해 Buffered 큐의 줄 수와 지연을 유지한다.
                     if (!laserEnabled) suppressedShotLines.Add(lines.Count + 1);
-                    lines.Add($"GalvoLaserOutput({laserAxis},GalvoLaser.{(laserEnabled ? "On" : "Off")})");
-                    lines.Add($"MoveDelay([{xAxis},{yAxis}], {Format(shotDelaySeconds)})");
-                    lines.Add($"GalvoLaserOutput({laserAxis},GalvoLaser.Off)");
-                    AppendSingleAxisMoveDelay(lines, xAxis, laserOffDelayMsec);
+                    lines.Add(gate);
+                    lines.Add(shotDelay);
+                    lines.Add(laserOff);
+                    if (laserOffDelayMsec > 0) lines.Add(offDelay);
                 }
             }
 
@@ -657,8 +484,6 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         {
             lines.Add("end");
         }
-
-        return lines;
     }
 
     private static EN_SCRIPT_FOLLOW_AXIS ResolveMachiningAxis(IReadOnlyList<ST_HEAD_SHOT_POINT> shots, bool simulatorMode)
@@ -730,7 +555,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
     }
 
     private static void AppendLinePreApproachMove(
-        List<string> lines, 
+        HeadLines lines,
         string xAxis, 
         string yAxis, 
         ST_HEAD_SHOT_POINT targetPoint, 
@@ -918,7 +743,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
     }
 
     private static void AppendStartFollowMoves(
-        List<string> lines, 
+        HeadLines lines,
         IReadOnlyDictionary<string, string> common, 
         ST_HEAD_PROCESS_PLAN head, 
         string xAxis, 
@@ -966,31 +791,19 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
     }
 
     private static void AppendFollowTransitionMoves(
-        List<string> lines, 
-        IReadOnlyDictionary<string, string> common, 
-        ST_HEAD_PROCESS_PLAN head, 
-        string xAxis, 
-        string yAxis, 
-        string encoderAxis, 
-        bool encoderFeedbackFlip, 
-        ST_HEAD_SHOT_POINT previousPoint, 
+        HeadLines lines,
+        double jumpStep,
+        double transitionLimit,
+        EN_SCRIPT_FOLLOW_AXIS followAxis,
+        string xAxis,
+        string yAxis,
+        string encoderAxis,
+        bool encoderFeedbackFlip,
+        ST_HEAD_SHOT_POINT previousPoint,
         ST_HEAD_SHOT_POINT targetPoint
     )
     {
-        var jumpStep = Math.Abs(ReadDouble(common, 5.0, "SCAN_START_JUMP_STEP", "MOF_START_JUMP_STEP", "SCAN_JUMP_SCALE"));
-        if (jumpStep <= 0.000001)
-        {
-            return;
-        }
-
-        var scanFieldWidth = Math.Abs(ReadDouble(common, 110.0, CreateHeadKeys(head.HeadNo, "SCAN_FIELD_WIDTH_X", "HEAD_FIELD_WIDTH_X")));
-        if (scanFieldWidth <= 0.000001)
-        {
-            scanFieldWidth = 110.0;
-        }
-
-        var transitionLimit = scanFieldWidth / 2.0;
-        var followAxis = ResolveFollowAxis(CScannerAxisTransform.Read(common, head.HeadNo));
+        if (jumpStep <= 0.000001) return;
         var previousFollowPosition = ReadFollowAxisPosition(previousPoint, followAxis);
         var targetFollowPosition = ReadFollowAxisPosition(targetPoint, followAxis);
         var followDistance = Math.Abs(targetFollowPosition - previousFollowPosition);
@@ -1086,7 +899,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             throw new InvalidDataException($"HEAD {headNo:00} 저장본에 AUX 배율이 없습니다. DoReady를 다시 진행해 주세요.");
     }
 
-    private static void AppendEncoderWait(List<string> lines, string encoderAxis, double waitPosition, bool encoderFeedbackFlip)
+    private static void AppendEncoderWait(HeadLines lines, string encoderAxis, double waitPosition, bool encoderFeedbackFlip)
     {
         if (Math.Abs(waitPosition) <= 0.000001)
         {
@@ -1095,47 +908,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
 
         var feedbackWaitPosition = encoderFeedbackFlip ? -waitPosition : waitPosition;
         var comparison = feedbackWaitPosition >= 0.0 ? ">=" : "<=";
-        lines.Add($"wait(StatusGetAxisItem({encoderAxis}, AxisStatusItem.AuxiliaryFeedback) {comparison} {Format(feedbackWaitPosition)})");
-    }
-
-    private static void AppendHeadShotList(List<string> lines, ST_HEAD_PROCESS_PLAN head)
-    {
-        lines.Add("ShotList:");
-        int SelectCellNo(global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT point)
-        {
-            return point.CellNo;
-        }
-
-        int SelectKey(global::System.Linq.IGrouping<int, global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT> cell)
-        {
-            return cell.Key;
-        }
-
-        foreach (var cell in head.Shots.GroupBy(SelectCellNo).OrderBy(SelectKey))
-        {
-            foreach (var shotNames in cell.Select(FormatShotName).Chunk(12))
-            {
-                lines.Add($"CELL{cell.Key:00}: {string.Join(", ", shotNames)}");
-            }
-        }
-    }
-
-    private static string FormatShotName(ST_HEAD_SHOT_POINT point)
-    {
-        return $"{FormatRowName(point.GroupRow)}{Math.Max(1, point.GroupColumn + 1):00}";
-    }
-
-    private static string FormatRowName(int zeroBasedRow)
-    {
-        var row = Math.Max(0, zeroBasedRow);
-        var name = "";
-        do
-        {
-            name = (char)('A' + (row % 26)) + name;
-            row = (row / 26) - 1;
-        }
-        while (row >= 0);
-        return name;
+        lines.Add(string.Create(CultureInfo.InvariantCulture, $"wait(StatusGetAxisItem({encoderAxis}, AxisStatusItem.AuxiliaryFeedback) {comparison} {feedbackWaitPosition:0.######})"));
     }
 
     private static void AppendDefaultSetting(List<string> lines, IReadOnlyDictionary<string, string> parameters)
@@ -1179,16 +952,6 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
 
         // Match the drilling test bench script rule: MoveDelay = (ShotCount + 1) / Frequency(kHz).
         return (shotCount + 1.0) / frequencyKhz;
-    }
-
-    private static void AppendSingleAxisMoveDelay(List<string> lines, string axis, double delayMsec)
-    {
-        if (delayMsec <= 0.0)
-        {
-            return;
-        }
-
-        lines.Add($"MoveDelay([{axis}], {Format(delayMsec)})");
     }
 
     private static double ResolveCoordinatedRampRate(double xRampRate, double yRampRate)
@@ -1399,50 +1162,10 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return value.ToString("0.######", CultureInfo.InvariantCulture);
     }
 
-    private static string CreateCsvLine(params string?[] values)
-    {
-        var builder = new StringBuilder();
-        for (var index = 0; index < values.Length; index++)
-        {
-            if (index > 0)
-            {
-                builder.Append(',');
-            }
-
-            AppendCsvField(builder, values[index]);
-        }
-
-        return builder.ToString();
-    }
-
-    private static void AppendCsvField(StringBuilder builder, string? value)
-    {
-        value ??= "";
-        var needsQuote = value.IndexOfAny([',', '"', '\r', '\n']) >= 0;
-        if (!needsQuote)
-        {
-            builder.Append(value);
-            return;
-        }
-
-        builder.Append('"');
-        foreach (var character in value)
-        {
-            if (character == '"')
-            {
-                builder.Append('"');
-            }
-
-            builder.Append(character);
-        }
-
-        builder.Append('"');
-    }
-
     private static bool IsReservedBuildFileName(string fileName)
     {
         return fileName.Equals(ProcessCoordinateListFileName, StringComparison.OrdinalIgnoreCase)
-            || fileName.Equals(ProcessShotCoordinateCsvFileName, StringComparison.OrdinalIgnoreCase);
+            || fileName.Equals(LegacyShotCoordinateCsvFileName, StringComparison.OrdinalIgnoreCase);
     }
 
     private static void ValidateEncoderScale(string name, double value)

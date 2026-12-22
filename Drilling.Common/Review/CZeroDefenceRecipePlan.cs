@@ -6,6 +6,15 @@
     using Drilling.Common.Motion;
     using Drilling.Common.InterLock;
 
+    // Never shared between glasses. Only design geometry, assignment and encoder timing are
+    // consumed here. Indexed Review offsets affect ScannerGx/Gy only, not those inputs.
+    internal sealed record CDoReadyCoordinates(IReadOnlyDictionary<string, string> Settings, ST_SHOT_COORDINATE_PLAN Plan)
+    {
+        public bool Matches(IReadOnlyDictionary<string, string> parameters) =>
+            Settings.Count == parameters.Count &&
+            Settings.All(pair => parameters.TryGetValue(pair.Key, out var value) && value == pair.Value);
+    }
+
     /// <summary>A recipe/settings snapshot. Creating and validating it never moves a device.</summary>
     public sealed class CZeroDefenceRecipePlan
     {
@@ -19,6 +28,10 @@
         private readonly CTrapezoidalMotion? _stage;
         private readonly int _beamCount;
         public CZeroDefenceRecipePlan(ST_RECIPE_DEFINITION recipe, IReadOnlyList<ST_SYSTEM_PARAMETER> settings)
+            : this(recipe, settings, null) { }
+
+        internal CZeroDefenceRecipePlan(ST_RECIPE_DEFINITION recipe, IReadOnlyList<ST_SYSTEM_PARAMETER> settings,
+            CDoReadyCoordinates? prepared)
         {
             Recipe = recipe;
             var parameters = recipe.Parameters.Where(p => p.Key.Length > 0).GroupBy(p => p.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Last().Value, StringComparer.OrdinalIgnoreCase);
@@ -26,7 +39,7 @@
                 parameters[setting.Key] = setting.Value;
             parameters["HEAD_COUNT"] = "8";
             Parameters = parameters;
-            Plan = CShotCoordinatePlanBuilder.Build(parameters);
+            Plan = prepared?.Matches(parameters) == true ? prepared.Plan : CShotCoordinatePlanBuilder.Build(parameters);
             _shots = Plan.Shots.ToDictionary(p => (p.CellNo, p.CellShotNo));
             _mask = CRecipeShotMaskingPlan.Build(parameters);
             var motion = ST_REVIEW_MOTION_PARAMETERS.Read(settings);
@@ -44,6 +57,7 @@
                 _stage = new CTrapezoidalMotion(Profile.StageStroke, Profile.StageSpeed, Profile.StageAcceleration);
         }
 
+        internal ST_HEAD_SHOT_POINT Shot(int cell, int shot) => _shots[(cell, shot)];
         public ST_RECIPE_DEFINITION Recipe { get; }
         public IReadOnlyDictionary<string, string> Parameters { get; }
         public ST_SHOT_COORDINATE_PLAN Plan { get; }
@@ -306,11 +320,17 @@
     public static class CZeroLineCyclePlan
     {
         public static ST_ZERO_LINE_CYCLE_PLAN? Build(ST_RECIPE_DEFINITION recipe, string glassId, IReadOnlyList<ST_SYSTEM_PARAMETER> settings)
+            => BuildForDoReady(recipe, glassId, settings, null, out _);
+
+        internal static ST_ZERO_LINE_CYCLE_PLAN? BuildForDoReady(ST_RECIPE_DEFINITION recipe, string glassId,
+            IReadOnlyList<ST_SYSTEM_PARAMETER> settings, CDoReadyCoordinates? prepared, out bool reused)
         {
+            reused = false;
             var options = CRunOptionSettings.Read(settings);
             if (!options.ZeroDefence)
                 return null;
-            var source = new CZeroDefenceRecipePlan(recipe, settings);
+            var source = new CZeroDefenceRecipePlan(recipe, settings, prepared);
+            reused = ReferenceEquals(source.Plan, prepared?.Plan);
             if (CInterLockManager.EvaluateHeadUse(source.Parameters).Any(item => item.BlocksAutoRun))
                 throw new InvalidOperationException("AUTO는 HEAD 1~8이 모두 USE여야 합니다. Interlock/Safety를 확인해 주세요.");
             if (source.Count is not (2 or 4))
@@ -322,10 +342,9 @@
             if (!timing.IsValid)
                 throw new InvalidOperationException(timing.Message);
             var points = selected.Where(point => (point.HeadNo - 1) / source.Count + 1 == group).OrderBy(point => point.StageY * source.Profile.StageDirection).ThenBy(point => point.HeadNo).ToArray();
-            var shots = source.Plan.Shots.ToDictionary(point => (point.CellNo, point.CellShotNo));
             var targets = points.Select((point, index) =>
             {
-                var shot = shots[(point.CellNo, point.ShotNo)];
+                var shot = source.Shot(point.CellNo, point.ShotNo);
                 return new ST_REVIEW_PLAN_POINT(
                     index + 1, 
                     point.ShotKey, 

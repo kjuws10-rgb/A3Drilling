@@ -345,6 +345,31 @@
             return await ExecuteRaw($"AUTOMATION1:SCRIPT|RUN|{taskIndex}|{controllerFileName}", number, cancellationToken);
         }
 
+        public async Task EnsureTaskCanStart(int task, int controller, CancellationToken token)
+        {
+            var status = await ReadTaskStatus(task, controller, token).ConfigureAwait(false);
+            var fields = status.Split(':', StringSplitOptions.TrimEntries);
+            if (fields.Length != 6 || fields[0] != "OK" || fields[1] != "TASK" ||
+                fields[2] != task.ToString(CultureInfo.InvariantCulture) || fields[5].Length != 0 ||
+                !CStageTaskStart.CanStart(fields[3], IsSimul(controller)))
+                throw new InvalidOperationException($"Task {task}이 실행 가능한 대기 상태가 아닙니다. {status}");
+        }
+
+        public async Task<string> RunEnableScriptIfIdle(string file, int task, int controller,
+            IReadOnlyList<string> axes, CancellationToken token)
+        {
+            if (!IsSimul(controller))
+                return await RunScriptIfIdle(file, task, controller, token).ConfigureAwait(false);
+
+            // SIMUL does not interpret AeroScript. Update only the axes of an accepted task, without generating extra drive commands.
+            ValidateTaskIndex(task);
+            foreach (var axis in axes) ValidateAxisNameOnly(axis);
+            var response = RunSimulationScript(controller, task, CreateControllerFileName(file, token), token);
+            foreach (var axis in axes)
+                _simulationAxisAbleStates[CreateSimulationAxisKey(controller, ResolveAutomationAxis(axis))] = true;
+            return response;
+        }
+
         public async Task<string> RunScriptIfIdle(string scriptFileName, int taskIndex = 1, int number = 0, CancellationToken cancellationToken = default)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(scriptFileName);

@@ -20,6 +20,7 @@
         private Controller? _controller;
         // Only accessed by the owner of _commLock. Each Task holds at most one DoReady upload.
         private readonly Dictionary<int, (long RunId, string File, byte[] Bytes)> _preparedFiles = new();
+        private readonly CLoadedTaskPrograms _loadedPrograms = new();
         private CancellationTokenSource? _activeBufferedRunCancellation;
         private TaskCompletionSource _bufferedRunChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private IReadOnlyDictionary<int, CBufferedRunTaskState> _activeBufferedRunTaskStates = new Dictionary<int, CBufferedRunTaskState>();
@@ -765,6 +766,8 @@
                 "RUN" => RunControllerScript(controller, fields, cancellationToken),
                 "RUN_IF_IDLE" => RunControllerScript(controller, fields, cancellationToken, requireIdle: true),
                 "RUN_LOCAL" => RunLocalScript(controller, fields),
+                "CHECK_RELEASE" when fields.Length == 3 => PrepareTask(controller, fields, null, cancellationToken),
+                "RELEASE_OWNED" when fields.Length == 4 => PrepareTask(controller, fields, fields[3], cancellationToken),
                 "BUFFERED_RUN" => RunBufferedScript(controller, fields, cancellationToken),
                 "BUFFERED_RUN_GROUP" or "BUFFERED_RUN_STAGE" => RunBufferedScriptGroup(controller, fields, cancellationToken),
                 "STOP" => StopTask(controller, ReadInt(fields, 2, DefaultTaskIndex, "TASK")),
@@ -772,7 +775,22 @@
                 _ => throw new InvalidOperationException($"Automation1 script command is unknown: {command}")};
         }
 
-        private static string ExecuteTaskFunction(Controller controller, string body)
+        private string PrepareTask(Controller controller, string[] fields, string? run, CancellationToken token)
+        {
+            var task = ReadInt(fields, 2, DefaultTaskIndex, "TASK");
+            ValidateTask(controller, task);
+            var target = controller.Runtime.Tasks[task];
+            (string, string, string) Read()
+            {
+                var status = target.Status;
+                return (status.TaskState.ToString(), status.AeroScriptSourceFileName ?? "", status.Error?.ToString() ?? "");
+            }
+            var response = _loadedPrograms.Prepare(task, run, Read, () => target.Program.Stop(5000), token);
+            lock (_activeBufferedRunLock) _lastTaskStatusResponses.Remove(task);
+            return response;
+        }
+
+        private string ExecuteTaskFunction(Controller controller, string body)
         {
             if (body.Contains('|', StringComparison.Ordinal))
             {
@@ -864,7 +882,7 @@
             return CStageTaskStart.Rejected + Sanitize($"T{taskIndex} {file} · {status.TaskState} {status.Error}");
         }
 
-        private static string RunControllerScript(Controller controller, IReadOnlyList<string> fields, CancellationToken token, bool requireIdle = false)
+        private string RunControllerScript(Controller controller, IReadOnlyList<string> fields, CancellationToken token, bool requireIdle = false)
         {
             if (fields.Count < 4)
             {
@@ -880,8 +898,7 @@
             if (requireIdle && StartRejection(controller, taskIndex, controllerFile) is { } rejection)
                 return rejection;
             token.ThrowIfCancellationRequested();
-            controller.Runtime.Tasks[taskIndex].Program.Run(compiled);
-            return ReadTaskStatus(controller, taskIndex);
+            return RunCompiledProgram(controller, taskIndex, controllerFile, compiled);
         }
 
         private string RunLocalScript(Controller controller, IReadOnlyList<string> fields)
@@ -898,7 +915,14 @@
             ForgetPreparedFile(controllerFile);
             controller.Files.Upload(localPath, controllerFile);
             var compiled = controller.Compiler.CompileControllerFile(controllerFile, compileWithDebugInformation: true);
+            return RunCompiledProgram(controller, taskIndex, controllerFile, compiled);
+        }
+
+        private string RunCompiledProgram(Controller controller, int taskIndex, string file, CompiledAeroScript compiled)
+        {
+            _loadedPrograms.Forget(taskIndex);
             controller.Runtime.Tasks[taskIndex].Program.Run(compiled);
+            _loadedPrograms.Started(taskIndex, file);
             return ReadTaskStatus(controller, taskIndex);
         }
 
@@ -1014,6 +1038,7 @@
                     CheckPeerController();
                     phase = $"T{request.TaskIndex} BeginCommandQueue";
                     var queue = controller.Runtime.Commands.BeginCommandQueue(request.TaskIndex, queueSize, shouldBlockIfFull: false);
+                    _loadedPrograms.Forget(request.TaskIndex);
                     var entry = new CBufferedRunQueue(request, queue, 0);
                     commandQueues.Add(entry);
                     commandQueues[^1] = entry with { InitialNumberOfTimesEmptied = queue.Status.NumberOfTimesEmptied };
@@ -1319,10 +1344,11 @@
             }
         }
 
-        private static string StopTask(Controller controller, int taskIndex)
+        private string StopTask(Controller controller, int taskIndex)
         {
             ValidateTask(controller, taskIndex);
             controller.Runtime.Tasks[taskIndex].Program.Stop(5000);
+            _loadedPrograms.Forget(taskIndex);
             return ReadTaskStatus(controller, taskIndex);
         }
 
@@ -1735,7 +1761,7 @@
             return $"OK:IO:{Sanitize(address)}:{(isOn ? "ON" : "OFF")}";
         }
 
-        private static string ExecuteSystemFunction(Controller controller, IReadOnlyList<string> tokens)
+        private string ExecuteSystemFunction(Controller controller, IReadOnlyList<string> tokens)
         {
             if (tokens.Count < 2)
             {
@@ -1756,8 +1782,9 @@
             }
         }
 
-        private static string ResetController(Controller controller)
+        private string ResetController(Controller controller)
         {
+            _loadedPrograms.Clear();
             controller.Reset();
             return "OK:SYSTEM:RESET";
         }
@@ -1798,6 +1825,7 @@
         private void CloseController()
         {
             _preparedFiles.Clear();
+            _loadedPrograms.Clear();
             if (_controller is null)
             {
                 return;
