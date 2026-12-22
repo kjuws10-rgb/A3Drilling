@@ -294,8 +294,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
     private static ST_SETTING_FORM_ITEM DistortionForm(int index, bool motor)
     {
         var slot = CDistortionIndex.Slot(index);
-        var first = CDistortionIndex.FirstKey(index);
-        var label = $"Index {index} (DK{first}/DK{first + 1}) · Gate→Rear 3→2→1";
+        var label = $"{CDistortionIndex.PairLabel(index)} · POS{CDistortionIndex.ResultPosition(index)} · Rear→Gate 1→2→3";
         var position = CDistortionIndex.MotorKey(index);
         return motor
             ? new("MOTOR", "ALIGN", position, $"Index {index} Stage Y Position", EN_RECIPE_DATA_TYPE.Double, "mm", true, true,
@@ -472,7 +471,27 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             var at = CDistortionIndexMigration.LegacyRows(rows,
                 row => NormalizeTab(CCsvParser.Get(row, "TAB")) == tab ? CCsvParser.Get(row, "NAME").Trim() : null,
                 legacyZero, key, path);
-            if (at is null) return;
+            if (at is null)
+            {
+                // Pre-12.22.1 forms already use 3/2/1 names, but describe the old physical DK pairs.
+                if (!isForm) return;
+                foreach (var index in CDistortionIndex.GateToRear)
+                {
+                    var row = Array.FindIndex(rows, r => NormalizeTab(CCsvParser.Get(r, "TAB")) == tab &&
+                        CCsvParser.Get(r, "NAME").Trim().Equals(key(index), StringComparison.OrdinalIgnoreCase));
+                    if (row < 0) continue;
+                    var oldFirst = 2 * CDistortionIndex.Slot(index) + 1;
+                    var oldLabel = $"Index {index} (DK{oldFirst}/DK{oldFirst + 1}) · Gate→Rear 3→2→1";
+                    var description = CCsvParser.Get(rows[row], "DESCRIPTION");
+                    if (!description.Contains(oldLabel, StringComparison.Ordinal)) continue;
+                    rows[row] = new Dictionary<string, string>(rows[row], StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["DESCRIPTION"] = description.Replace(oldLabel,
+                            $"{CDistortionIndex.PairLabel(index)} · POS{index} · Rear→Gate 1→2→3")
+                    };
+                }
+                return;
+            }
 
             // Rename by original row, not by sequential key replacement (1 and 2 exchange places).
             for (int slot = 0; slot < 3; slot++)

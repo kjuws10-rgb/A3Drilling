@@ -28,9 +28,15 @@ static class Program
             if (args.Length == 2) MofZeroTests.CheckSettings(args[1]);
             return;
         }
+        if (args is ["--distortion-transfer", var rootPath])
+        {
+            await DistortionTransferTests.Run(rootPath);
+            return;
+        }
         if (args is ["--distortion-save"])
         {
             await DistortionSaveTests.Run();
+            await DistortionLayoutTests.Run();
             return;
         }
         var items = Enumerable.Range(1, 8).SelectMany(head => new[]

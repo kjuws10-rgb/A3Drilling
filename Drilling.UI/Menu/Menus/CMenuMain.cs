@@ -3211,7 +3211,9 @@
     public sealed record CMainDistortionGroupChoice(int Index, bool IsSelected, string Position)
     {
         public string Label => $"Index {Index}";
-        public string PositionText => $"Stage Y   {Position}";
+        private int FirstKey => CDistortionIndex.FirstKey(Index);
+        public string DisplayLabel => $"{Label}   DK{FirstKey}/{FirstKey + 1}";
+        public string PositionText => $"POS{CDistortionIndex.ResultPosition(Index)}   Stage Y   {Position}";
         public Brush Background => IsSelected ? Brushes.SteelBlue : Brushes.AliceBlue;
         public Brush Foreground => IsSelected ? Brushes.White : Brushes.Black;
     }

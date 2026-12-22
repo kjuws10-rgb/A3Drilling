@@ -102,7 +102,8 @@ public sealed class CAlignOffsetLogFile(string configRoot) : CAlignOffsetLogFile
         "APPLY_STATUS",
 
         "CALCULATED_OFFSET_X_MM", 
-        "CALCULATED_OFFSET_Y_MM"
+        "CALCULATED_OFFSET_Y_MM",
+        CDistortionLayout.Marker
 
     ];
 
@@ -213,6 +214,7 @@ public sealed class CAlignOffsetLogFile(string configRoot) : CAlignOffsetLogFile
             ["APPLIED_AT"] = entry.ChangedAt.ToString("O", CultureInfo.InvariantCulture),
             ["LAST_LOAD_TIME"] = entry.LastLoadedAt?.ToString("O", CultureInfo.InvariantCulture) ?? "",
             ["SOURCE"] = entry.LastLoadedAt is null ? "NOT_LOADED" : entry.IsSimulation ? "SIMULATION" : "MELSEC",
+            [CDistortionLayout.Marker] = CDistortionLayout.Version,
             ["TOLERANCE_MM"] = Number(entry.Tolerance),
             ["ROW_TYPE"] = type
         };

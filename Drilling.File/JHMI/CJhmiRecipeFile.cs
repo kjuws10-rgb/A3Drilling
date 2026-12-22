@@ -10,6 +10,7 @@
     using Drilling.Common.InterLock;
     using Drilling.Common.Station;
     using Drilling.Common.Recipe;
+    using Drilling.File.Correction;
     using Drilling.File.Parser;
     using System.Text;
 
@@ -167,12 +168,14 @@
             var lines = new List<string>
             {
                 FormatRecipeLine("DEFAULT", "RECIPE_NAME", recipe.Name),
-                FormatRecipeLine("DEFAULT", "RECIPE_ID", recipe.Id)
+                FormatRecipeLine("DEFAULT", "RECIPE_ID", recipe.Id),
+                FormatRecipeLine("DEFAULT", CDistortionLayout.Marker, CDistortionLayout.Version)
             };
             var expectedValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 [CreateKey("DEFAULT", "RECIPE_NAME")] = recipe.Name,
-                [CreateKey("DEFAULT", "RECIPE_ID")] = recipe.Id
+                [CreateKey("DEFAULT", "RECIPE_ID")] = recipe.Id,
+                [CreateKey("DEFAULT", CDistortionLayout.Marker)] = CDistortionLayout.Version
             };
             var changedItems = new List<(string Tab, string Group, string ItemName, string OldValue, string NewValue)>();
             bool ShouldIncludeRecipe2(global::Drilling.Common.Managers.ST_RECIPE_FORM_ITEM item)
@@ -299,12 +302,14 @@
             var expectedValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 [CreateKey("DEFAULT", "RECIPE_NAME")] = newRecipeId,
-                [CreateKey("DEFAULT", "RECIPE_ID")] = newRecipeId
+                [CreateKey("DEFAULT", "RECIPE_ID")] = newRecipeId,
+                [CreateKey("DEFAULT", CDistortionLayout.Marker)] = CDistortionLayout.Version
             };
             var lines = new List<string>
             {
                 FormatRecipeLine("DEFAULT", "RECIPE_NAME", newRecipeId),
-                FormatRecipeLine("DEFAULT", "RECIPE_ID", newRecipeId)
+                FormatRecipeLine("DEFAULT", "RECIPE_ID", newRecipeId),
+                FormatRecipeLine("DEFAULT", CDistortionLayout.Marker, CDistortionLayout.Version)
             };
             bool ShouldIncludeItem(global::Drilling.Common.Managers.ST_RECIPE_FORM_ITEM item)
             {
@@ -892,22 +897,29 @@
             var form = CCsvParser.Read(GetFormPath()).Select(BuildRecipe).Where(ShouldIncludeItem).ToArray();
             var legacy = CDistortionIndexMigration.LegacyRows(form, item => item.Name, "DISTORTION_PAIR0_Y",
                 CDistortionIndex.PairKey, GetFormPath());
-            if (legacy != null)
+            foreach (var index in CDistortionIndex.GateToRear)
             {
-                foreach (var index in CDistortionIndex.GateToRear)
+                var key = CDistortionIndex.PairKey(index);
+                var row = legacy == null
+                    ? Array.FindIndex(form, item => item.Name.Equals(key, StringComparison.OrdinalIgnoreCase))
+                    : legacy[CDistortionIndex.Slot(index)];
+                if (row < 0) continue;
+                var item = form[row];
+                var first = CDistortionIndex.FirstKey(index);
+                if (legacy == null)
                 {
-                    var row = legacy[CDistortionIndex.Slot(index)];
-                    var item = form[row];
-                    var key = CDistortionIndex.PairKey(index);
-                    var first = CDistortionIndex.FirstKey(index);
-                    form[row] = item with
-                    {
-                        Name = key,
-                        CimName = item.CimName.Equals(item.Name, StringComparison.OrdinalIgnoreCase) ? key : item.CimName,
-                        DisplayName = $"Distortion Index {index} Design Y",
-                        Description = $"Index {index}(DK{first}/DK{first + 1})의 AK1 기준 설계 Y 거리. 촬영과 보간에는 MOTOR의 Stage Y를 사용합니다."
-                    };
+                    // A 12.21 form already has indices 3/2/1, but its help text still names the old DK pair.
+                    var old = 2 * CDistortionIndex.Slot(index) + 1;
+                    form[row] = item with { Description = item.Description.Replace($"DK{old}/DK{old + 1}", $"DK{first}/DK{first + 1}") };
+                    continue;
                 }
+                form[row] = item with
+                {
+                    Name = key,
+                    CimName = item.CimName.Equals(item.Name, StringComparison.OrdinalIgnoreCase) ? key : item.CimName,
+                    DisplayName = $"Distortion Index {index} Design Y",
+                    Description = $"Index {index}(DK{first}/DK{first + 1})의 AK1 기준 설계 Y 거리. 촬영과 보간에는 MOTOR의 Stage Y를 사용합니다."
+                };
             }
             return form;
         }
@@ -935,14 +947,37 @@
                 }
             }
 
-            NormalizeDistortionPairs(values, path);
+            NormalizeDistortionLayout(values, path);
             return values;
         }
 
-        private static void NormalizeDistortionPairs(List<ST_RECIPE_VALUE> values, string path)
+        // The index-0 migration and DK numbering changed in different releases.
+        // A 3/2/1 file with no DK marker still has Gate DK1/2. Never infer layout from values.
+        private static bool NormalizeDistortionLayout(List<ST_RECIPE_VALUE> values, string path)
         {
             var legacy = CDistortionIndexMigration.LegacyRows(values, item => item.Name, "DISTORTION_PAIR0_Y",
                 CDistortionIndex.PairKey, path);
+            var marked = false;
+            var bases = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < values.Count; i++)
+            {
+                var item = values[i];
+                if (item.Name.Equals(CDistortionLayout.Marker, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (marked || legacy != null || !item.Tab.Equals("DEFAULT", StringComparison.OrdinalIgnoreCase)
+                        || item.Value != CDistortionLayout.Version)
+                        throw new InvalidDataException($"{Path.GetFileName(path)} · Distortion DK 번호 체계가 중복되거나 지원하지 않는 형식입니다.");
+                    marked = true;
+                }
+                else if (item.Name.StartsWith("ALIGNBASE_DK", StringComparison.OrdinalIgnoreCase) &&
+                    (!CDistortionLayout.IsBase(item.Name) || !bases.TryAdd(item.Name, i)))
+                    throw new InvalidDataException($"{Path.GetFileName(path)} · {item.Name} 중복 또는 잘못된 DK 기준 좌표입니다.");
+            }
+            if (bases.Count is not (0 or 12))
+                throw new InvalidDataException($"{Path.GetFileName(path)} · DK1~6의 X/Y 기준 좌표가 누락됐습니다.");
+            if (marked) return false;
+            foreach (var row in bases.Values)
+                values[row] = values[row] with { Name = CDistortionLayout.ReverseBase(values[row].Name) };
             if (legacy != null)
             {
                 foreach (var index in CDistortionIndex.GateToRear)
@@ -951,6 +986,7 @@
                     values[row] = values[row] with { Name = CDistortionIndex.PairKey(index) };
                 }
             }
+            return true;
         }
 
         private static ST_RECIPE_VALUE? ParseRecipeLine(string line)

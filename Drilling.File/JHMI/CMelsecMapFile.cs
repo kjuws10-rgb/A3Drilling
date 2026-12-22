@@ -60,6 +60,7 @@
 
             var configured = CCsvParser.Read(GetMapPath()).Select(SelectValue).Where(HasId).ToList();
             NormalizeDistortionMap(configured);
+            NormalizeDistortionLabels(configured);
             // @파일 [MELSEC] 구버전 호환 - 사용자 맵과 USE=0 예약을 보존하며 비어 있는 영역만 메모리에 보완한다.
             foreach (var entry in CreateOpticAndWapageRows())
             {
@@ -73,6 +74,34 @@
             var rows = configured.OrderBy(SelectGroup, StringComparer.OrdinalIgnoreCase).ThenBy(SelectDeviceNo).ThenBy(SelectId, StringComparer.OrdinalIgnoreCase).ToArray();
             Validate(rows);
             return rows;
+        }
+
+        // Update only the old built-in captions. Preserve user addresses, scale, and custom notes.
+        private static void NormalizeDistortionLabels(List<ST_MELSEC_MAP_DATA> rows)
+        {
+            foreach (var index in CDistortionIndex.GateToRear)
+            {
+                var oldFirst = CDistortionIndex.Slot(index) * 2 + 1;
+                var label = CDistortionIndex.PairLabel(index);
+                var pos = CDistortionIndex.ResultPosition(index);
+                var enableId = CDistortionIndex.EnableId(index);
+                var prefix = $"DISTORTION_POS{pos}_";
+                for (var i = 0; i < rows.Count; i++)
+                {
+                    var row = rows[i];
+                    var text = row.Description;
+                    if (row.Id == enableId)
+                        text = text.Replace($"Index {index} (DK{oldFirst}/{oldFirst + 1}) 사용", $"{label} / POS{pos} 사용");
+                    else if (row.Id.StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        var oldIndex = CDistortionIndex.FromSlot(pos - 1);
+                        text = text.Replace($"Index {oldIndex} 고정 POS 유지", $"{label} / POS{pos}")
+                            .Replace("Group 고정 POS 유지", $"{label} / POS{pos}")
+                            .Replace($"Index {oldIndex} LastLoad (mm)", $"{label} / POS{pos} LastLoad (mm)");
+                    }
+                    if (text != row.Description) rows[i] = row with { Description = text };
+                }
+            }
         }
 
         private static void NormalizeDistortionMap(List<ST_MELSEC_MAP_DATA> rows)
@@ -95,7 +124,7 @@
             foreach (var index in CDistortionIndex.GateToRear)
             {
                 var slot = CDistortionIndex.Slot(index);
-                Rename(use[slot], CDistortionIndex.EnableId(index), CDistortionIndex.EnableAddress(index), $"Index {index} 사용 0/1");
+                Rename(use[slot], CDistortionIndex.EnableId(index), CDistortionIndex.EnableAddress(index), $"{CDistortionIndex.PairLabel(index)} / POS{index} 사용 0/1");
                 Rename(position[slot], CDistortionIndex.PositionId(index), CDistortionIndex.PositionAddress(index), $"{CDistortionIndex.MotorKey(index)} (mm)");
             }
 
@@ -1736,7 +1765,7 @@
             yield return Value("PROCESS_DISTORTION_COUNT", 0x80C0, "DISTORTION", description: "Distortion Index 수 0~3, AK 제외");
             foreach (var index in CDistortionIndex.GateToRear)
             {
-                yield return Value(CDistortionIndex.EnableId(index), CDistortionIndex.EnableAddress(index), "DISTORTION", description: $"Index {index} 사용 0/1");
+                yield return Value(CDistortionIndex.EnableId(index), CDistortionIndex.EnableAddress(index), "DISTORTION", description: $"{CDistortionIndex.PairLabel(index)} / POS{index} 사용 0/1");
                 yield return Value(CDistortionIndex.PositionId(index), CDistortionIndex.PositionAddress(index), "DISTORTION", description: $"{CDistortionIndex.MotorKey(index)} (mm)");
             }
             foreach (var signal in new[] { "ABLE", "COMPLETE" })
@@ -1752,7 +1781,7 @@
             foreach (var axis in new[] { "X", "Y" })
             {
                 var address = position == 0 ? 0x10100 + (camera - 1) * 4 : 0x10114 + (position - 1) * 12 + (camera == 4 ? 4 : 0);
-                yield return Value($"DISTORTION_POS{position}_CAM{camera}{axis}", address + (axis == "Y" ? 2 : 0), "VISION_DISTORTION_DATA", "IN", position == 0 ? "AK LastLoad (mm)" : $"Index {CDistortionIndex.FromResultPosition(position)} LastLoad (mm)");
+                yield return Value($"DISTORTION_POS{position}_CAM{camera}{axis}", address + (axis == "Y" ? 2 : 0), "VISION_DISTORTION_DATA", "IN", position == 0 ? "AK LastLoad (mm)" : $"{CDistortionIndex.PairLabel(CDistortionIndex.FromResultPosition(position))} / POS{position} LastLoad (mm)");
             }
             foreach (var axis in new[] { "X", "Y" })
             for (var camera = 1; camera <= 4; camera++)

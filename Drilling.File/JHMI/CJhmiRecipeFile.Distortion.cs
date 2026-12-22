@@ -4,6 +4,7 @@ using Drilling.Common.Correction;
 using Drilling.Common.Managers;
 using Drilling.Common.Recipe;
 using Drilling.Common.Review;
+using Drilling.File.Correction;
 using Drilling.File.Parser;
 using IOFile = System.IO.File;
 
@@ -27,6 +28,7 @@ public sealed partial class CJhmiRecipeFile
     {
         var lines = new List<string>();
         var values = new List<ST_RECIPE_VALUE>();
+        var layoutRows = new List<(int Line, int Value)>();
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         foreach (var line in RecipeLines(path))
         {
@@ -53,11 +55,23 @@ public sealed partial class CJhmiRecipeFile
                 if (value.Tab.Equals("CELL", StringComparison.OrdinalIgnoreCase) && IsCellScopedKey(value.Name) &&
                     CAlignShotOffsetData.IsParameterKey($"CELL{GetCellNo(value.Name)}_{NormalizeCellScopedParameterName(GetCellParameterName(value.Name))}"))
                     continue;
+                if (value.Name.StartsWith("ALIGNBASE_DK", StringComparison.OrdinalIgnoreCase) ||
+                    value.Name.StartsWith("DISTORTION_PAIR", StringComparison.OrdinalIgnoreCase))
+                    layoutRows.Add((lines.Count, values.Count));
                 values.Add(value);
             }
             lines.Add(line);
         }
-        NormalizeDistortionPairs(values, path);
+        if (NormalizeDistortionLayout(values, path))
+        {
+            // Only the staged replacement is upgraded. Keep the conflict hash tied to the original file.
+            foreach (var (line, index) in layoutRows)
+            {
+                var row = values[index];
+                lines[line] = string.Join(",", new[] { row.Tab, row.Name, row.Value }.Concat(row.Extra ?? []).Select(Escape));
+            }
+            lines.Add(FormatRecipeLine("DEFAULT", CDistortionLayout.Marker, CDistortionLayout.Version));
+        }
         var recipe = LoadRecipe(path, form, token, values, recipeOnly: true)
             ?? throw new InvalidDataException("측정 대상 레시피가 없습니다.");
         return (recipe with { DistortionRevision = Convert.ToHexString(hash.GetHashAndReset()) }, lines);

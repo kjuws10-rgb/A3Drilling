@@ -49,7 +49,7 @@
                             menu:CButtonCommandBehavior.Command="{Binding RetryDistortionCommand}"
                             Style="{StaticResource RunChoiceButton}" Height="23" Width="54" Margin="4,0,0,0"
                             FontSize="12" Background="{DynamicResource ButtonPrimaryBrush}" Foreground="White"/>
-                    <TextBlock Text="Distortion Index" ToolTip="Gate → Rear   3 → 2 → 1" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                    <TextBlock Text="Distortion Index" ToolTip="기판 배치   Gate → Rear   3 → 2 → 1&#x0a;측정 순서   Rear → Gate   POS1 → POS2 → POS3" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
                                Foreground="{DynamicResource TextPrimaryBrush}"/>
                 </DockPanel>
                 <ItemsControl x:Name="DistortionGroupChoices" ItemsSource="{Binding DistortionGroupChoices}">
@@ -57,11 +57,15 @@
                         <StackPanel Margin="0,0,0,4">
                             <Button Style="{StaticResource RunChoiceButton}" Height="30" Background="{Binding Background}" Foreground="{Binding Foreground}"
                                     CommandParameter="{Binding Index}" menu:CButtonCommandBehavior.Command="{Binding DataContext.ToggleDistortionGroupCommand, RelativeSource={RelativeSource AncestorType=UserControl}}">
-                                <TextBlock Text="{Binding Label}" Foreground="{Binding Foreground}"
-                                           FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                <Viewbox StretchDirection="DownOnly">
+                                    <TextBlock Text="{Binding DisplayLabel}" Foreground="{Binding Foreground}"
+                                               FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </Viewbox>
                             </Button>
-                            <TextBlock Text="{Binding PositionText}" FontSize="11" HorizontalAlignment="Center"
-                                       ToolTip="Setting → Motor → ALIGN" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                            <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Center">
+                                <TextBlock Text="{Binding PositionText}" FontSize="11"
+                                           ToolTip="Setting → Motor → ALIGN" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                            </Viewbox>
                         </StackPanel>
                     </DataTemplate></ItemsControl.ItemTemplate>
                 </ItemsControl>

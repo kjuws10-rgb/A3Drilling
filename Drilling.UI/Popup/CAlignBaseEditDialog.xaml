@@ -99,9 +99,9 @@
                                         <RowDefinition Height="28" />
                                     </Grid.RowDefinitions>
                                     <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="Bold" Foreground="{Binding KeyBrush}" />
-                                    <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding Left.Name, StringFormat='좌 · {0}'}"
+                                    <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding Left.Name, StringFormat='좌 · {0} (CAM2)'}"
                                                TextAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="{Binding KeyBrush}" />
-                                    <TextBlock Grid.Row="1" Grid.Column="3" Text="{Binding Right.Name, StringFormat='우 · {0}'}"
+                                    <TextBlock Grid.Row="1" Grid.Column="3" Text="{Binding Right.Name, StringFormat='우 · {0} (CAM4)'}"
                                                TextAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="{Binding KeyBrush}" />
                                     <TextBlock Grid.Row="2" Text="BaseX" VerticalAlignment="Center" FontSize="13"
                                                Foreground="{DynamicResource TextPrimaryBrush}" />

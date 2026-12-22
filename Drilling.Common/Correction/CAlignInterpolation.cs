@@ -180,7 +180,7 @@
         public static bool Exceeds(ST_ALIGN_SHOT_OFFSET shot, double tolerance) => Math.Abs(shot.X) > tolerance || Math.Abs(shot.Y) > tolerance;
         public static ST_ALIGN_OFFSET_TOLERANCE_CHECK Check(double tolerance, IReadOnlyList<ST_ALIGN_SHOT_OFFSET> offsets) => new(tolerance, offsets.Count, offsets.Where(shot => Exceeds(shot, tolerance)).ToArray());
     }
-    // Stage Y=0 when imaging AK2/AK4. Gate to Rear visits Index 3,2,1. Positive Stage Y visits 1,2,3, then AK1/AK3.
+    // Stage Y=0 at AK2/AK4. Increasing Y visits POS1 (DK1/2), POS2 (DK3/4), POS3 (DK5/6), then AK1/AK3.
     // Design Y increases downwards, so Stage displacement is subtracted from the lower AK row.
     public static class CAlignKeyGeometry
     {
@@ -268,7 +268,7 @@
                 return $"DISTORTION_POS0_CAM{number}{parts[2]}";
             if (parts[1].StartsWith("DK", StringComparison.Ordinal) && number is >= 1 and <= 6)
             {
-                var index = CDistortionIndex.FromSlot((number - 1) / 2);
+                var index = CDistortionIndex.FromKey(number);
                 return $"DISTORTION_POS{CDistortionIndex.ResultPosition(index)}_CAM{(number % 2 == 1 ? 2 : 4)}{parts[2]}";
             }
             throw new InvalidOperationException($"알 수 없는 Align LastLoad 항목: {parameterKey}");

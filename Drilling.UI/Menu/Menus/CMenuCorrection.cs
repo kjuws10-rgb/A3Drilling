@@ -4536,7 +4536,12 @@ namespace Drilling.UI.Menu.Menus
 
     public static class CAlignBaseData
     {
-        public static IReadOnlyList<string> KeyNames { get; } = Enumerable.Range(1, 4).Select(n => $"AK{n}").Concat(Enumerable.Range(1, 6).Select(n => $"DK{n}")).ToArray();
+        public static IReadOnlyList<string> KeyNames { get; } = Enumerable.Range(1, 4).Select(n => $"AK{n}")
+            .Concat(CDistortionIndex.GateToRear.SelectMany(index =>
+            {
+                var first = CDistortionIndex.FirstKey(index);
+                return new[] { $"DK{first}", $"DK{first + 1}" };
+            })).ToArray();
         public static IReadOnlyList<string> ParameterKeys { get; } = KeyNames.SelectMany(name => new[] { $"ALIGNBASE_{name}_X", $"ALIGNBASE_{name}_Y" }).ToArray();
 
         public static IReadOnlyDictionary<string, string> ZeroValues() => ParameterKeys.ToDictionary(key => key, _ => "0.0", StringComparer.OrdinalIgnoreCase);
@@ -5399,8 +5404,7 @@ namespace Drilling.UI.Menu.Menus
                 "GLASS_SIZE_X",
                 "GLASS_SIZE_Y"
             };
-            var baseKeys = Enumerable.Range(1, 4).Select(n => $"AK{n}").Concat(Enumerable.Range(1, 6).Select(n => $"DK{n}")).SelectMany(key => new[] { $"ALIGNBASE_{key}_X", $"ALIGNBASE_{key}_Y" });
-            var signature = recipe.Id + "|" + recipe.Name + "|" + string.Join("|", layoutKeys.Concat(baseKeys).Select(key => parameters.GetValueOrDefault(key, ""))) +
+            var signature = recipe.Id + "|" + recipe.Name + "|" + string.Join("|", layoutKeys.Concat(CAlignBaseData.ParameterKeys).Select(key => parameters.GetValueOrDefault(key, ""))) +
                 $"|AK={alignKeyMargins.Value.X:R},{alignKeyMargins.Value.Y:R}|StageY=" + string.Join(",", _stageYPositions.Select(v => v.ToString("R", CultureInfo.InvariantCulture)));
             // Recipe storage validates Base and shot data. Check the current machine geometry as well.
             var saved = recipe.SavedDistortion;
@@ -5476,7 +5480,8 @@ namespace Drilling.UI.Menu.Menus
                 }
                 else
                 {
-                    var slot = (int.Parse(key.Name.AsSpan(2), CultureInfo.InvariantCulture) - 1) / 2;
+                    var number = int.Parse(key.Name.AsSpan(2), CultureInfo.InvariantCulture);
+                    var slot = CDistortionIndex.Slot(CDistortionIndex.FromKey(number));
                     key.EditorLeft = 494;
                     key.EditorTop = 80 + slot * 225;
                 }
@@ -5587,12 +5592,22 @@ namespace Drilling.UI.Menu.Menus
         }
 
         public double? AkDistanceX => Keys.Count == 10 ? Keys.Single(k => k.Name == "AK3").GlassX - Keys.Single(k => k.Name == "AK1").GlassX : null;
-        public IReadOnlyList<double> KeyDistancesY => Keys.Count != 10 ? [] : new[] { "AK1", "DK1", "DK3", "DK5", "AK2" }
-            .Select(name => Keys.Single(k => k.Name == name).GlassY).Zip(new[] { "DK1", "DK3", "DK5", "AK2" }.Select(name => Keys.Single(k => k.Name == name).GlassY), (a, b) => b - a).ToArray();
+        // Distances run down the glass from Gate to Rear, opposite the DK numbering.
+        private ST_ALIGN_DISTORTION_KEY[] LeftRowsGateToRear() =>
+            [Keys.Single(key => key.Name == "AK1"), .. DistortionPairs.Select(pair => pair.Left), Keys.Single(key => key.Name == "AK2")];
+        public IReadOnlyList<double> KeyDistancesY
+        {
+            get
+            {
+                if (Keys.Count != 10) return [];
+                var rows = LeftRowsGateToRear();
+                return rows.Zip(rows.Skip(1), (a, b) => b.GlassY - a.GlassY).ToArray();
+            }
+        }
         private void DrawKeyDistances(DrawingContext drawing)
         {
             if (Keys.Count != 10) return;
-            var rows = new[] { "AK1", "DK1", "DK3", "DK5", "AK2" }.Select(name => Keys.Single(k => k.Name == name)).ToArray();
+            var rows = LeftRowsGateToRear();
             var left = rows[0]; var right = Keys.Single(k => k.Name == "AK3");
             var brush = MakeBrush(45, 90, 130);
             var dashed = new Pen(brush, 1) { DashStyle = DashStyles.Dash };
@@ -5790,7 +5805,7 @@ namespace Drilling.UI.Menu.Menus
     {
         public const double EditorHeight = 190;
         public string Name => $"Index {Index}";
-        public string StageYText => $"Stage Y (Setting): {StageY:0.000} mm";
+        public string StageYText => $"POS{CDistortionIndex.ResultPosition(Index)}    Stage Y (Setting): {StageY:0.000} mm";
         public double EditorLeft => Left.EditorLeft;
         public double EditorTop => Left.EditorTop;
         public Brush KeyBrush => Left.KeyBrush;

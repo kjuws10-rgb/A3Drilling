@@ -25,6 +25,7 @@ internal static class AutoMenuTests
         var autoNavigation = System.ComponentModel.TypeDescriptor.GetProperties(root)[nameof(CRootView.IsAutoNavigation)]!;
         autoNavigation.AddValueChanged(root, (_, _) => modeChanges++);
         Set("<Menus>k__BackingField", new ObservableCollection<CMenuItem>(items));
+        Set("_menus", new Dictionary<EN_MENU, CMenuBase>());
         Set("_pmLockStatus", new ST_PM_LOCK_STATUS(false, null));
         Set("_operationMode", EN_SYSTEM_MODE.Manual);
         apply();

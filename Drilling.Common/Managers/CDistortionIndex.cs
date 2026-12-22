@@ -1,7 +1,8 @@
 namespace Drilling.Common.Managers;
 
 /// <summary>
-/// Gate → Rear is always Index 3, 2, 1. Slots, masks and DK key pairs keep their physical order.
+/// Condition slots and mask bits run Gate → Rear (3, 2, 1).
+/// Result POS and DK pairs run Rear → Gate (1, 2, 3), even for a partial selection.
 /// A public index of zero is invalid. POS0 is reserved for the four AK cameras.
 /// </summary>
 public static class CDistortionIndex
@@ -11,11 +12,19 @@ public static class CDistortionIndex
     public static int Slot(int index) => 3 - Checked(index);
     public static int FromSlot(int slot) => GateToRear[slot];
     public static int Bit(int index) => 1 << Slot(index);
-    public static int FirstKey(int index) => 2 * Slot(index) + 1;
+    public static int FirstKey(int index) => 2 * Checked(index) - 1;
+    public static string PairLabel(int index)
+    {
+        var first = FirstKey(index);
+        return $"Index {index} (DK{first}/DK{first + 1})";
+    }
 
-    // The Stage PLC addresses are physical slots. A missing middle row never shifts the others.
-    public static int ResultPosition(int index) => Slot(index) + 1;
-    public static int FromResultPosition(int position) => FromSlot(position - 1);
+    public static int FromKey(int number) => number is >= 1 and <= 6
+        ? (number + 1) / 2 : throw new ArgumentOutOfRangeException(nameof(number));
+    public static int ResultPosition(int index) => Checked(index);
+    public static int FromResultPosition(int position) => Checked(position);
+
+    // Stage condition addresses are fixed physical slots, independent of the result order.
     public static int EnableAddress(int index) => 0x80C2 + 2 * Slot(index);
     public static int PositionAddress(int index) => 0x80C8 + 2 * Slot(index);
 

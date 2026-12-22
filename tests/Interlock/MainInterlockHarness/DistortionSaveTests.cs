@@ -58,7 +58,7 @@ internal static class DistortionSaveTests
         {
             values.Add($"PROCESS,ALIGNBASE_{name}_X,1");
             values.Add($"PROCESS,ALIGNBASE_{name}_Y,1");
-            if (name.StartsWith("DK", StringComparison.Ordinal) && (mask & (1 << ((name[2] - '1') / 2))) == 0) continue;
+            if (name.StartsWith("DK", StringComparison.Ordinal) && (mask & CDistortionIndex.Bit(CDistortionIndex.FromKey(name[2] - '0'))) == 0) continue;
             // The raw LastLoad has a fourth decimal; rounded shot offsets cannot recover this value.
             results[$"ALIGNBASE_{name}_X"] = 0.9877;
             results[$"ALIGNBASE_{name}_Y"] = 1.0207;

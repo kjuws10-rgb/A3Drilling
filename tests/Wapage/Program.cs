@@ -81,7 +81,8 @@ try
         { Value = p.Key == ids[2] || p.Key == ids[4] ? "OFF" : "ON" }).ToArray();
     string[] UnrelatedRows() => File.ReadAllLines(Path.Combine(temp.FullName, "Setting/Setting.csv"))
         .Where(line => !line.Contains("PROCESS_WAPAGE_")).ToArray();
-    var unrelated = UnrelatedRows();
+    // CSettingFile retires this legacy shared entry on save. Require all other rows unchanged.
+    var unrelated = UnrelatedRows().Where(line => !line.StartsWith("OPTION,SCAN_ENCODER_SCALE,", StringComparison.Ordinal)).ToArray();
     manager.SaveSection(EN_SETTING_TAB.Option, saved.Where(p => p.Key != global).ToArray());
     Check(Selection.Read(manager.LoadSection(EN_SETTING_TAB.Option)) == new Selection(false, 5), "Store while OFF");
     var visible = manager.LoadSection(EN_SETTING_TAB.Option).Where(p => p.Show && p.Use)

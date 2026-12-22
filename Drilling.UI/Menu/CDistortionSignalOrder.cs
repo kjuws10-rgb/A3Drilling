@@ -14,12 +14,14 @@ internal static class CDistortionSignalOrder
         var ranks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var index in CDistortionIndex.GateToRear)
         {
-            var rank = CDistortionIndex.Slot(index) + 1; // Count and AK (POS0) precede the DK rows.
+            // Keep the transmitted conditions in physical address order. Results follow the Stage run.
+            var rank = CDistortionIndex.Slot(index) + 1;
             ranks[CDistortionIndex.EnableId(index)] = rank;
             ranks[CDistortionIndex.PositionId(index)] = CDistortionIndex.GateToRear.Count + rank;
+            var position = CDistortionIndex.ResultPosition(index);
             foreach (var camera in new[] { 2, 4 })
             foreach (var axis in new[] { "X", "Y" })
-                ranks[$"DISTORTION_POS{CDistortionIndex.ResultPosition(index)}_CAM{camera}{axis}"] = rank;
+                ranks[$"DISTORTION_POS{position}_CAM{camera}{axis}"] = position;
         }
         return ranks;
     }

@@ -30,7 +30,7 @@ internal static class DistortionTransferTests
         VerifyResults(all);
         VerifyPreview();
         var map = all
-            .Where(row => row.Group == "DISTORTION" || row.Id.StartsWith("PROCESS_WAPAGE_", StringComparison.OrdinalIgnoreCase))
+            .Where(row => row.Group is "DISTORTION" or "VISION_DISTORTION_DATA" || row.Id.StartsWith("PROCESS_WAPAGE_", StringComparison.OrdinalIgnoreCase))
             .ToArray();
         for (int i = 0; i < Ids.Length; i++)
         {
@@ -52,6 +52,7 @@ internal static class DistortionTransferTests
         for (int mask = 0; mask < 8; mask++)
         {
             var groups = Selected(mask);
+            await VerifyInterpolation(manager, mask, timeout.Token);
             double[] positions = [930.1256 + mask, -730.9876, 530.0001];
             int[] expected = [groups.Length * 10000, (mask & 1) * 10000, ((mask >> 1) & 1) * 10000,
                 ((mask >> 2) & 1) * 10000, 9301256 + mask * 10000, -7309876, 5300001];
@@ -66,7 +67,7 @@ internal static class DistortionTransferTests
                     && Math.Abs(value - expected[i] / 10000d) < 1e-7, $"missing feedback for {Ids[i]}, group mask {mask}");
             }
         }
-        Console.WriteLine("PASS Distortion Index 3/2/1 W80C0..W80CD all 8 masks, signed fractional Y, raw words and readback");
+        Console.WriteLine("PASS Distortion Index 3/2/1 W80C0..W80CD all 8 masks, signed fractional Y, raw words, POS inputs and interpolation");
 
         api.Reset();
         api.Corrupt = true;
@@ -102,13 +103,52 @@ internal static class DistortionTransferTests
         }
         for (var camera = 1; camera <= 4; camera++)
             Check($"AK{camera}", 0, camera, 0x10100 + (camera - 1) * 4, $"AK{camera}");
-        Check("DK1", 1, 2, 0x10114, "Index 3 / DK1");
-        Check("DK2", 1, 4, 0x10118, "Index 3 / DK2");
+        Check("DK1", 1, 2, 0x10114, "Index 1 / DK1");
+        Check("DK2", 1, 4, 0x10118, "Index 1 / DK2");
         Check("DK3", 2, 2, 0x10120, "Index 2 / DK3");
         Check("DK4", 2, 4, 0x10124, "Index 2 / DK4");
-        Check("DK5", 3, 2, 0x1012C, "Index 1 / DK5");
-        Check("DK6", 3, 4, 0x10130, "Index 1 / DK6");
+        Check("DK5", 3, 2, 0x1012C, "Index 3 / DK5");
+        Check("DK6", 3, 4, 0x10130, "Index 3 / DK6");
         Console.WriteLine("PASS Distortion AK POS0, DK pairs, 20 X/Y result addresses and simulation labels");
+    }
+
+    // Give every camera and axis a unique signed reading. Check the actual input path
+    // and the interpolated corrections against physical coordinates, not against ResultId.
+    private static async Task VerifyInterpolation(CInterfaceManager manager, int mask, CancellationToken token)
+    {
+        static ST_RECIPE_PARAMETER Parameter(string key, string value) => new(key, value, "mm", "", "0", Key: key);
+        var recipe = new ST_RECIPE_DEFINITION("test", "test", [
+            Parameter("GLASS_SIZE_X", "800"), Parameter("GLASS_SIZE_Y", "1200"),
+            .. CAlignBaseData.ParameterKeys.Select(key => Parameter(key, "0"))
+        ], []);
+        var cycle = new CAlignDistortionCycle(manager, null!, null!, null!, _ => throw new InvalidOperationException());
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        void Set(string field, object value) => typeof(CAlignDistortionCycle).GetField(field, flags)!.SetValue(cycle, value);
+        Set("_recipe", recipe);
+        Set("_groups", Selected(mask));
+        Set("_stageYPositions", new double[] { 930, 730, 530 });
+        Set("_alignKeyMargins", new ST_ALIGN_KEY_MARGINS(10, 10));
+        await cycle.LoadResults(token);
+        var keys = typeof(CAlignDistortionCycle).GetMethod("Keys", flags)!
+            .CreateDelegate<Func<ST_ALIGN_INTERPOLATION_KEY[]>>(cycle)();
+        var selected = keys.Where(k => k.Name.StartsWith("DK") && k.CorrectionX.HasValue).Select(k => k.Name).ToArray();
+        var model = new CAlignInterpolation(keys, selected);
+        foreach (var (bit, dk, y, address) in new[] { (4, 1, 660, 0x10114), (2, 3, 460, 0x10120), (1, 5, 260, 0x1012C) })
+        for (int side = 0; side < 2; side++)
+        {
+            var key = keys.Single(k => k.Name == $"DK{dk + side}");
+            var x = side == 0 ? 10 : 790;
+            Require(key.X == x && key.Y == y, $"geometry {key.Name}");
+            if ((mask & bit) == 0)
+            {
+                Require(key.CorrectionX is null && key.CorrectionY is null, $"unselected {key.Name}");
+                continue;
+            }
+            var correction = model.Evaluate(x, y);
+            var sample = address + 4 * side - 0x10100 + 1;
+            Require(Math.Abs(correction.X + sample * 0.0001) < 1e-9 &&
+                Math.Abs(correction.Y - (sample + 2) * 0.0001) < 1e-9, $"interpolation {key.Name}, mask {mask}");
+        }
     }
 
     private static void VerifyPreview()
@@ -120,7 +160,7 @@ internal static class DistortionTransferTests
         ], []);
         var results = new CMainDistortionResultsPanel();
         double[] positions = [930, 730, 530];
-        string[][] pairs = [["DK1", "DK2"], ["DK3", "DK4"], ["DK5", "DK6"]];
+        string[][] pairs = [["DK5", "DK6"], ["DK3", "DK4"], ["DK1", "DK2"]];
         for (int mask = 0; mask < 8; mask++)
         {
             string[] keys = ["AK1", "AK2", "AK3", "AK4",
@@ -137,6 +177,8 @@ internal static class DistortionTransferTests
                     && key.LastLoadRawY == (keys.Contains(key.Name) ? loads[$"ALIGNBASE_{key.Name}_Y"] : (double?)null),
                     $"missing or stale result for {key.Name}, mask {mask}");
         }
+        Require(results.Preview.KeyDistancesY.SequenceEqual(new double[] { 250, 200, 200, 530 }),
+            "AK and DK dimensions must follow the physical Gate→Rear rows");
         var correction = results.Preview.DistortionPairs;
         var editor = new CAlignBaseEditPanel(recipe, results.Preview).DistortionPairs;
         for (int slot = 0; slot < 3; slot++)
@@ -144,6 +186,7 @@ internal static class DistortionTransferTests
             var pair = correction[slot];
             Require(pair.Index == GateToRear[slot] && pair.Name == $"Index {GateToRear[slot]}" &&
                 pair.Left.Name == pairs[slot][0] && pair.Right.Name == pairs[slot][1] &&
+                pair.EditorTop == 80 + slot * 225 &&
                 pair.StageY == positions[slot] && pair.Left.GlassY == 1190 - positions[slot] &&
                 pair.Right.GlassY == pair.Left.GlassY && editor[slot].Index == pair.Index &&
                 editor[slot].Left.Name == pair.Left.Name && editor[slot].Right.Name == pair.Right.Name,
@@ -304,6 +347,14 @@ internal static class DistortionTransferTests
         public override int ReceiveEx(int path, int network, int station, int deviceType, int deviceNo, ref int size, short[] data)
         {
             Array.Clear(data);
+            if (deviceNo is >= 0x10100 and <= 0x10132)
+            {
+                Require(deviceType == 24 && size == 4, "invalid vision frame");
+                int sample = (deviceNo - 0x10100 + 1) * ((deviceNo & 2) == 0 ? 1 : -1);
+                data[0] = unchecked((short)sample);
+                data[1] = unchecked((short)(sample >> 16));
+                return 0;
+            }
             if (deviceNo < First || deviceNo > 0x80CC) return 0; // Control polling and initial connection probe.
             Require(deviceType == 24 && (deviceNo & 1) == 0 && size == 4, "invalid feedback frame");
             int index = (deviceNo - First) / 2;

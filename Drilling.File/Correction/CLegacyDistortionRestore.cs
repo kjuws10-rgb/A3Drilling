@@ -50,7 +50,10 @@ internal static class CLegacyDistortionRestore
     {
         using var reader = new StreamReader(file.FullName, new UTF8Encoding(false, true));
         var headers = CAlignOffsetLogFile.Headers;
-        if (reader.ReadLine() != string.Join(",", headers)) return null;
+        var header = reader.ReadLine();
+        var legacy = header == string.Join(",", headers[..^1]);
+        if (!legacy && header != string.Join(",", headers)) return null;
+        var width = legacy ? headers.Length - 1 : headers.Length;
         string[]? metadata = null;
         var lineNo = 1;
         IReadOnlyList<string> Next(string type)
@@ -59,7 +62,8 @@ internal static class CLegacyDistortionRestore
             var line = reader.ReadLine() ?? throw new EndOfStreamException();
             lineNo++;
             IReadOnlyList<string> row = line.Contains('"') ? CCsvParser.ParseLine(line, file.Name, lineNo) : line.Split(',');
-            if (row.Count != headers.Length || row[6] != type) throw new InvalidDataException();
+            if (row.Count != width || row[6] != type || (!legacy && row[^1] != CDistortionLayout.Version))
+                throw new InvalidDataException();
             metadata ??= row.Take(6).ToArray();
             for (var i = 0; i < metadata.Length; i++)
                 if (row[i] != metadata[i]) throw new InvalidDataException();
@@ -81,7 +85,7 @@ internal static class CLegacyDistortionRestore
         for (var i = 0; i < 10; i++)
         {
             var row = Next("KEY");
-            var name = row[7];
+            var name = legacy ? CDistortionLayout.ReverseName(row[7]) : row[7];
             if (row[8] is not ("0" or "1")) return null;
             var selected = row[8] == "1";
             keys.Add(name, (Number(row[11]), Number(row[12]), selected));
@@ -108,13 +112,14 @@ internal static class CLegacyDistortionRestore
         if (margins.X < 0 || margins.Y < 0) return null;
         var groups = new List<int>();
         var stages = new double[3];
-        for (var group = 0; group < 3; group++)
+        foreach (var index in CDistortionIndex.GateToRear)
         {
-            var left = keys[$"DK{2 * group + 1}"];
-            var right = keys[$"DK{2 * group + 2}"];
+            var first = CDistortionIndex.FirstKey(index);
+            var left = keys[$"DK{first}"];
+            var right = keys[$"DK{first + 1}"];
             if (left.Selected != right.Selected || left.Y != right.Y) return null;
-            if (left.Selected) groups.Add(CDistortionIndex.FromSlot(group));
-            stages[group] = CAlignShotOffsetData.RoundValue(keys["AK2"].Y - left.Y);
+            if (left.Selected) groups.Add(index);
+            stages[CDistortionIndex.Slot(index)] = CAlignShotOffsetData.RoundValue(keys["AK2"].Y - left.Y);
         }
         var geometry = CAlignKeyGeometry.Create(parameters, stages, margins);
         foreach (var key in geometry)
