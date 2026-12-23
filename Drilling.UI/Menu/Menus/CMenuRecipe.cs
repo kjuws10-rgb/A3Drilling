@@ -210,7 +210,7 @@
                 await Modify();
             }
 
-            ModifyCommand = new CButtonCommand(ModifyCallback, _ => CanEditViewRecipe());
+            ModifyCommand = new CButtonCommand(ModifyCallback, _ => !IsRecipeOperationInProgress && CanEditViewRecipe());
             async void SaveCallback(object? arg0)
             {
                 await Save();
@@ -843,16 +843,59 @@
 
         internal bool IsRecipeOperationInProgress { get; private set; }
 
-        private async Task<bool> RunRecipeOperation(string action, string recipeId, Func<Action<string>, Task> work,
-            Action<string, string> warn)
+        // Only explicit changes to the active recipe publish Distortion. The local write
+        // must have released the recipe gate before the readback opens the saved file.
+        private async Task<bool> RunRecipeOperation(string action, string recipeId, Func<Action<string>, Task<string?>> commit,
+            Action<string, string> warn, Func<Task>? recordSelection = null, bool publishDistortion = true)
         {
             if (IsRecipeOperationInProgress) return false;
             IsRecipeOperationInProgress = true;
             try
             {
                 NotifyCommands();
-                await CRecipeProgressDialog.RunAsync($"RECIPE {action} 중", $"{recipeId}.csv", work);
-                return true;
+                string? validation = null;
+                var issues = new List<string>();
+                await CRecipeProgressDialog.RunAsync($"RECIPE {action} 중", $"{recipeId}.csv", async phase =>
+                {
+                    validation = await commit(phase);
+                    if (validation is not null) return;
+
+                    if (publishDistortion)
+                    {
+                        phase("Distortion 측정 조건을 전송하고 MELSEC 응답을 확인하는 중입니다.");
+                        var failure = await _settingManager.PublishRecipeDistortionAsync(recipeId);
+                        if (failure is not null)
+                            issues.Add($"Distortion 측정 조건의 MELSEC 반영을 확인하지 못했습니다.\n{failure}\n원인을 확인한 후 사용 중인 레시피를 다시 저장하세요.");
+                    }
+
+                    if (recordSelection is not null)
+                    {
+                        try { await recordSelection(); }
+                        catch (Exception error) { issues.Add($"선택 이력 기록 실패 · {error.Message}"); }
+                    }
+
+                    phase("레시피 화면을 갱신하고 있습니다.");
+                    try
+                    {
+                        if (action == "SAVE") _showLoadingScreen(EN_MENU.Recipe, "RECIPE");
+                        _refreshShellStatus();
+                        await _refreshCurrentScreen();
+                    }
+                    catch (Exception error) { issues.Add($"화면 갱신 실패 · {error.Message}"); }
+                });
+                var operation = action switch { "SAVE" => "저장", "SELECT" => "선택", _ => "이름 변경" };
+                if (validation is not null)
+                {
+                    _setStatusMessage(validation);
+                    warn($"레시피 {operation} 확인", validation);
+                    return false;
+                }
+                if (issues.Count == 0) return true;
+
+                var message = $"{recipeId}.csv 레시피 {operation} 완료\n{string.Join(Environment.NewLine, issues)}";
+                _setStatusMessage(message);
+                warn($"레시피 {operation} 완료 · 확인 필요", message);
+                return false;
             }
             catch (Exception error)
             {
@@ -868,9 +911,12 @@
             }
         }
 
-        private async Task Select()
+        private async Task Select(Func<string, string, bool>? confirm = null, Action<string, string>? warn = null, Action<string, string>? completed = null)
         {
             if (IsRecipeOperationInProgress) return;
+            confirm ??= (title, message) => CRecipeConfirmDialog.ShowConfirmation(title, message);
+            warn ??= (title, message) => CRecipeConfirmDialog.ShowWarning(title, message);
+            completed ??= (title, message) => CRecipeConfirmDialog.ShowCompletion(title, message);
             var recipeId = GetRecipeIdFromParameter(SelectedRecipeFile);
             if (string.IsNullOrWhiteSpace(recipeId))
             {
@@ -884,7 +930,7 @@
                 return;
             }
 
-            if (!CRecipeConfirmDialog.ShowConfirmation("레시피 선택", $"{recipeId}.csv 레시피를 SELECT 하시겠습니까?"))
+            if (!confirm("레시피 선택", $"{recipeId}.csv 레시피를 SELECT 하시겠습니까?"))
             {
                 return;
             }
@@ -895,14 +941,11 @@
                 phase("선택한 레시피를 적용하고 있습니다.");
                 await Task.Run(() => _settingManager.SetValue(EN_SETTING_TAB.Option, SelectRecipeSettingKey, recipeId));
                 _selectRecipeIdSetter(recipeId);
-                await _recipeManager.RecordSelection(previousRecipeId, recipeId);
-                phase("레시피 화면을 갱신하고 있습니다.");
-                _refreshShellStatus();
-                await _refreshCurrentScreen();
-            }, (title, message) => CRecipeConfirmDialog.ShowWarning(title, message));
+                return null;
+            }, warn, () => _recipeManager.RecordSelection(previousRecipeId, recipeId));
             if (!selected) return;
             _setStatusMessage($"Recipe {recipeId}.csv selected.");
-            CRecipeConfirmDialog.ShowCompletion("레시피 선택 완료", $"{recipeId}.csv 레시피를 SELECT 하였습니다.");
+            completed("레시피 선택 완료", $"{recipeId}.csv 레시피를 SELECT 하였습니다.");
         }
 
         private async Task SelectCategory(object? parameter)
@@ -1182,28 +1225,18 @@
             if (!confirm("레시피 저장", $"{recipeId}.csv 레시피를 저장하시겠습니까?"))
                 return;
 
-            var validationMessage = "";
             var saved = await RunRecipeOperation("SAVE", recipeId, async phase =>
             {
                 phase("레시피 설정과 0선 방어 조건을 확인하고 있습니다.");
-                validationMessage = await Task.Run(() => ValidateRecipeWithZeroDefence(recipeParameters));
-                if (!string.IsNullOrWhiteSpace(validationMessage)) return;
+                var validationMessage = await Task.Run(() => ValidateRecipeWithZeroDefence(recipeParameters));
+                if (!string.IsNullOrWhiteSpace(validationMessage)) return validationMessage;
 
                 phase("레시피 파일을 저장하고 있습니다.");
                 var recipeName = GetEditedRecipeName(recipeParameters, recipeId);
                 await _recipeManager.SaveRecipe(new ST_RECIPE_DEFINITION(recipeId, recipeName, recipeParameters, []));
-                phase("저장한 레시피로 화면을 갱신하고 있습니다.");
-                _showLoadingScreen(EN_MENU.Recipe, "RECIPE");
-                _refreshShellStatus();
-                await _refreshCurrentScreen();
+                return null;
             }, warn);
             if (!saved) return;
-            if (!string.IsNullOrWhiteSpace(validationMessage))
-            {
-                _setStatusMessage(validationMessage);
-                warn("레시피 저장 확인", validationMessage);
-                return;
-            }
 
             _setStatusMessage($"Recipe {recipeId}.csv saved and CSV verified.");
             completed("레시피 저장 완료", $"{recipeId}.csv 레시피를 저장하였습니다.");
@@ -1215,6 +1248,7 @@
             Action<string, string>? warn = null
         )
         {
+            if (IsRecipeOperationInProgress) return;
             requestName ??= (title, message, initial, validate) => ShowRecipeNameDialog(title, message, initial, validate);
             confirmFolder ??= CRecipeConfirmDialog.ShowRecipeFolderRename;
             warn ??= (title, message) => CRecipeConfirmDialog.ShowWarning(title, message);
@@ -1265,15 +1299,11 @@
                 return;
             }
 
-            bool IsIsEdited(global::Drilling.UI.Menu.Menus.ST_RECIPE_PARAMETER_EDITOR_ITEM item)
-            {
-                return item.IsEdited;
-            }
-
+            var saveDraft = AllManagedItems.Any(item => item.IsEdited);
+            var selectedFolders = new List<string>();
             try
             {
                 var folders = await _recipeManager.ListCompanionFolders(oldRecipeId, newRecipeId);
-                var selectedFolders = new List<string>();
                 foreach (var folder in folders)
                 {
                     var choice = confirmFolder("레시피 부가 폴더 이름 변경", $"{oldRecipeId} 레시피에 연결된 {folder.SourceName} 폴더도\n{folder.TargetName} 이름으로 함께 변경하시겠습니까?\n\n폴더 유지: 기존 이름으로 남기고 레시피만 변경합니다.\n취소: 레시피와 모든 폴더의 이름 변경을 취소합니다.");
@@ -1286,10 +1316,6 @@
                     if (choice.Value)
                         selectedFolders.Add(folder.SourceName);
                 }
-
-                if (AllManagedItems.Any(IsIsEdited))
-                    await _recipeManager.SaveRecipe(new ST_RECIPE_DEFINITION(oldRecipeId, oldRecipeId, recipeParameters, []));
-                await _recipeManager.RenameRecipe(oldRecipeId, newRecipeId, selectedFolders);
             }
             catch (Exception error)
             {
@@ -1298,15 +1324,24 @@
                 return;
             }
 
-            _selectRecipeIdSetter(newRecipeId);
-            _viewRecipeIdSetter(newRecipeId);
-            _settingManager.SetValue(EN_SETTING_TAB.Option, SelectRecipeSettingKey, newRecipeId);
-            _selectedCategorySetter("ALL");
-            _selectedGroup = "ALL";
-            NotifyCommands();
-            _setStatusMessage($"Recipe {oldRecipeId}.csv renamed to {newRecipeId}.csv and CSV verified.");
-            _refreshShellStatus();
-            await _refreshCurrentScreen();
+            var renamed = await RunRecipeOperation("MODIFY", newRecipeId, async phase =>
+            {
+                phase("레시피 이름을 변경하고 있습니다.");
+                if (!oldRecipeId.Equals(NormalizeRecipeIdInput(_selectRecipeIdProvider()), StringComparison.OrdinalIgnoreCase) ||
+                    !oldRecipeId.Equals(NormalizeRecipeIdInput(_viewRecipeIdProvider()), StringComparison.OrdinalIgnoreCase))
+                    return "선택하거나 조회 중인 레시피가 바뀌었습니다. 이름 변경을 다시 시도해 주세요.";
+                if (saveDraft)
+                    await _recipeManager.SaveRecipe(new ST_RECIPE_DEFINITION(oldRecipeId, oldRecipeId, recipeParameters, []));
+                await _recipeManager.RenameRecipe(oldRecipeId, newRecipeId, selectedFolders);
+                _selectRecipeIdSetter(newRecipeId);
+                _viewRecipeIdSetter(newRecipeId);
+                await Task.Run(() => _settingManager.SetValue(EN_SETTING_TAB.Option, SelectRecipeSettingKey, newRecipeId));
+                _selectedCategorySetter("ALL");
+                _selectedGroup = "ALL";
+                return null;
+            }, warn, publishDistortion: saveDraft);
+            if (renamed)
+                _setStatusMessage($"Recipe {oldRecipeId}.csv renamed to {newRecipeId}.csv and CSV verified.");
         }
 
         private async Task Create(

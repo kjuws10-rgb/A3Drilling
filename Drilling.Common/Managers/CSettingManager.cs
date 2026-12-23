@@ -167,10 +167,10 @@ namespace Drilling.Common.Managers
             return recipe is null ? null : CAlignKeyGeometry.ReadStagePositions(recipe, GetAlignKeyMargins());
         }
 
-        private async Task<double[]> SelectedDistortionPositions(CancellationToken token)
+        private async Task<double[]> SelectedDistortionPositions(string id, CancellationToken token)
         {
-            var id = _selectedRecipeId?.Invoke();
-            if (string.IsNullOrWhiteSpace(id) || _distortionRecipes is null)
+            if (string.IsNullOrWhiteSpace(id) || _distortionRecipes is null ||
+                !id.Equals(_selectedRecipeId?.Invoke(), StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Distortion 대상 레시피를 선택하세요.");
             var recipe = await _distortionRecipes.LoadDistortionInputs(id, token).ConfigureAwait(false)
                 ?? throw new InvalidOperationException($"Distortion 레시피를 찾을 수 없습니다. {id}");
@@ -189,66 +189,52 @@ namespace Drilling.Common.Managers
                 throw new InvalidOperationException("선택 레시피 또는 DK 좌표가 변경되었습니다. 레시피를 다시 불러오세요.");
         }
 
-        // The Setting screen saves the entire tab, including edits from other groups.
-        public bool NeedsDistortionTransfer(EN_SETTING_TAB section, string group, IReadOnlyList<ST_SYSTEM_PARAMETER> edits)
+        public event Action? DistortionSelectionChanged;
+
+        // Main and Correction edit the same measurement mask. Only recipe operations and
+        // the AUTO preparation step publish the conditions to the Stage PC.
+        public void SetDistortionIndex(int index, bool selected)
         {
-            if (section != EN_SETTING_TAB.Option) return false;
-            var previous = LoadSection(section);
-            var flags = CDistortionIndex.MeasurementOrder.Select(CDistortionIndex.UseKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            return edits.Any(edit => edit.Use &&
-                ((flags.Contains(edit.Key) && group.Equals("RUNOPTION", StringComparison.OrdinalIgnoreCase)) ||
-                 ((flags.Contains(edit.Key) || edit.Key.Equals(CAlignKeyMarginSettings.MarginYKey, StringComparison.OrdinalIgnoreCase)) &&
-                  previous.FirstOrDefault(p => p.Key.Equals(edit.Key, StringComparison.OrdinalIgnoreCase))?.Value != edit.Value)));
+            using (CAlignWapageService.Enter())
+                SetValue(EN_SETTING_TAB.Option, CDistortionIndex.UseKey(index), selected ? "1" : "0");
+            DistortionSelectionChanged?.Invoke();
         }
 
-        public Task<string?> SaveWapageOptions(IReadOnlyList<ST_SYSTEM_PARAMETER> edits) =>
-            SaveAlignOptions(EN_SETTING_TAB.Option, edits, publishWapage: true, publishDistortion: false);
+        public async Task<string?> PublishRecipeDistortionAsync(string recipeId)
+        {
+            try
+            {
+                using var guard = CAlignWapageService.Enter();
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var groups = CRunOptionSettings.Read(this).DistortionGroups;
+                var positions = await SelectedDistortionPositions(recipeId, timeout.Token).ConfigureAwait(false);
+                await new CAlignWapageService(interfaceManager).PublishDistortion(groups, positions, timeout.Token).ConfigureAwait(false);
+                CheckDistortionSelection(recipeId, positions);
+                return null;
+            }
+            catch (Exception ex) { return ex.Message; }
+        }
 
-        public async Task<string?> SaveAlignOptions(EN_SETTING_TAB section, IReadOnlyList<ST_SYSTEM_PARAMETER> edits,
-            bool publishWapage, bool publishDistortion)
+        public async Task<string?> SaveWapageOptions(IReadOnlyList<ST_SYSTEM_PARAMETER> edits)
         {
             using var guard = CAlignWapageService.Enter();
-            SaveSection(section, edits);
-            return await PublishStoredAlign(publishWapage, publishDistortion).ConfigureAwait(false);
-        }
-
-        // A retry uses the saved group mask. It must not toggle the selected DK a second time.
-        public async Task<string?> RetryDistortion()
-        {
-            using var guard = CAlignWapageService.Enter();
-            return await PublishStoredAlign(publishWapage: false, publishDistortion: true).ConfigureAwait(false);
-        }
-
-        private async Task<string?> PublishStoredAlign(bool publishWapage, bool publishDistortion)
-        {
+            SaveSection(EN_SETTING_TAB.Option, edits);
             var io = new CAlignWapageService(interfaceManager);
-            var warnings = new List<string>();
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            if (publishDistortion)
+            try
             {
-                try
-                {
-                    var groups = CRunOptionSettings.Read(this).DistortionGroups;
-                    var positions = await SelectedDistortionPositions(timeout.Token).ConfigureAwait(false);
-                    await io.PublishDistortion(groups, positions, timeout.Token).ConfigureAwait(false);
-                }
-                catch (Exception ex) { warnings.Add($"Distortion · {ex.Message}"); }
+                var options = LoadSection(EN_SETTING_TAB.Option);
+                var selection = ST_WAPAGE_SELECTION.Read(options);
+                if (selection.Used)
+                    await io.SetRange(selection, CAlignWapageService.ReadRanges(options, selection), timeout.Token).ConfigureAwait(false);
+                else
+                    await io.Publish(selection, timeout.Token).ConfigureAwait(false);
+                return null;
             }
-            if (publishWapage)
+            catch (Exception ex)
             {
-                try
-                {
-                    var options = LoadSection(EN_SETTING_TAB.Option);
-                    var selection = ST_WAPAGE_SELECTION.Read(options);
-                    if (selection.Used)
-                        await io.SetRange(selection, CAlignWapageService.ReadRanges(options, selection), timeout.Token).ConfigureAwait(false);
-                    else
-                        await io.Publish(selection, timeout.Token).ConfigureAwait(false);
-                }
-                catch (Exception ex) { warnings.Add($"Wapage · {ex.Message}"); }
+                return $"설정은 저장됐지만 MELSEC 반영을 확인하지 못했습니다. 연결 상태를 확인하고 다시 전송하세요.\nWapage · {ex.Message}";
             }
-            return warnings.Count == 0 ? null :
-                "설정은 저장됐지만 MELSEC 반영을 확인하지 못했습니다. 연결 상태를 확인하고 다시 전송하세요.\n" + string.Join("\n", warnings);
         }
 
         public void SaveSection(EN_SETTING_TAB section, IReadOnlyList<ST_SYSTEM_PARAMETER> parameters, CancellationToken cancellationToken = default)

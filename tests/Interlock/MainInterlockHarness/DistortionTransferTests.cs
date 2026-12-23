@@ -84,6 +84,8 @@ internal static class DistortionTransferTests
         Console.WriteLine("PASS Distortion rejects mismatched W80CA feedback and isolates non-Distortion outputs");
         guard.Dispose();
         await VerifySettings(configRoot, manager, api);
+        await RecipeDistortionWorkflowTests.Run(configRoot, manager, api);
+        await AlignVisionBaseTests.Run(configRoot);
     }
 
     private static void VerifyResults(IReadOnlyList<ST_MELSEC_MAP_DATA> map)
@@ -305,7 +307,7 @@ internal static class DistortionTransferTests
             settings.BindDistortionRecipe(recipes, () => selectedId);
             var panel = new CMainRunOptionPanel(settings: settings);
             Require(panel.DistortionGroupChoices.Select(p => p.Position).SequenceEqual(["939 mm","739 mm","539 mm"]), "Main calculated target");
-            var correction = new CMainDistortionResultsPanel().Preview;
+            var correction = new CAlignDistortionPanel(_ => Task.CompletedTask, settings);
             correction.Update(recipe, settings.CachedDistortionPositions(), settings.GetAlignKeyMargins());
             Require(correction.DistortionPairs.Select(p => p.StageYText).SequenceEqual(
                 ["POS3    Y   530.000(939.000) mm", "POS2    Y   730.000(739.000) mm", "POS1    Y   930.000(539.000) mm"]),
@@ -318,83 +320,94 @@ internal static class DistortionTransferTests
             {
                 api.Reset();
                 panel.ToggleDistortionGroupCommand.Execute(2);
-                Require(SavedMask() == before && api.Raw.All(word => word == int.MinValue), "busy editor changed settings");
+                var busy = correction.DkSelections.Single(group => group.Index == 1);
+                bool wasSelected = busy.IsSelected;
+                busy.IsSelected = !wasSelected;
+                Require(busy.IsSelected == wasSelected && SavedMask() == before && api.WriteCount == 0,
+                    "busy editor changed settings");
+                Require(await settings.PublishRecipeDistortionAsync(id) is not null && api.WriteCount == 0, "busy publish");
             }
 
-            // Wait for the real command to finish reloading the CSV and updating its retry state.
-            async Task Invoke(int index, bool retry = false)
+            int wanted = before;
+            void CheckSelection()
             {
-                var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                void OnChange(object? sender, EventArgs args)
-                {
-                    if (panel.ToggleDistortionGroupCommand.CanExecute(index)) done.TrySetResult();
-                }
-                panel.ToggleDistortionGroupCommand.CanExecuteChanged += OnChange;
-                try
-                {
-                    if (retry) panel.RetryDistortionCommand.Execute(null);
-                    else panel.ToggleDistortionGroupCommand.Execute(index);
-                    await done.Task.WaitAsync(TimeSpan.FromSeconds(12));
-                }
-                finally { panel.ToggleDistortionGroupCommand.CanExecuteChanged -= OnChange; }
-            }
-
-            api.Corrupt = true;
-            api.Corrupted = false;
-            await Invoke(2);
-            var wanted = before ^ 2;
-            Require(api.Corrupted && SavedMask() == wanted && panel.RetryDistortionCommand.CanExecute(null), "save/readback warning");
-            api.Corrupt = false;
-            api.Reset();
-            await Invoke(2, retry: true);
-            Require(SavedMask() == wanted && !panel.RetryDistortionCommand.CanExecute(null) &&
-                api.ReadAfterWrite.All(ok => ok) && api.Raw[2] == ((wanted >> 1) & 1) * 10000, "retry toggled group or lost Y");
-            Console.WriteLine("PASS Main Index 2 blocked while busy, saved on feedback failure, retry without second toggle");
-
-            // Visit all eight masks by changing one button at a time, starting at the actual stored mask.
-            foreach (var index in new[] { 3, 2, 3, 1, 3, 2, 3, 1 })
-            {
-                api.Reset();
-                await Invoke(index);
-                wanted ^= index switch { 3 => 1, 2 => 2, _ => 4 };
                 var selected = Selected(wanted);
                 Require(SavedMask() == wanted && panel.CaptureDistortionGroups().SequenceEqual(selected) &&
                     panel.DistortionGroupChoices.Where(p => p.IsSelected).Select(p => p.Index).SequenceEqual(selected) &&
-                    api.Raw[0] == selected.Length * 10000 && api.Raw.Skip(4).SequenceEqual([5390000,7390000,9390000]) && api.ReadAfterWrite.All(ok => ok), $"Main mask {wanted}");
-                for (int slot = 0; slot < 3; slot++)
-                    Require(api.Raw[3 - slot] == ((wanted >> slot) & 1) * 10000, $"Main index {GateToRear[slot]}");
+                    correction.DkSelections.Where(g => g.IsSelected).Select(g => g.Index).SequenceEqual(selected) &&
+                    api.WriteCount == 0 && api.ForeignWrites == 0, $"shared mask {wanted} or unsolicited write");
             }
-            Console.WriteLine("PASS Main Gate→Rear 3/2/1 selections, all 8 masks, CSV, AUTO and PLC feedback");
+
+            // Walk every possible mask from each screen. No screen toggle is a PLC command.
+            foreach (bool fromMain in new[] { true, false })
+            foreach (var index in new[] { 3, 2, 3, 1, 3, 2, 3, 1 })
+            {
+                api.Reset();
+                CheckSelection();
+                if (fromMain)
+                    panel.ToggleDistortionGroupCommand.Execute(index);
+                else
+                {
+                    var group = correction.DkSelections.Single(g => g.Index == index);
+                    group.IsSelected = !group.IsSelected;
+                }
+                wanted ^= index switch { 3 => 1, 2 => 2, _ => 4 };
+                CheckSelection();
+                var result = await settings.PublishRecipeDistortionAsync(id);
+                Require(result is null && api.WriteCount == 7 && api.Raw[0] == Selected(wanted).Length * 10000 &&
+                    api.Raw.Skip(4).SequenceEqual([5390000,7390000,9390000]) && api.ReadAfterWrite.All(ok => ok),
+                    $"recipe mask {wanted} {result}");
+                for (int slot = 0; slot < 3; slot++)
+                    Require(api.Raw[3 - slot] == ((wanted >> slot) & 1) * 10000, $"recipe index {GateToRear[slot]}");
+            }
+            Console.WriteLine("PASS Main ↔ Correction, all 8 masks both ways, CSV, no toggle writes, recipe publish and readback");
+
+            // Pass actual signed 2-word frames through the production MELSEC worker.
+            api.Reset();
+            var vision = new CAlignLastLoadService(manager);
+            var (saved, values) = await vision.SaveVisionBaseAsync(recipes, recipe, () => selectedId, EN_COMM_STATE.Online);
+            correction.Update(saved, settings.CachedDistortionPositions(), settings.GetAlignKeyMargins());
+            correction.ApplyLastLoad(id, values, DateTimeOffset.Now, CAlignBaseData.AlignParameterKeys);
+            foreach (var camera in Enumerable.Range(1, 4))
+            {
+                var key = correction.Keys.Single(k => k.Name == $"AK{camera}");
+                var x = ((camera - 1) * 4 + 1) * 0.0001;
+                var y = -((camera - 1) * 4 + 3) * 0.0001;
+                Require(key.BaseRawX == key.LastLoadRawX && key.BaseRawY == key.LastLoadRawY &&
+                    Math.Abs(key.BaseRawX!.Value - x) < 1e-10 && Math.Abs(key.BaseRawY!.Value - y) < 1e-10 &&
+                    key.BaseX == key.LastLoadX && key.BaseY == key.LastLoadY, $"POS0 AK{camera} Base=({key.BaseRawX:R},{key.BaseRawY:R}) LastLoad=({key.LastLoadRawX:R},{key.LastLoadRawY:R})");
+            }
+            CheckSelection();
+            Require(correction.Keys.Single(k => k.Name == "AK1").BaseY == "-0.0003", "lost 4th decimal in UI");
+            Console.WriteLine("PASS W10100..W1010E signed POS0 frames, production worker, Base and LastLoad precision, no write");
 
             var motor = settings.LoadSection(EN_SETTING_TAB.Motor).Single(p => p.Key == "DK2_STAGE_Y_POSITION");
-            Require(!motor.Show && !settings.NeedsDistortionTransfer(EN_SETTING_TAB.Motor, "ALIGN", [motor]),
-                "archived MOTOR input triggered transfer");
+            Require(!motor.Show, "archived MOTOR input visible");
             const EN_SETTING_TAB tab = EN_SETTING_TAB.Option;
             var margin = settings.LoadSection(tab).Single(p => p.Key == "AK_MARGIN_Y");
-            var edit = margin with { Value = "12.3456" };
-            Require(!settings.NeedsDistortionTransfer(tab, "ALIGN", [margin]) &&
-                settings.NeedsDistortionTransfer(tab, "ALIGN", [edit]), "AK margin trigger");
             api.Reset();
-            var warning = await settings.SaveAlignOptions(tab, [edit], false, true);
+            settings.SaveSection(tab, [margin with { Value = "12.3456" }]);
             panel.ReloadFromSettings();
+            CheckSelection();
+            var warning = await settings.PublishRecipeDistortionAsync(id);
             Require(warning is null && api.Raw.Skip(4).SequenceEqual([5453088,7453088,9453088]) &&
                 panel.DistortionGroupChoices.Select(p => p.Position).SequenceEqual(["945.3088 mm","745.3088 mm","545.3088 mm"]) &&
                 api.ReadAfterWrite.All(ok => ok) && SavedMask() == wanted && api.ForeignWrites == 0,
                 "margin change / Main / PLC " + warning);
             api.Reset();
             selectedId = "MissingRecipe";
-            Require(await settings.RetryDistortion() is not null && api.Raw.All(w => w == int.MinValue),
-                "missing recipe published positions");
+            Require(await settings.PublishRecipeDistortionAsync(id) is not null && api.WriteCount == 0,
+                "unselected recipe published positions");
             selectedId = id;
             var path = Path.Combine(temp.FullName, $"RECIPE/{id}.csv");
             File.WriteAllText(path, File.ReadAllText(path).Replace("DISTORTION_PAIR1_Y,930", "DISTORTION_PAIR1_Y,927"));
-            Require(await settings.RetryDistortion() is not null && api.Raw.All(w => w == int.MinValue),
+            Require(await settings.PublishRecipeDistortionAsync(id) is not null && api.Raw.All(w => w == int.MinValue),
                 "changed recipe published stale positions");
             File.WriteAllLines(path, File.ReadAllLines(path).Where(row => !row.Contains(",DISTORTION_PAIR")).ToArray());
             var incomplete = await recipes.LoadDistortionInputs(id, CancellationToken.None);
             Require(incomplete is not null && incomplete.Parameters.Where(p => p.Key.StartsWith("DISTORTION_PAIR"))
                 .All(p => string.IsNullOrWhiteSpace(p.Value)), "form default used for missing DK");
-            Require(await settings.RetryDistortion() is not null && api.Raw.All(w => w == int.MinValue), "missing distances sent");
+            Require(await settings.PublishRecipeDistortionAsync(id) is not null && api.Raw.All(w => w == int.MinValue), "missing distances sent");
             Console.WriteLine("PASS absolute Y(travel Y), margin update, stored mask, missing or changed recipe blocks transmission");
         }
         finally { temp.Delete(true); }
@@ -421,15 +434,17 @@ internal static class DistortionTransferTests
         if (!condition) throw new InvalidOperationException("Distortion: " + message);
     }
 
-    private sealed class MemoryApi : CMelsecNetApi
+    internal sealed class MemoryApi : CMelsecNetApi
     {
         public readonly int[] Raw = new int[Ids.Length];
         public readonly bool[] ReadAfterWrite = new bool[Ids.Length];
         public bool Corrupt, Corrupted;
-        public int ForeignWrites;
+        public int ForeignWrites, WriteCount;
 
         public void Reset()
         {
+            Corrupt = Corrupted = false;
+            WriteCount = 0;
             Array.Fill(Raw, int.MinValue);
             Array.Clear(ReadAfterWrite);
         }
@@ -445,6 +460,7 @@ internal static class DistortionTransferTests
                 throw new InvalidOperationException($"Unexpected write at W{deviceNo:X}, {size} bytes");
             }
             int index = (deviceNo - First) / 2;
+            WriteCount++;
             Raw[index] = (ushort)data[0] | (data[1] << 16);
             ReadAfterWrite[index] = false;
             return 0;

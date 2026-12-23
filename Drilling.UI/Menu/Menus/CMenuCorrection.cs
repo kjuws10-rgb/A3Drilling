@@ -172,7 +172,7 @@ namespace Drilling.UI.Menu.Menus
             if (defaultManager is not null && defaultScriptFile is not null)
                 DefaultOffset.ExecuteAction = ExecuteDefaultAction;
             DefaultOffset.SourceInvalidated += () => { if (_defaultOwnSave) return; _defaultCancellation?.Cancel(); if (_defaultCancellation is null) _defaultRun = null; };
-            AlignDistortion = new CAlignDistortionPanel(ExecuteAlignBaseAction);
+            AlignDistortion = new CAlignDistortionPanel(ExecuteAlignBaseAction, _settingManager, _statusReporter);
             Simple = new CSimpleCorrectionPanel(action => ExecuteSimpleOffsetAction(action));
             Rough = new CSimpleCorrectionPanel(action => ExecuteRoughAction(action), isRough: true);
             // Share only immutable projected shot rows. Drafts, selections and inspection state stay local.
@@ -2849,17 +2849,25 @@ namespace Drilling.UI.Menu.Menus
                             CRecipeConfirmDialog.ShowCompletion("Base 저장 완료", $"{recipe.Name} 레시피에 Base 값을 저장했습니다.");
                         break;
                     case "LOAD_TO_BASE":
-                        var loaded = CAlignBaseData.ReadLastLoads(AlignDistortion);
-                        CAlignBaseData.Apply(recipe, loaded);
-                        if (!CRecipeConfirmDialog.ShowConfirmation(
-                            "Load to Base", 
-                            $"현재 레시피: {recipe.Name}\n\nAK 및 선택한 DK {AlignDistortion.LoadKeyNames.Count}개 키의 Base X/Y를 화면의 LastLoad 값으로 덮어쓰시겠습니까?\n선택하지 않은 DK의 Base는 유지됩니다.\n레시피에 즉시 저장되며 되돌릴 수 없습니다.", 
-                            "적용", 
-                            useDangerStyle: true
-                        ))
+                        var mode = _alignLastLoad.GetMode(CAlignBaseData.AlignParameterKeys);
+                        if (mode == EN_COMM_STATE.Offline)
+                            throw new InvalidOperationException("MELSEC 연결을 확인하세요. 기존 Base를 유지합니다.");
+                        var source = mode == EN_COMM_STATE.Simulation ? "시뮬레이션 메모리" : "Vision 수신 영역";
+                        if (!CRecipeConfirmDialog.ShowConfirmation("Load to Base",
+                            $"{recipe.Name} · {source} W10100~W1010E\n\nAK1~4의 X/Y를 새로 읽어 Base에 저장할까요?\nDK1~6의 Base는 유지됩니다.",
+                            "적용", useDangerStyle: true))
                             return;
-                        await SaveAlignBaseValues(recipe.Id, loaded);
-                        CRecipeConfirmDialog.ShowCompletion("Load to Base 완료", "LastLoad X/Y 값을 Base에 반영하고 레시피에 저장했습니다.");
+
+                        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+                        {
+                            var (saved, values) = await _alignLastLoad.SaveVisionBaseAsync(_recipeManager, recipe,
+                                () => NormalizeRecipeId(_selectedRecipeIdProvider()), mode, timeout.Token);
+                            UpdateAlignPreview(saved);
+                            AlignDistortion.ApplyLastLoad(saved.Id, values, DateTimeOffset.Now,
+                                CAlignBaseData.AlignParameterKeys, mode == EN_COMM_STATE.Simulation);
+                        }
+                        _statusReporter($"{recipe.Name} · {source} AK1~4 Base 저장 완료");
+                        CRecipeConfirmDialog.ShowCompletion("Load to Base 완료", $"{source}에서 AK1~4 X/Y를 읽어 저장했습니다. DK Base는 유지했습니다.");
                         break;
                 }
             }
@@ -4553,34 +4561,22 @@ namespace Drilling.UI.Menu.Menus
         public static IReadOnlyList<string> ParameterKeys { get; } = KeyNames.SelectMany(name => new[] { $"ALIGNBASE_{name}_X", $"ALIGNBASE_{name}_Y" }).ToArray();
 
         public static IReadOnlyDictionary<string, string> ZeroValues() => ParameterKeys.ToDictionary(key => key, _ => "0.0", StringComparer.OrdinalIgnoreCase);
-        public static IReadOnlyDictionary<string, string> ReadLastLoads(CAlignDistortionPanel panel)
-        {
-            if (panel.IsSavedLastLoad)
-                throw new InvalidOperationException("저장본은 조회용입니다. Load Data로 새 값을 읽고 Base에 반영하세요.");
-            var keys = panel.Keys.ToDictionary(key => key.Name, StringComparer.OrdinalIgnoreCase);
-            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var name in KeyNames)
-            {
-                if (!keys.TryGetValue(name, out var key))
-                    throw new InvalidOperationException($"{name}의 Base 값을 확인하세요.");
-                var selected = panel.LoadKeyNames.Contains(name);
-                var x = selected ? key.LastLoadX : key.BaseSourceX;
-                var y = selected ? key.LastLoadY : key.BaseSourceY;
-                if (!IsFinite(x) || !IsFinite(y))
-                    throw new InvalidOperationException($"{name}의 {(selected ? "LastLoad" : "Base")} 값이 없습니다. 선택한 키를 Load한 뒤 실행하세요.");
-                values[$"ALIGNBASE_{name}_X"] = selected ? key.LastLoadRawX?.ToString("R", CultureInfo.InvariantCulture) ?? x.Trim() : x;
-                values[$"ALIGNBASE_{name}_Y"] = selected ? key.LastLoadRawY?.ToString("R", CultureInfo.InvariantCulture) ?? y.Trim() : y;
-            }
+        public static IReadOnlyList<string> AlignParameterKeys { get; } =
+            ParameterKeys.Where(key => key.StartsWith("ALIGNBASE_AK", StringComparison.Ordinal)).ToArray();
 
-            return values;
-        }
+        public static ST_RECIPE_DEFINITION Apply(ST_RECIPE_DEFINITION recipe, IReadOnlyDictionary<string, string> values) =>
+            ApplyFields(recipe, values, ParameterKeys);
 
-        public static ST_RECIPE_DEFINITION Apply(ST_RECIPE_DEFINITION recipe, IReadOnlyDictionary<string, string> values)
+        public static void ValidateAlignKeys(ST_RECIPE_DEFINITION recipe, IReadOnlyDictionary<string, string> values) =>
+            ApplyFields(recipe, values, AlignParameterKeys);
+
+        private static ST_RECIPE_DEFINITION ApplyFields(ST_RECIPE_DEFINITION recipe,
+            IReadOnlyDictionary<string, string> values, IReadOnlyList<string> fields)
         {
-            if (values.Count != ParameterKeys.Count || ParameterKeys.Any(key => !values.ContainsKey(key)))
-                throw new InvalidOperationException("AK1~AK4, DK1~DK6의 Base X/Y 20개 값이 모두 필요합니다.");
+            if (values.Count != fields.Count || fields.Any(key => !values.ContainsKey(key)))
+                throw new InvalidOperationException($"Base X/Y {fields.Count}개 값이 모두 필요합니다.");
             var parameters = recipe.Parameters.ToArray();
-            foreach (var key in ParameterKeys)
+            foreach (var key in fields)
             {
                 var indices = Enumerable.Range(0, parameters.Length).Where(i => parameters[i].Key.Equals(key, StringComparison.OrdinalIgnoreCase)).ToArray();
                 if (indices.Length != 1)
@@ -4605,8 +4601,6 @@ namespace Drilling.UI.Menu.Menus
                 Parameters = parameters
             };
         }
-
-        private static bool IsFinite(string text) => double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value);
     }
 
     public sealed class CAlignBaseEditPanel
@@ -5290,7 +5284,7 @@ namespace Drilling.UI.Menu.Menus
         }).ToArray();
         private string _layoutSummary = "Recipe not loaded";
         public string Summary => _savedFrame is { } saved
-            ? $"{(saved.IsLegacy ? "구버전 저장본" : "저장본")}{(saved.IsSimulation ? " · SIM" : "")} · {(_executeBaseAction is null ? "조회용" : "적용 전 Load Data 필요")} · {_layoutSummary}"
+            ? $"{(saved.IsLegacy ? "구버전 저장본" : "저장본")}{(saved.IsSimulation ? " · SIM" : "")} · {(_executeBaseAction is null ? "조회용" : "Offset Apply 전 Load Data 필요")} · {_layoutSummary}"
             : _layoutSummary;
         private ST_DISTORTION_MEASUREMENT_SNAPSHOT? _savedFrame;
         public string RecipeName { get; private set; } = "-";
@@ -5299,14 +5293,21 @@ namespace Drilling.UI.Menu.Menus
 
 #endregion
 #region 생성·초기화
-        public CAlignDistortionPanel(Func<string, Task>? executeBaseAction = null)
+        private readonly CSettingManager? _settings;
+        private readonly Action<string>? _reportError;
+
+        public CAlignDistortionPanel(Func<string, Task>? executeBaseAction = null,
+            CSettingManager? settings = null, Action<string>? reportError = null)
         {
             _executeBaseAction = executeBaseAction;
+            _settings = settings;
+            _reportError = reportError;
+            if (_settings is not null) _settings.DistortionSelectionChanged += SyncSelection;
             BaseActionCommand = new CButtonCommand(RunBaseAction, action => executeBaseAction is not null && !_baseActionRunning &&
                 (action?.ToString() switch
                 {
                     "REFRESH" or "LOAD" => true,
-                    "LOAD_TO_BASE" or "OFFSET_APPLY" when IsSavedLastLoad => false,
+                    "OFFSET_APPLY" when IsSavedLastLoad => false,
                     "WAPAGE_SAVE" => Wapage.CanEdit && (!Wapage.Selection.Used || Wapage.Selection.CameraMask != 0),
                     "WAPAGE_LOAD" => Wapage.CanMeasure,
                     "WAPAGE_SET_RANGE" => Wapage.CanMeasure && Wapage.CalculatedRanges is not null,
@@ -5376,7 +5377,13 @@ namespace Drilling.UI.Menu.Menus
             var expected = expectedParameterKeys ?? CAlignBaseData.ParameterKeys;
             if (expected.Count == 0 || expected.Any(key => !CAlignBaseData.ParameterKeys.Contains(key)) || expected.Distinct(StringComparer.Ordinal).Count() != expected.Count || values.Count != expected.Count || expected.Any(key => !values.TryGetValue(key, out var value) || !double.IsFinite(value)))
                 throw new InvalidOperationException("선택한 키의 LastLoad X/Y 값을 모두 정상적으로 읽어야 합니다.");
-            Keys = Keys.Select(key => key with { LastLoadX = values.TryGetValue($"ALIGNBASE_{key.Name}_X", out var x) ? x.ToString("0.000", CultureInfo.InvariantCulture) : "-", LastLoadY = values.TryGetValue($"ALIGNBASE_{key.Name}_Y", out var y) ? y.ToString("0.000", CultureInfo.InvariantCulture) : "-", LastLoadRawX = values.TryGetValue($"ALIGNBASE_{key.Name}_X", out var rawX) ? rawX : null, LastLoadRawY = values.TryGetValue($"ALIGNBASE_{key.Name}_Y", out var rawY) ? rawY : null }).ToArray();
+            Keys = Keys.Select(key => key with
+            {
+                LastLoadX = values.TryGetValue($"ALIGNBASE_{key.Name}_X", out var x) ? x.ToString("0.000#", CultureInfo.InvariantCulture) : "-",
+                LastLoadY = values.TryGetValue($"ALIGNBASE_{key.Name}_Y", out var y) ? y.ToString("0.000#", CultureInfo.InvariantCulture) : "-",
+                LastLoadRawX = values.TryGetValue($"ALIGNBASE_{key.Name}_X", out var rawX) ? rawX : null,
+                LastLoadRawY = values.TryGetValue($"ALIGNBASE_{key.Name}_Y", out var rawY) ? rawY : null
+            }).ToArray();
             _lastLoadedPositions = Keys.Where(key => key.LastLoadRawX is not null && key.LastLoadRawY is not null).ToDictionary(key => key.Name, key => (key.GlassX, key.GlassY), StringComparer.Ordinal);
             LastLoadedAt = loadedAt;
             LastLoadIsSimulation = isSimulation;
@@ -5422,7 +5429,10 @@ namespace Drilling.UI.Menu.Menus
                 saved = null;
             (Guid, DateTimeOffset)? run = saved?.LoadedAt is { } time ? (saved.RunId, time) : null;
             if (_signature == signature && _savedRun == run)
+            {
+                SyncSelection();
                 return;
+            }
 
             // Never replay the same saved frame over a later manual Load or a changed DK selection.
             var sameRecipe = RecipeId.Equals(recipe.Id, StringComparison.OrdinalIgnoreCase);
@@ -5468,8 +5478,8 @@ namespace Drilling.UI.Menu.Menus
                 key.BaseRawY = Read($"ALIGNBASE_{key.Name}_Y");
                 key.BaseSourceX = parameters.GetValueOrDefault($"ALIGNBASE_{key.Name}_X", "-");
                 key.BaseSourceY = parameters.GetValueOrDefault($"ALIGNBASE_{key.Name}_Y", "-");
-                key.BaseX = key.BaseRawX?.ToString("0.000", CultureInfo.InvariantCulture) ?? "-";
-                key.BaseY = key.BaseRawY?.ToString("0.000", CultureInfo.InvariantCulture) ?? "-";
+                key.BaseX = key.BaseRawX?.ToString("0.000#", CultureInfo.InvariantCulture) ?? "-";
+                key.BaseY = key.BaseRawY?.ToString("0.000#", CultureInfo.InvariantCulture) ?? "-";
                 if (previousLoads is not null && previousLoads.TryGetValue(key.Name, out var loaded))
                 {
                     key.LastLoadX = loaded.LastLoadX;
@@ -5508,8 +5518,10 @@ namespace Drilling.UI.Menu.Menus
             if (restore && saved?.LoadedAt is { } loadedAt)
             {
                 ApplyLastLoad(recipe.Id, saved.LastLoads, loadedAt, LoadParameterKeys, saved.IsSimulation, saved);
+                SyncSelection();
                 return;
             }
+            SyncSelection();
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
             BaseActionCommand.NotifyCanExecuteChanged();
         }
@@ -5520,7 +5532,33 @@ namespace Drilling.UI.Menu.Menus
             if (DkSelections.Count == 3)
                 return;
             DkSelections = CDistortionIndex.GateToRear.Select(index =>
-                new CAlignDistortionDkSelection(index, RefreshDkSelection, groups?.Contains(index) == true)).ToArray();
+                new CAlignDistortionDkSelection(index, RefreshDkSelection, groups?.Contains(index) == true,
+                    _settings is null ? null : TrySelect)).ToArray();
+        }
+
+        private bool TrySelect(int index, bool selected)
+        {
+            if (_baseActionRunning) return false;
+            try
+            {
+                _settings!.SetDistortionIndex(index, selected);
+                return true;
+            }
+            catch (Exception error)
+            {
+                _reportError?.Invoke($"Distortion 측정 대상 저장 불가 · {error.Message}");
+                return false;
+            }
+        }
+
+        private void SyncSelection()
+        {
+            if (_settings is null || DkSelections.Count == 0) return;
+            var groups = CRunOptionSettings.Read(_settings).DistortionGroups;
+            bool changed = false;
+            foreach (var group in DkSelections)
+                changed |= group.Sync(groups.Contains(group.Index));
+            if (changed) RefreshDkSelection();
         }
 
         private bool IsDkSelected(string name) => DkSelections.Any(group => group.IsSelected && group.KeyNames.Contains(name));
@@ -5782,7 +5820,8 @@ namespace Drilling.UI.Menu.Menus
 #endregion
     }
 
-    public sealed class CAlignDistortionDkSelection(int index, Action selectionChanged, bool isSelected = false) : INotifyPropertyChanged
+    public sealed class CAlignDistortionDkSelection(int index, Action selectionChanged, bool isSelected = false,
+        Func<int, bool, bool>? trySelect = null) : INotifyPropertyChanged
     {
         private bool _isSelected = isSelected;
         public int Index { get; } = index;
@@ -5797,10 +5836,21 @@ namespace Drilling.UI.Menu.Menus
             {
                 if (_isSelected == value)
                     return;
-                _isSelected = value;
-                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsSelected)));
-                selectionChanged();
+                if (trySelect is not null && !trySelect(Index, value))
+                {
+                    PropertyChanged?.Invoke(this, new(nameof(IsSelected)));
+                    return;
+                }
+                if (Sync(value)) selectionChanged();
             }
+        }
+
+        internal bool Sync(bool value)
+        {
+            if (_isSelected == value) return false;
+            _isSelected = value;
+            PropertyChanged?.Invoke(this, new(nameof(IsSelected)));
+            return true;
         }
     }
 
@@ -6027,14 +6077,40 @@ namespace Drilling.UI.Menu.Menus
             return values;
         }
 
-        public async Task<IReadOnlyDictionary<string, double>> ReadOnlineAsync(CancellationToken token = default, IReadOnlyCollection<string>? parameterKeys = null)
+        public Task<IReadOnlyDictionary<string, double>> ReadOnlineAsync(CancellationToken token = default, IReadOnlyCollection<string>? parameterKeys = null) =>
+            ReadMappedAsync(Targets(parameterKeys), EN_COMM_STATE.Online, false, token);
+
+        // POS0 contains the four Align keys only. Neither a historical LastLoad nor the
+        // DK measurement mask is an input to this operation.
+        public async Task<(ST_RECIPE_DEFINITION Saved, IReadOnlyDictionary<string, double> Values)> SaveVisionBaseAsync(
+            CRecipeManager recipes, ST_RECIPE_DEFINITION recipe, Func<string> selectedRecipeId,
+            EN_COMM_STATE expectedMode, CancellationToken token = default)
         {
-            var requested = Targets(parameterKeys);
+            using var guard = CAlignWapageService.Enter();
+            void CheckSelection()
+            {
+                if (string.IsNullOrWhiteSpace(recipe.Id) || !recipe.Id.Equals(selectedRecipeId(), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("현재 레시피가 변경되었습니다. Load to Base를 다시 실행하세요.");
+            }
+
+            CheckSelection();
+            var values = await ReadMappedAsync(CAlignBaseData.AlignParameterKeys, expectedMode, true, token);
+            CheckSelection();
+            var changes = values.ToDictionary(p => p.Key, p => p.Value.ToString("0.####", CultureInfo.InvariantCulture),
+                StringComparer.OrdinalIgnoreCase);
+            CAlignBaseData.ValidateAlignKeys(recipe, changes);
+            var saved = await recipes.SaveParametersIfUnchanged(recipe, changes, token);
+            return (saved, values);
+        }
+
+        private async Task<IReadOnlyDictionary<string, double>> ReadMappedAsync(IReadOnlyList<string> requested,
+            EN_COMM_STATE mode, bool alignBase, CancellationToken token)
+        {
             token.ThrowIfCancellationRequested();
-            if (GetMode(requested) != EN_COMM_STATE.Online)
+            if (mode is not (EN_COMM_STATE.Online or EN_COMM_STATE.Simulation) || GetMode(requested) != mode)
                 throw new InvalidOperationException("MELSEC 연결 상태가 변경되었습니다. Load를 다시 실행하세요.");
             var map = _map().ToDictionary(row => row.Id, StringComparer.OrdinalIgnoreCase);
-            var targets = requested.Select(key => (Key: key, Id: MapId(key))).ToArray();
+            var targets = requested.Select((key, i) => (Key: key, Id: MapId(key), Address: $"W{0x10100 + 2 * i:X}")).ToArray();
             // Validate the entire set before issuing any read, so missing addresses cannot publish a partial load.
             foreach (var target in targets)
             {
@@ -6042,6 +6118,10 @@ namespace Drilling.UI.Menu.Menus
                     throw new InvalidOperationException($"{target.Id}의 MELSEC 수신 주소가 설정되어 있지 않습니다.");
                 if (row.Access == EN_MELSEC_ACCESS.Write || row.DataType is not (EN_MELSEC_DATA_TYPE.Double or EN_MELSEC_DATA_TYPE.Float))
                     throw new InvalidOperationException($"{target.Id}의 읽기 권한과 데이터 형식(DOUBLE/FLOAT)을 확인하세요.");
+                if (alignBase && (row.DeviceNo != 0 || !row.Address.Equals(target.Address, StringComparison.OrdinalIgnoreCase) ||
+                    row.Direction != EN_MELSEC_DIRECTION.In || row.DataType != EN_MELSEC_DATA_TYPE.Double ||
+                    row.Length != 2 || row.ReadScale != 0.0001))
+                    throw new InvalidOperationException($"{target.Id}의 POS0 수신 설정을 확인하세요. {target.Address} · 2 Word · 0.0001 mm");
                 CMelsec.ValidateMapData(row);
             }
 
@@ -6054,14 +6134,16 @@ namespace Drilling.UI.Menu.Menus
                     var value = _read(target.Id, token); // Serialized by the existing shared MELSEC request worker.
                     if (!double.IsFinite(value))
                         throw new InvalidOperationException($"{target.Id}를 정상적으로 읽지 못했습니다.");
-                    values[target.Key] = value;
+                    // POS0 is a signed integer in 0.0001 mm units. Use the same decimal
+                    // precision in LastLoad and the persisted Base to avoid a false residual.
+                    values[target.Key] = alignBase ? Math.Round(value, 4, MidpointRounding.AwayFromZero) : value;
                 }
 
                 return values;
             }, token);
             token.ThrowIfCancellationRequested();
             var currentMap = _map().ToDictionary(row => row.Id, StringComparer.OrdinalIgnoreCase);
-            if (GetMode(requested) != EN_COMM_STATE.Online || targets.Any(target => !currentMap.TryGetValue(target.Id, out var current) || current != map[target.Id]))
+            if (GetMode(requested) != mode || targets.Any(target => !currentMap.TryGetValue(target.Id, out var current) || current != map[target.Id]))
                 throw new InvalidOperationException("MELSEC 연결 또는 맵이 변경되었습니다. Load를 다시 실행하세요.");
             return result;
         }

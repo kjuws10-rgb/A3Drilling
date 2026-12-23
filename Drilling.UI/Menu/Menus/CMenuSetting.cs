@@ -2,6 +2,7 @@
 using System.IO;
 using System.ComponentModel;
 using Drilling.Common.Managers;
+using Drilling.Common.Correction;
 using Drilling.Common.Interface;
 using Drilling.Common.Motion;
 using Drilling.Common.Alarm;
@@ -454,7 +455,6 @@ public sealed class CMenuSetting : CMenuBase
         var parameters = AllParameterRows.Select(BuildSystem).ToArray();
         string? transferWarning = null;
         var publishWapage = false;
-        var publishDistortion = false;
         try
         {
             // All groups in the active tab are saved together, even when the operator changed tabs within COMMON.
@@ -467,11 +467,13 @@ public sealed class CMenuSetting : CMenuBase
                         edit.Key.Equals(ST_WAPAGE_SELECTION.UseKey, StringComparison.OrdinalIgnoreCase)) &&
                         saved.FirstOrDefault(p => p.Key.Equals(edit.Key, StringComparison.OrdinalIgnoreCase))?.Value != edit.Value);
             }
-            publishDistortion = _settingManager.NeedsDistortionTransfer(section, SelectedGroup, parameters);
-            if (publishWapage || publishDistortion)
-                transferWarning = await _settingManager.SaveAlignOptions(section, parameters, publishWapage, publishDistortion);
+            if (publishWapage)
+                transferWarning = await _settingManager.SaveWapageOptions(parameters);
             else
+            {
+                using var guard = section == EN_SETTING_TAB.Option ? CAlignWapageService.Enter() : null;
                 _settingManager.SaveSection(section, parameters);
+            }
         }
         catch (InvalidOperationException exception)
         {
@@ -504,13 +506,7 @@ public sealed class CMenuSetting : CMenuBase
             CRecipeConfirmDialog.ShowWarning("MELSEC 전송 확인", transferWarning);
             return;
         }
-        var verified = (publishDistortion, publishWapage) switch
-        {
-            (true, true) => "Distortion 및 Wapage",
-            (true, false) => "Distortion",
-            (false, true) => "Wapage",
-            _ => ""
-        };
+        var verified = publishWapage ? "Wapage" : "";
         CRecipeConfirmDialog.ShowCompletion("설정 저장 완료", verified.Length > 0
             ? $"설정을 저장하고 {verified} 전송값을 확인했습니다." : $"{SelectedTab} 설정을 저장하였습니다.");
     }

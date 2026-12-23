@@ -299,7 +299,7 @@ internal static class DistortionSaveTests
                     Require(panel.DkSelections.Select(d => d.Index).SequenceEqual(new[] { 3, 2, 1 }) &&
                         panel.DkSelections.Where(d => d.IsSelected).Select(d => d.Index).SequenceEqual(groups), "Correction restored index");
                     Require(panel.IsSavedLastLoad && !panel.BaseActionCommand.CanExecute("OFFSET_APPLY") &&
-                        !panel.BaseActionCommand.CanExecute("LOAD_TO_BASE"), "saved readings treated as live data");
+                        panel.BaseActionCommand.CanExecute("LOAD_TO_BASE"), "saved frame must block Apply but allow fresh AK reads");
                     var freshTime = frame.LoadedAt!.Value.AddMinutes(1);
                     panel.ApplyLastLoad(Id, frame.LastLoads, freshTime, panel.LoadParameterKeys);
                     Update(savedRecipe);

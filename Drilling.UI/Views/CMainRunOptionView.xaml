@@ -44,12 +44,7 @@
                 BorderThickness="1" BorderBrush="{DynamicResource PanelBorderBrush}" Background="{DynamicResource PanelBackgroundBrush}" CornerRadius="4">
             <StackPanel>
                 <DockPanel Margin="0,0,0,8">
-                    <Button DockPanel.Dock="Right" Content="{Binding DistortionTransferText}"
-                            Visibility="{Binding DistortionTransferVisibility}" ToolTip="{Binding DistortionTransferHint}"
-                            menu:CButtonCommandBehavior.Command="{Binding RetryDistortionCommand}"
-                            Style="{StaticResource RunChoiceButton}" Height="23" Width="54" Margin="4,0,0,0"
-                            FontSize="12" Background="{DynamicResource ButtonPrimaryBrush}" Foreground="White"/>
-                    <TextBlock Text="Distortion Index" ToolTip="기판 배치   Gate → Rear   3 → 2 → 1&#x0a;기판 이동   Gate → Rear   POS1 → POS2 → POS3" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                    <TextBlock Text="Distortion Index" ToolTip="측정 대상 선택 · Correction과 공유&#x0a;기판 배치   Gate → Rear   3 → 2 → 1&#x0a;기판 이동   Gate → Rear   POS1 → POS2 → POS3" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
                                Foreground="{DynamicResource TextPrimaryBrush}"/>
                 </DockPanel>
                 <ItemsControl x:Name="DistortionGroupChoices" ItemsSource="{Binding DistortionGroupChoices}">
