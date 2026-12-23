@@ -5281,6 +5281,7 @@ namespace Drilling.UI.Menu.Menus
         private IReadOnlyDictionary<string, (double X, double Y)> _lastLoadedPositions = new Dictionary<string, (double, double)>();
         private bool _baseActionRunning;
         private readonly Func<string, Task>? _executeBaseAction;
+        public bool CanEditDistortionIndex => !_baseActionRunning && _settings?.IsDistortionSelectionBusy != true;
         public IReadOnlyList<CAlignDistortionDkSelection> DkSelections { get; private set; } = [];
         public CAlignWapagePanel Wapage { get; } = new();
 
@@ -5318,6 +5319,7 @@ namespace Drilling.UI.Menu.Menus
             if (_settings is not null)
             {
                 _settings.DistortionSelectionChanged += SyncSelection;
+                _settings.DistortionSelectionBusyChanged += () => PropertyChanged?.Invoke(this, new(nameof(CanEditDistortionIndex)));
                 _settings.DistortionModeChanged += InvalidateMeasurements;
             }
             BaseActionCommand = new CButtonCommand(RunBaseAction, action => executeBaseAction is not null && !_baseActionRunning &&
@@ -5342,6 +5344,7 @@ namespace Drilling.UI.Menu.Menus
             if (!BaseActionCommand.CanExecute(parameter))
                 return;
             _baseActionRunning = true;
+            PropertyChanged?.Invoke(this, new(nameof(CanEditDistortionIndex)));
             Wapage.SetBusy(true);
             try
             {
@@ -5350,6 +5353,7 @@ namespace Drilling.UI.Menu.Menus
             finally
             {
                 _baseActionRunning = false;
+                PropertyChanged?.Invoke(this, new(nameof(CanEditDistortionIndex)));
                 Wapage.SetBusy(false);
             }
         }
@@ -5550,22 +5554,24 @@ namespace Drilling.UI.Menu.Menus
                 return;
             DkSelections = CDistortionIndex.GateToRear.Select(index =>
                 new CAlignDistortionDkSelection(index, RefreshDkSelection, groups?.Contains(index) == true,
-                    _settings is null ? null : TrySelect)).ToArray();
+                    _settings is null ? null : SelectIndex)).ToArray();
         }
 
-        private bool TrySelect(int index, bool selected)
+        private async void SelectIndex(int index, bool selected)
         {
-            if (_baseActionRunning) return false;
+            if (!CanEditDistortionIndex) return;
+            string? warning;
             try
             {
-                _settings!.SetDistortionIndex(index, selected);
-                return true;
+                warning = await _settings!.SetDistortionIndexAsync(index, selected);
             }
             catch (Exception error)
             {
-                _reportError?.Invoke($"Distortion 측정 대상 저장 불가 · {error.Message}");
-                return false;
+                warning = $"Distortion 측정 대상 저장 불가 · {error.Message}";
             }
+            if (warning is null) return;
+            _reportError?.Invoke(warning);
+            CRecipeConfirmDialog.PostWarning("Distortion Index 확인", warning);
         }
 
         private void InvalidateMeasurements()
@@ -5852,7 +5858,7 @@ namespace Drilling.UI.Menu.Menus
     }
 
     public sealed class CAlignDistortionDkSelection(int index, Action selectionChanged, bool isSelected = false,
-        Func<int, bool, bool>? trySelect = null) : INotifyPropertyChanged
+        Action<int, bool>? select = null) : INotifyPropertyChanged
     {
         private bool _isSelected = isSelected;
         public int Index { get; } = index;
@@ -5867,9 +5873,11 @@ namespace Drilling.UI.Menu.Menus
             {
                 if (_isSelected == value)
                     return;
-                if (trySelect is not null && !trySelect(Index, value))
+                if (select is not null)
                 {
-                    PropertyChanged?.Invoke(this, new(nameof(IsSelected)));
+                    // Only SyncSelection commits the shared checkbox. Revert a rejected edit immediately.
+                    select(Index, value);
+                    if (_isSelected != value) PropertyChanged?.Invoke(this, new(nameof(IsSelected)));
                     return;
                 }
                 if (Sync(value)) selectionChanged();

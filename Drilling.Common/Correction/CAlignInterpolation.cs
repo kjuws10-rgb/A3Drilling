@@ -615,8 +615,6 @@
             => Commit(selection, RangeValues(RequiredPoints(selection), ranges), token);
         public Task Publish(ST_WAPAGE_SELECTION selection, CancellationToken token = default) => Commit(selection, [], token);
 
-        // Main, Setting and AUTO use the same seven PLC fields. AK is always included
-        // in the measurement, but is not a DK group. Positions are absolute Stage Y (mm) from POS0.
         private static (string Id, double Value) ModeValue(int mode)
         {
             if (mode is not (CDistortionMode.Ips or CDistortionMode.Sdc))
@@ -624,33 +622,42 @@
             return (CDistortionMode.MapId, mode);
         }
 
+        // AK is always measured and excluded from Count. Index slots are fixed even for sparse selections.
+        private static (string Id, double Value)[] DistortionSelectionValues(IReadOnlyCollection<int> groups)
+        {
+            if (groups.Any(index => index is < 1 or > 3) || groups.Distinct().Count() != groups.Count)
+                throw new InvalidOperationException("Distortion Index 1~3을 중복 없이 선택하세요.");
+
+            var values = new (string Id, double Value)[4];
+            values[0] = ("PROCESS_DISTORTION_COUNT", groups.Count);
+            foreach (var index in CDistortionIndex.MeasurementOrder)
+                values[1 + CDistortionIndex.TransferSlot(index)] = (CDistortionIndex.EnableId(index), groups.Contains(index) ? 1 : 0);
+            return values;
+        }
+
+        // Only an active recipe or AUTO preparation supplies absolute Stage Y positions from POS0.
         private (string Id, double Value)[] DistortionValues(IReadOnlyCollection<int> groups, IReadOnlyList<double> positions, int mode)
         {
-            if (groups.Any(index => index is < 1 or > 3) || groups.Distinct().Count() != groups.Count || positions.Count != 3)
-                throw new InvalidOperationException("Distortion Index 3·2·1과 Gate→Rear 순서의 Stage Y 위치 3개를 확인하세요.");
+            if (positions.Count != 3)
+                throw new InvalidOperationException("Gate→Rear 순서의 Stage Y 위치 3개를 확인하세요.");
 
             var values = new (string Id, double Value)[8];
             values[0] = ModeValue(mode);
-            values[1] = ("PROCESS_DISTORTION_COUNT", groups.Count);
+            DistortionSelectionValues(groups).CopyTo(values, 1);
             foreach (var index in CDistortionIndex.MeasurementOrder)
-            {
-                var slot = CDistortionIndex.TransferSlot(index);
-                values[2 + slot] = (CDistortionIndex.EnableId(index), groups.Contains(index) ? 1 : 0);
-                values[5 + slot] = (CDistortionIndex.PositionId(index), positions[CDistortionIndex.Slot(index)]);
-            }
+                values[5 + CDistortionIndex.TransferSlot(index)] = (CDistortionIndex.PositionId(index), positions[CDistortionIndex.Slot(index)]);
 
             ValidateDistortionOutputs(values);
             return values;
         }
 
-        // The stand-alone mode write and full block share the same address and scaling checks.
-        private void ValidateDistortionOutputs((string Id, double Value)[] values)
+        private void ValidateDistortionOutputs((string Id, double Value)[] values, int firstAddress = CDistortionMode.Address)
         {
             var map = Validate(values.Select(item => item.Id).ToArray(), true);
             for (var i = 0; i < values.Length; i++)
             {
                 var row = map[values[i].Id];
-                var expected = CDistortionMode.Address + 2 * i;
+                var expected = firstAddress + 2 * i;
                 var address = $"W{expected:X}";
                 if (row.DeviceNo != 0 || !row.Address.Equals(address, StringComparison.OrdinalIgnoreCase) ||
                     row.Length != 2 || row.ReadScale != 0.0001 || row.WriteScale != 10000)
@@ -663,6 +670,13 @@
         }
 
         // The caller owns Enter() across the settings save and the entire readback.
+        public Task PublishDistortionSelection(IReadOnlyCollection<int> groups, CancellationToken token = default)
+        {
+            var outputs = DistortionSelectionValues(groups);
+            ValidateDistortionOutputs(outputs, firstAddress: 0x80C0);
+            return Write(outputs, token, "Distortion Count / Index");
+        }
+
         public Task PublishDistortionMode(int mode, CancellationToken token = default)
         {
             var outputs = new[] { ModeValue(mode) };

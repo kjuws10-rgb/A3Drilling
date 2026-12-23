@@ -125,18 +125,20 @@ public partial class CRecipeConfirmDialog : Window
         return dialog.ShowDialog() == true;
     }
 
-    // A file warning must not block the device sequence or change a successful measurement.
-    internal static void PostPowerLogWarning(string message)
+    internal static void PostPowerLogWarning(string message) => PostWarning("파워 측정 로그 저장 실패", message);
+
+    // Post after the originating edit or device operation has returned to its caller.
+    internal static void PostWarning(string title, string message)
     {
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
         dispatcher.BeginInvoke(new Action(() =>
         {
             if (dispatcher.HasShutdownStarted || Application.Current?.MainWindow is not { IsLoaded: true } owner) return;
-            try { ShowWarning("파워 측정 로그 저장 실패", message, owner); }
+            try { ShowWarning(title, message, owner); }
             catch (InvalidOperationException error)
             {
-                // The owner may close after the background append has finished.
+                // The owner may close before the dispatcher processes the warning.
                 System.Diagnostics.Debug.WriteLine(error);
             }
         }));

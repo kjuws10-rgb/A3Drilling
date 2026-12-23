@@ -192,13 +192,40 @@ namespace Drilling.Common.Managers
         public event Action? DistortionSelectionChanged;
         public event Action? DistortionModeChanged;
 
-        // Main and Correction edit the same measurement mask. Only recipe operations and
-        // the AUTO preparation step publish the conditions to the Stage PC.
-        public void SetDistortionIndex(int index, bool selected)
+        public event Action? DistortionSelectionBusyChanged;
+        private volatile bool _distortionSelectionBusy;
+        public bool IsDistortionSelectionBusy => _distortionSelectionBusy;
+
+        // Save and notify both views synchronously. Keep AUTO and other writers out until all four values are read back.
+        public async Task<string?> SetDistortionIndexAsync(int index, bool selected)
         {
-            using (CAlignWapageService.Enter())
+            var guard = CAlignWapageService.Enter();
+            try
+            {
+                _distortionSelectionBusy = true;
+                DistortionSelectionBusyChanged?.Invoke();
                 SetValue(EN_SETTING_TAB.Option, CDistortionIndex.UseKey(index), selected ? "1" : "0");
-            DistortionSelectionChanged?.Invoke();
+                var groups = CRunOptionSettings.Read(this).DistortionGroups;
+                DistortionSelectionChanged?.Invoke();
+
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                try
+                {
+                    await new CAlignWapageService(interfaceManager).PublishDistortionSelection(groups, timeout.Token);
+                    return null;
+                }
+                catch (Exception error)
+                {
+                    return "Distortion 선택은 저장됐지만 MELSEC Count / Index 반영을 확인하지 못했습니다.\n" +
+                        $"연결과 맵을 확인한 뒤 사용 중인 레시피를 다시 저장하세요.\n{error.Message}";
+                }
+            }
+            finally
+            {
+                guard.Dispose();
+                _distortionSelectionBusy = false;
+                DistortionSelectionBusyChanged?.Invoke();
+            }
         }
 
         public async Task<string?> PublishRecipeDistortionAsync(string recipeId)

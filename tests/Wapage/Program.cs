@@ -6,7 +6,7 @@ using Drilling.Common.Managers;
 using Drilling.File.JHMI;
 using Selection = Drilling.Common.Managers.ST_WAPAGE_SELECTION;
 
-// dotnet run --project tests/Wapage [-- <Config directory with 12.20.12 defaults>]
+// dotnet run --project tests/Wapage [-- <Config directory>]
 // All writes go to the dictionary below or a newly created temporary directory.
 static void Check(bool ok, string scenario)
 {
@@ -77,7 +77,12 @@ try
     Check(points.All(p => options.Single(o => o.Key == p.ToleranceKey) is { Use: true, Show: true, Unit: "mm", Group: "ALIGN" }),
         "Eight visible ALIGN tolerances in mm");
     Check(!options.Any(p => p.Show && p.Key == CSettingManager.WapageAlignBaseToleranceKey), "Hide common tolerance");
-    Check(Selection.Read(options) == new Selection(false, 15), "Default OFF / stored CAM1-4");
+    // A site's saved ON/OFF state is independent of the factory defaults. Exercise OFF in the disposable copy.
+    var defaults = options.Where(p => ids.Contains(p.Key)).Select(p => p with { Value = p.DefaultValue }).ToArray();
+    Check(Selection.Read(defaults) == new Selection(false, 15), "Default OFF / CAM1-4");
+    Selection.Read(options).Validate();
+    manager.SaveSection(EN_SETTING_TAB.Option, defaults);
+    Check(Selection.Read(setting.Load(EN_SETTING_TAB.Option)) == new Selection(false, 15), "Reload default OFF / CAM1-4");
     Check(ids.All(id => options.Single(p => p.Key == id).Show == (id == global)), "Setting visibility");
     var saved = options.Where(p => ids.Contains(p.Key)).Select(p => p with
         { Value = p.Key == ids[2] || p.Key == ids[4] ? "OFF" : "ON" }).ToArray();

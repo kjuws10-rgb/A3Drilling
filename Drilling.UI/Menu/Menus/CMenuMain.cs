@@ -2947,6 +2947,7 @@
         public event PropertyChangedEventHandler? PropertyChanged;
         public bool ZeroLineEnabled { get; private set; }
         public bool FollowUpEnabled { get; private set; }
+        public bool CanEditDistortionIndex => _settings?.IsDistortionSelectionBusy != true;
         private int _distortionGroupMask;
         private string[] _distortionPositions = ["-", "-", "-"];
         public IReadOnlyList<CMainDistortionGroupChoice> DistortionGroupChoices => CDistortionIndex.GateToRear
@@ -3011,11 +3012,15 @@
                     return;
                 Commit(CRunOptionSettings.FollowUp, selected, () => FollowUpEnabled = selected == 1);
             });
-            if (_settings is not null) _settings.DistortionSelectionChanged += ReloadFromSettings;
-            ToggleDistortionGroupCommand = new(value =>
+            if (_settings is not null)
             {
-                if (TryNumber(value, out var index) && CDistortionIndex.GateToRear.Contains(index))
-                    ToggleDistortion(index);
+                _settings.DistortionSelectionChanged += ReloadFromSettings;
+                _settings.DistortionSelectionBusyChanged += () => PropertyChanged?.Invoke(this, new(nameof(CanEditDistortionIndex)));
+            }
+            ToggleDistortionGroupCommand = new(async value =>
+            {
+                if (CanEditDistortionIndex && TryNumber(value, out var index) && CDistortionIndex.GateToRear.Contains(index))
+                    await ToggleDistortionAsync(index);
             });
             SelectReviewLineCommand = new(value =>
             {
@@ -3071,7 +3076,7 @@
             Refresh();
         }
 
-        private void ToggleDistortion(int index)
+        private async Task ToggleDistortionAsync(int index)
         {
             if (_settings is null)
             {
@@ -3080,16 +3085,20 @@
                 return;
             }
 
+            string? warning;
             try
             {
                 var selected = CRunOptionSettings.Read(_settings).DistortionGroups.Contains(index);
-                _settings.SetDistortionIndex(index, !selected);
+                warning = await _settings.SetDistortionIndexAsync(index, !selected);
             }
             catch (Exception error)
             {
-                _reportError?.Invoke($"Distortion 측정 대상 저장 불가 · {error.Message}");
+                warning = $"Distortion 측정 대상 저장 불가 · {error.Message}";
                 ReloadFromSettings();
             }
+            if (warning is null) return;
+            _reportError?.Invoke(warning);
+            CRecipeConfirmDialog.PostWarning("Distortion Index 확인", warning);
         }
 
         private void Commit(string key, int value, Action apply)

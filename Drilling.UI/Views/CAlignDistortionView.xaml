@@ -69,9 +69,9 @@
                     <StackPanel>
                         <TextBlock Text="Action" Style="{StaticResource PanelTitle}" FontSize="18" />
                         <TextBlock Text="Distortion Index   ·   Gate → Rear" FontSize="16" FontWeight="SemiBold" Margin="0,6,0,6"
-                                   ToolTip="기판 이동   Gate → Rear   POS1 → POS2 → POS3"
+                                   ToolTip="Main과 공유 · 선택 시 MELSEC Count / Index 즉시 반영&#x0a;기판 이동   Gate → Rear   POS1 → POS2 → POS3"
                                    Foreground="{DynamicResource TextPrimaryBrush}" />
-                        <ItemsControl x:Name="DkSelectItems" ItemsSource="{Binding DkSelections}">
+                        <ItemsControl x:Name="DkSelectItems" ItemsSource="{Binding DkSelections}" IsEnabled="{Binding CanEditDistortionIndex}">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate><UniformGrid Rows="1" /></ItemsPanelTemplate>
                             </ItemsControl.ItemsPanel>

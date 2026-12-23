@@ -44,10 +44,10 @@
                 BorderThickness="1" BorderBrush="{DynamicResource PanelBorderBrush}" Background="{DynamicResource PanelBackgroundBrush}" CornerRadius="4">
             <StackPanel>
                 <DockPanel Margin="0,0,0,8">
-                    <TextBlock Text="Distortion Index" ToolTip="측정 대상 선택 · Correction과 공유&#x0a;기판 배치   Gate → Rear   3 → 2 → 1&#x0a;기판 이동   Gate → Rear   POS1 → POS2 → POS3" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                    <TextBlock Text="Distortion Index" ToolTip="Correction과 공유 · 선택 시 MELSEC Count / Index 즉시 반영&#x0a;기판 배치   Gate → Rear   3 → 2 → 1&#x0a;기판 이동   Gate → Rear   POS1 → POS2 → POS3" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
                                Foreground="{DynamicResource TextPrimaryBrush}"/>
                 </DockPanel>
-                <ItemsControl x:Name="DistortionGroupChoices" ItemsSource="{Binding DistortionGroupChoices}">
+                <ItemsControl x:Name="DistortionGroupChoices" ItemsSource="{Binding DistortionGroupChoices}" IsEnabled="{Binding CanEditDistortionIndex}">
                     <ItemsControl.ItemTemplate><DataTemplate>
                         <StackPanel Margin="0,0,0,4">
                             <Button Style="{StaticResource RunChoiceButton}" Height="30" Background="{Binding Background}" Foreground="{Binding Foreground}"
