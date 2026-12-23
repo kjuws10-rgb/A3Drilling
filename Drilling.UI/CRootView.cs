@@ -380,11 +380,13 @@ namespace Drilling.UI
                     return;
                 }
 
-                if (!_isAlarmNavigation && value is not null && IsReviewNavigationLocked(value.Menu))
+                if (!_isAlarmNavigation && value is not null && IsOperationNavigationLocked(value.Menu))
                 {
-                    StatusMessage = "Review is running. Stop the current Review before changing the menu.";
+                    var laser = _selectedMenu.Menu == EN_MENU.Monitor && LaserCommandBusy;
+                    StatusMessage = laser ? "레이저 명령 결과를 확인한 후 이동해 주세요." : "Review is running. Stop the current Review before changing the menu.";
                     OnPropertyChanged(nameof(SelectedMenu));
-                    CRecipeConfirmDialog.ShowWarning("검사 진행 중", "검사를 중지한 후 이동해 주세요.");
+                    if (laser) CRecipeConfirmDialog.ShowWarning("Laser", StatusMessage);
+                    else CRecipeConfirmDialog.ShowWarning("검사 진행 중", "검사를 중지한 후 이동해 주세요.");
                     return;
                 }
 
@@ -635,9 +637,12 @@ namespace Drilling.UI
             }
         }
 
+        private bool LaserCommandBusy => _menus.TryGetValue(EN_MENU.Monitor, out var menu)
+            && menu is CMenuMonitor { IsLaserCommandBusy: true };
+
         private bool CanStartAutoCycle()
         {
-            return !_preparingAutoTasks && !_isAutoSequenceInitializing && !_isShiftOffsetDialogOpen && !_manualShiftOffsets.IsPending && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && IsManualStartEligible();
+            return !LaserCommandBusy && !_preparingAutoTasks && !_isAutoSequenceInitializing && !_isShiftOffsetDialogOpen && !_manualShiftOffsets.IsPending && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && IsManualStartEligible();
         }
 
         private bool CanStopAutoCycle()
@@ -830,7 +835,7 @@ namespace Drilling.UI
 
         private async Task ToggleOperationMode(Func<string, string, bool>? confirm = null, Action<string, string>? warn = null)
         {
-            if (_preparingAutoTasks) return;
+            if (_preparingAutoTasks || LaserCommandBusy) return;
             var customConfirm = confirm;
             confirm ??= (title, message) => CRecipeConfirmDialog.ShowConfirmation(title, message);
             warn ??= (title, message) => CRecipeConfirmDialog.ShowWarning(title, message);
@@ -850,7 +855,7 @@ namespace Drilling.UI
             }
             else if (!confirm("MODE 변경", modeQuestion))
                 return;
-            if (_preparingAutoTasks || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready || _operationMode != previousMode)
+            if (_preparingAutoTasks || LaserCommandBusy || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready || _operationMode != previousMode)
                 return;
             try
             {
@@ -1053,7 +1058,7 @@ namespace Drilling.UI
             return _pmLockStatus.IsLocked || _autoCycleState == EN_AUTO_CYCLE_STATE.Ready || IsAutoMenu(menu);
         }
 
-        private bool IsReviewNavigationLocked(EN_MENU targetMenu)
+        private bool IsOperationNavigationLocked(EN_MENU targetMenu)
         {
             // AUTO Review must not block navigation between MAIN and ALARM.
             if (_operationMode != EN_SYSTEM_MODE.Manual || targetMenu == _selectedMenu.Menu)
@@ -1062,6 +1067,7 @@ namespace Drilling.UI
             // cancelled. Its execution gate stays held until cleanup finishes.
             return _selectedMenu.Menu switch
             {
+                EN_MENU.Monitor => LaserCommandBusy && targetMenu != EN_MENU.Alarm,
                 EN_MENU.Correction => _menus.TryGetValue(EN_MENU.Correction, out var correction)
                     && correction is CMenuCorrection { BlocksMenuNavigation: true },
                 _ => false
@@ -2959,6 +2965,13 @@ namespace Drilling.UI
             foreach (var menu in menus)
                 menu.OperationAllowed = CheckHeavyAlarmForOperation;
             reviewMenu.OperationAllowed = CheckHeavyAlarmForOperation;
+            menus.OfType<CMenuMonitor>().Single().LaserBatchBlockReason = () =>
+                _preparingAutoTasks || _isAutoSequenceInitializing || _operationMode != EN_SYSTEM_MODE.Manual
+                    ? "MANUAL 모드에서만 실행할 수 있습니다."
+                    : _pmLockStatus.IsLocked ? "PM LOCK"
+                    : _heavyRecoveryBlocked || _alarmManager.CurAlarm.Any(row => row.Severity == EN_ALARM_LEVEL.Critical)
+                        ? "HEAVY 알람"
+                        : TryGetManualOperationBlocker(out var reason) ? reason : null;
             var mainStatus = menus.OfType<CMenuMain>().Single();
             var manual = menus.OfType<CMenuManual>().Single();
             manual.OperationAllowed = operation => !_preparingAutoTasks && CheckHeavyAlarmForOperation(operation);

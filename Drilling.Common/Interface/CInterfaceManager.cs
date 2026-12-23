@@ -1053,6 +1053,18 @@
             }
         }
 
+        // Verify one command from its own reply. A partial read must not replace the full polling sample.
+        public async Task<ST_TALON_STATUS> ReadTalonCommandFeedbackAsync(int number, EN_TALON_COMMAND query,
+            CancellationToken token = default)
+        {
+            if (!CTalonLaser.ExpectsResponse(query)) throw new ArgumentOutOfRangeException(nameof(query));
+            var data = GetTalonInterfaceData(number) ?? throw new InvalidOperationException("Talon interface is not registered.");
+            if (IsInterfaceSimulation(data)) return GetTalonStatus(number);
+            var (status, result) = await ExchangeTalon(data, query, 0, CTalonLaser.Build(query, 0),
+                ST_TALON_STATUS.Empty, token, suppressLog: false).ConfigureAwait(false);
+            return result.IsSuccess ? status : status with { StatusMessage = result.Message };
+        }
+
         public ST_TALON_STATUS RefreshTalonLaserStatus(CancellationToken cancellationToken = default)
         {
             var interfaceData = GetTalonInterfaceData();

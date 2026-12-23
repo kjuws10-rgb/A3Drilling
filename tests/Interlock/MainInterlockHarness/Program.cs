@@ -7,6 +7,11 @@ static class Program
 {
     static async Task Main(string[] args)
     {
+        if (args is ["--laser-batch"])
+        {
+            await LaserBatchTests.Run();
+            return;
+        }
         if (args is ["--wapage-base", var wapageConfig])
         {
             await WapageBaseTests.Run(wapageConfig);
