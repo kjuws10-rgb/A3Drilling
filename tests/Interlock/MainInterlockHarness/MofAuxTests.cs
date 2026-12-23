@@ -43,30 +43,32 @@ internal static class MofAuxTests
                 CheckWaits(Generate(Model(automatic, commonFlip: "OFF")), true);
                 Require(on.Where(IsMove).SequenceEqual(off.Where(IsMove)), "FLIP changed the scanner path.");
 
-                // H01=1000 remains the fallback only when SCAN_ENCODER_SCALE is absent.
+                // Legacy settings may still include a shared scale. Only the head controls MOF.
                 Require(on.Contains(ScaleCommand("GX1", 1000)), "head-only scale lost");
-                var mixed = Model(automatic, scanScale: "16000");
-                Require(mixed.HeadPlans.Single().Shots.Select(s => s.EncoderWaitPosition)
-                    .SequenceEqual(new double[] { -480000, -1440000 }), $"{folder} incorrect 30/90 mm counts");
-                var common = Generate(mixed);
-                Require(common.Contains(ScaleCommand("GX1", 16000)) && !common.Contains(ScaleCommand("GX1", 1000)),
-                    $"{folder} used the head scale instead of Scan Encoder Scale");
-                CheckWaits(common, true, 16000);
-                Require(on.Where(IsMove).SequenceEqual(common.Where(IsMove)), $"{folder} encoder scale changed scanner positions");
+                var mixed = Model(automatic, legacyScale: "16000");
+                Require(mixed.HeadPlans.Single().Shots.SequenceEqual(head.Shots), $"{folder} legacy scale changed shots");
+                var legacy = Generate(mixed);
+                Require(legacy.Contains(ScaleCommand("GX1", 1000)), $"{folder} legacy scale overrode H01");
+                CheckWaits(legacy, true);
+                Require(on.Where(IsMove).SequenceEqual(legacy.Where(IsMove)), $"{folder} legacy scale changed scanner path");
                 if (automatic)
                 {
-                    Require(writer.LoadLatest(mixed, folder).MofReadyRunId > 0, "matching shared scale rejected");
+                    Require(writer.LoadLatest(positive, folder).MofReadyRunId > 0, "retiring shared key invalidated replay");
                     try
                     {
-                        writer.LoadLatest(Model(automatic, scanScale: "12000"), folder);
-                        throw new Exception("stale shared scale replayed");
+                        writer.LoadLatest(Model(automatic, headScale: "12000"), folder);
+                        throw new Exception("stale head scale replayed");
                     }
-                    catch (InvalidDataException ex) when (ex.Message.Contains("SCAN_ENCODER_SCALE") && ex.Message.Contains("DoReady")) { }
+                    catch (InvalidDataException ex) when (ex.Message.Contains("H01_ENCODER_SCALE") && ex.Message.Contains("DoReady")) { }
                 }
-                // A different shared value must also update the denominator and every wait.
-                var changed = Generate(Model(automatic, headFlip: "OFF", scanScale: "12000"));
-                Require(changed.Contains(ScaleCommand("GX1", 12000)), $"{folder} ignored edited Scan Encoder Scale");
+
+                var fallback = Generate(Model(automatic, headScale: null, legacyScale: "1000"));
+                Require(fallback.Contains(ScaleCommand("GX1", 16000)), $"{folder} missing head scale");
+                CheckWaits(fallback, true, 16000);
+                var changed = Generate(Model(automatic, headFlip: "OFF", headScale: "-12000"));
+                Require(changed.Contains(ScaleCommand("GX1", -12000)), $"{folder} lost signed H01 scale");
                 CheckWaits(changed, false, 12000);
+                Require(off.Where(IsMove).SequenceEqual(changed.Where(IsMove)), $"{folder} scale changed scanner path");
 
                 var origin = head.Shots[0] with { EncoderWaitPosition = 0, ScannerGy = 0 };
                 var zero = Generate(positive with { HeadPlans = [head with { Shots = [origin] }] });
@@ -75,7 +77,7 @@ internal static class MofAuxTests
                 Require(!sim.Any(IsAux) && sim.Count(line => line == "wait(false, 5)") == 2, "Simulator waits changed.");
             }
             Console.WriteLine("PASS MOF AUX config, AUTO/manual standard/buffered, startup/transition/shots, FLIP precedence, zero and simulator");
-            Console.WriteLine("PASS MOF scan scale overrides H01 in AUTO/manual standard/buffered, all AUX waits and unchanged scanner path");
+            Console.WriteLine("PASS MOF per-head scale, ignored legacy scale, signed factor, fallback, AUX waits and unchanged scanner path");
         }
         finally { root.Delete(recursive: true); }
     }
@@ -95,17 +97,21 @@ internal static class MofAuxTests
             Require(item.Use && item.Value == "ON" && item.DefaultValue == "ON" && saved.Contains($"OPTION,{key},ON"), key);
         }
 
-        var scanScale = options.Single(p => p.Key == "SCAN_ENCODER_SCALE" && p.Use).Value;
-        var countsPerMm = double.Parse(scanScale, CultureInfo.InvariantCulture);
-        var single = Model(scanScale: scanScale);
+        Require(!options.Any(p => p.Key == "SCAN_ENCODER_SCALE"), "Retired scale exposed in settings.");
+        var single = Model();
         var parameters = new Dictionary<string, string>(single.Parameters, StringComparer.OrdinalIgnoreCase);
         foreach (var item in options.Where(p => p.Use)) parameters[item.Key] = item.Value;
         parameters["AUTOMATION1_SIMULATOR_USE"] = "OFF";
         parameters["HEAD_COUNT"] = "8";
-        var plans = Enumerable.Range(1, 8).Select(n => single.HeadPlans.Single() with
+        var plans = Enumerable.Range(1, 8).Select(n =>
         {
-            HeadNo = n, AutomationNo = (n - 1) / 4, TaskNo = (n - 1) % 4 + 1, ScriptFileName = $"PROCESS_H{n:00}.ascript",
-            Shots = single.HeadPlans.Single().Shots.Select(shot => shot with { HeadNo = n }).ToArray()
+            var scale = options.Single(p => p.Key == $"H{n:00}_ENCODER_SCALE" && p.Use).Value;
+            var head = Model(headScale: scale).HeadPlans.Single();
+            return head with
+            {
+                HeadNo = n, AutomationNo = (n - 1) / 4, TaskNo = (n - 1) % 4 + 1, ScriptFileName = $"PROCESS_H{n:00}.ascript",
+                Shots = head.Shots.Select(shot => shot with { HeadNo = n }).ToArray()
+            };
         }).ToArray();
         var model = single with { HeadPlans = plans, Parameters = parameters };
         var files = new CAutomation1ScriptFile(Path.Combine(root.FullName, "EightHeads"));
@@ -117,8 +123,9 @@ internal static class MofAuxTests
             var lines = File.ReadAllLines(script.FilePath);
             var waits = lines.Where(IsAux).ToArray();
             var axis = parameters[$"H{script.HeadNo:00}_ENCODER_AXIS"];
+            var countsPerMm = double.Parse(parameters[$"H{script.HeadNo:00}_ENCODER_SCALE"], CultureInfo.InvariantCulture);
             Require(lines.Contains(ScaleCommand(axis, countsPerMm)), $"Scale {axis}");
-            var lastWait = (90 * countsPerMm).ToString("0.######", CultureInfo.InvariantCulture);
+            var lastWait = (90 * Math.Abs(countsPerMm)).ToString("0.######", CultureInfo.InvariantCulture);
             Require(waits.Length >= 2 && waits.All(line => line.StartsWith($"wait(StatusGetAxisItem({axis}, AxisStatusItem.AuxiliaryFeedback) >= ", StringComparison.Ordinal))
                 && waits[^1].EndsWith($">= {lastWait})", StringComparison.Ordinal), $"AUX {axis}");
         }
@@ -128,7 +135,7 @@ internal static class MofAuxTests
     // Two one-shot cells. With 10 mm jumps, 30 and 90 mm yield two leading waits,
     // both shot waits and five intermediate waits across a gap larger than 110/2 mm.
     internal static ST_PROCESS_MODEL Model(bool automatic = true, string? headFlip = "ON",
-        string commonFlip = "ON", bool simulator = false, string? scanScale = null)
+        string commonFlip = "ON", bool simulator = false, string? headScale = "1000", string? legacyScale = null)
     {
         var settings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -139,12 +146,13 @@ internal static class MofAuxTests
             ["SPLITED_BEAM_COUNT"] = "1", ["CELL1_ALIGN_TO_1ST_PIXEL_X"] = "10", ["CELL2_ALIGN_TO_1ST_PIXEL_X"] = "10",
             ["CELL1_ALIGN_TO_1ST_PIXEL_Y"] = "30", ["CELL2_ALIGN_TO_1ST_PIXEL_Y"] = "90",
             ["H01_X_AXIS"] = "GX1", ["H01_Y_AXIS"] = "GY1", ["H01_ENCODER_AXIS"] = "GX1",
-            ["H01_SCAN_FIELD_WIDTH_X"] = "110", ["H01_ENCODER_SCALE"] = "1000",
+            ["H01_SCAN_FIELD_WIDTH_X"] = "110",
             ["STAGE_SCAN_DIRECTION_Y"] = "-1", ["SCAN_START_JUMP_STEP"] = "10",
             ["SCAN_ENCODER_FEEDBACK_FLIP"] = commonFlip, ["AUTOMATION1_SIMULATOR_USE"] = simulator ? "ON" : "OFF"
         };
         if (headFlip != null) settings["H01_ENCODER_FEEDBACK_FLIP"] = headFlip;
-        if (scanScale != null) settings["SCAN_ENCODER_SCALE"] = scanScale;
+        if (headScale != null) settings["H01_ENCODER_SCALE"] = headScale;
+        if (legacyScale != null) settings["SCAN_ENCODER_SCALE"] = legacyScale;
         var plan = automatic ? CShotCoordinatePlanBuilder.Build(settings) : CShotCoordinatePlanBuilder.BuildManualMof(settings);
         var head = new ST_HEAD_PROCESS_PLAN(1, 1, 200, 1, 900, 1500, 100, 100, 100, 10, 100, 0, plan.Shots);
         return new ST_PROCESS_MODEL("P", "R", "G", "L", [head], settings, DateTimeOffset.UtcNow) { IsAutoRun = automatic };
