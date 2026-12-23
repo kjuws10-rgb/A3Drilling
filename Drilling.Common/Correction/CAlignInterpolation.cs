@@ -391,8 +391,16 @@
             Log($"측정 조건 준비 완료 · {watch.ElapsedMilliseconds} ms · MELSEC 전송 시작");
             watch.Restart();
             settings.CheckDistortionSelection(_recipe.Id, _stageYPositions);
-            await _io.PrepareDistortion(selection, ranges, _groups, _stageYPositions, mode, token).ConfigureAwait(false);
+            var context = selection.Used ? _io.BaseContext(_recipe.Id) : default;
+            var readback = await _io.PrepareDistortion(selection, ranges, _groups, _stageYPositions, mode, token).ConfigureAwait(false);
             _distortionMode = mode;
+            if (selection.Used)
+            {
+                var warning = context == _io.BaseContext(_recipe.Id)
+                    ? await settings.WapageBases.RememberAsync(context, selection, readback).ConfigureAwait(false)
+                    : "MELSEC 모드 변경 · Wapage Base 이력 저장 제외";
+                if (warning is not null) Log(warning);
+            }
             Log($"Wapage {wapage} · Distortion Mode/Count/Index/Stage Y 기록 및 읽기 확인 완료 · {watch.ElapsedMilliseconds} ms");
         }
         public async Task LoadResults(CancellationToken token)
@@ -552,6 +560,14 @@
             Func<string, CancellationToken, double> read, Action<string, double, CancellationToken> write)
         { _map = map; _connections = connections; _read = read; _write = write; }
 
+        public ST_WAPAGE_BASE_CONTEXT BaseContext(string recipeId)
+        {
+            var device = _map().FirstOrDefault(row => string.Equals(row.Id, ST_WAPAGE_SELECTION.UseKey, StringComparison.OrdinalIgnoreCase))?.DeviceNo ?? 0;
+            var simulation = _connections().Any(d => d.Number == device &&
+                (d.IsSimulation || d.ConnectionState == EN_COMM_STATE.Simulation));
+            return new ST_WAPAGE_BASE_CONTEXT(recipeId, simulation).Normalized();
+        }
+
         internal Dictionary<string, ST_MELSEC_MAP_DATA> Validate(IReadOnlyCollection<string> ids, bool write)
         {
             var map = _map().ToDictionary(row => row.Id, StringComparer.OrdinalIgnoreCase);
@@ -699,7 +715,7 @@
         public Task PublishDistortion(IReadOnlyCollection<int> groups, IReadOnlyList<double> stageYPositions, int mode, CancellationToken token) =>
             Write(DistortionValues(groups, stageYPositions, mode), token, "Distortion");
 
-        internal async Task PrepareDistortion(ST_WAPAGE_SELECTION selection, IReadOnlyDictionary<string, double> ranges, IReadOnlyCollection<int> groups,
+        internal async Task<IReadOnlyDictionary<string, double>> PrepareDistortion(ST_WAPAGE_SELECTION selection, IReadOnlyDictionary<string, double> ranges, IReadOnlyCollection<int> groups,
             IReadOnlyList<double> stageYPositions, int mode, CancellationToken token)
         {
             CDistortionMode.RequireIps(mode);
@@ -712,7 +728,7 @@
                 control.AddRange(BaseValues(points, vision));
                 control.AddRange(RangeValues(points, ranges));
             }
-            await Commit(selection, control.ToArray(), token).ConfigureAwait(false);
+            return await Commit(selection, control.ToArray(), token).ConfigureAwait(false);
         }
 
         // @통신 [Wapage] 활성화순서 - 전역 OFF를 확인한 뒤 CAM 4개와 측정 조건을 쓰고 대조한다. 최종 ON은 모든 확인이 끝난 경우에만 쓴다.

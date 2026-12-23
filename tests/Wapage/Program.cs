@@ -140,6 +140,28 @@ try
     }
     Console.WriteLine("PASS Wapage legacy default, stored tolerance, partial override and preservation");
 
+    // GLS pixel inputs are interleaved by camera. Wapage outputs group X then Y.
+    // Distortion AKs have a separate POS0 input bank and must never be used for Wapage.
+    var visionRaw = new Dictionary<string, int>();
+    void CheckPoint(string id, int address, bool output)
+    {
+        var row = rows[id];
+        Check(row.DeviceNo == 0 && row.Address == $"W{address:X}" && row.Length == 2 &&
+            row.DataType == EN_MELSEC_DATA_TYPE.Double && row.ReadScale == 0.0001 && row.WriteScale == 10000 &&
+            row.Direction == (output ? EN_MELSEC_DIRECTION.Out : EN_MELSEC_DIRECTION.In) &&
+            row.Access == (output ? EN_MELSEC_ACCESS.ReadWrite : EN_MELSEC_ACCESS.Read), $"{id} W{address:X}");
+    }
+    foreach (var p in points)
+    {
+        int camera = p.Camera - 1;
+        int axis = p.Axis == "X" ? 0 : 1;
+        Check(p.VisionId == $"SVID_FINEALN_CAM{p.Camera}_GLS_RESULT_{p.Axis}" &&
+            p.BaseId == $"PROCESS_WAPAGE_ALIGNBASE_{p.Axis}{p.Camera}", $"CAM{p.Camera} {p.Axis} IDs");
+        CheckPoint(p.VisionId, 0x11A30 + camera * 12 + axis * 2, false);
+        CheckPoint(p.BaseId, 0x8080 + camera * 2 + axis * 8, true);
+        CheckPoint($"DISTORTION_POS0_CAM{p.Camera}{p.Axis}", 0x10100 + camera * 4 + axis * 2, false);
+        visionRaw.Add(p.VisionId, (axis == 0 ? 1 : -1) * (23101 + camera * 317));
+    }
     var memory = new Dictionary<string, int>();
     var writes = new List<(string Id, int Raw)>();
     var reads = new List<string>();
@@ -150,7 +172,7 @@ try
         (id, _) =>
         {
             reads.Add(id);
-            int raw = memory.GetValueOrDefault(id, 12345);
+            int raw = memory.GetValueOrDefault(id, visionRaw.GetValueOrDefault(id, 12345));
             return (id == mismatch && raw != 0 ? 0 : raw) * rows[id].ReadScale;
         },
         (id, value, _) =>
@@ -162,8 +184,23 @@ try
     using var guard = CAlignWapageService.Enter();
     await Reject(() => { using var other = CAlignWapageService.Enter(); return Task.CompletedTask; }, "Concurrent editor");
     var prepare = typeof(CAlignWapageService).GetMethod("PrepareDistortion", BindingFlags.Instance | BindingFlags.NonPublic)!;
-    Task Auto(Selection selection, IReadOnlyDictionary<string, double> ranges) =>
-        (Task)prepare.Invoke(io, [selection, ranges, new[] { 3, 2 }, new[] { 930d, 730d, 530d }, 1, CancellationToken.None])!;
+    Task<IReadOnlyDictionary<string, double>> Auto(Selection selection, IReadOnlyDictionary<string, double> ranges) =>
+        (Task<IReadOnlyDictionary<string, double>>)prepare.Invoke(io,
+            [selection, ranges, new[] { 3, 2 }, new[] { 930d, 730d, 530d }, 1, CancellationToken.None])!;
+    void CheckBaseReadback(IReadOnlyDictionary<string, double> result, Selection selection, string stage)
+    {
+        Check(!reads.Concat(writes.Select(w => w.Id)).Any(id => id.StartsWith("DISTORTION_POS0_", StringComparison.Ordinal)),
+            $"{stage} touched Distortion AK");
+        foreach (var p in points)
+        {
+            var active = selection.Enabled(p.Camera);
+            Check(result.ContainsKey(p.BaseId) == active && reads.Contains(p.BaseId) == active &&
+                writes.Any(w => w.Id == p.BaseId) == active && !writes.Any(w => w.Id == p.VisionId), $"{stage} {p.BaseId} access");
+            if (active)
+                Check(memory[p.BaseId] == visionRaw[p.VisionId] &&
+                    Math.Abs(result[p.BaseId] - visionRaw[p.VisionId] / 10000d) < 1e-9, $"{stage} {p.BaseId} readback");
+        }
+    }
     await Reject(() => (Task)prepare.Invoke(io, [new Selection(false, 0), new Dictionary<string, double>(),
         new[] { 3, 2 }, new[] { 930d, 730d, 530d }, 2, CancellationToken.None])!, "SDC not implemented");
     Check(writes.Count == 0 && reads.Count == 0, "SDC started AUTO measurement");
@@ -208,7 +245,8 @@ try
         var ranges = CAlignWapageService.ReadRanges(axisOptions, selection);
         Check(ranges.Count == selected.Length && selected.All(p =>
             Math.Abs(ranges[p.RangeId] - (double)(mm[p.ToleranceKey] / mmPerPixel)) < 1e-10), "Selected axis mm → pixels");
-        await Auto(selection, ranges);
+        var autoResult = await Auto(selection, ranges);
+        CheckBaseReadback(autoResult, selection, "AUTO");
         Check(writes.First() == (global, 0) && (!enabled || writes.Last() == (global, 10000)), "Global enable order");
         Check(memory["PROCESS_DISTORTION_MODE"] == 10000 && memory["PROCESS_DISTORTION_COUNT"] == 20000 &&
             memory["PROCESS_DISTORTION_INDEX_3"] == 10000 && memory["PROCESS_DISTORTION_INDEX_3_POSITION"] == 9300000 &&
@@ -225,7 +263,7 @@ try
             bool active = enabled && (mask & (1 << (point.Camera - 1))) != 0;
             Check(reads.Contains(point.VisionId) == active && memory.ContainsKey(point.BaseId) == active &&
                 memory.ContainsKey(point.RangeId) == active, $"CAM {point.Camera} mask {mask}");
-            if (active) Check(memory[point.BaseId] == 12345 && memory[point.RangeId] == rawRanges[point.RangeId], "AUTO X/Y + range");
+            if (active) Check(memory[point.RangeId] == rawRanges[point.RangeId], "AUTO range");
         }
         writes.Clear();
         reads.Clear();
@@ -235,9 +273,17 @@ try
             Check(writes.Count == 0 && reads.Count == 0, "Manual OFF has no I/O");
             continue;
         }
+        // Force a difference between existing Base and fresh GLS, including the sign.
+        foreach (var p in selected) memory[p.BaseId] = -visionRaw[p.VisionId];
         var loaded = await io.Load(selection);
-        Check(loaded.Count == selected.Length * 3, "Manual load");
-        await io.SetBase(selection, selected.ToDictionary(p => p.VisionId, p => loaded[p.VisionId]), default);
+        Check(writes.Count == 0 && reads.Count == selected.Length * 3 && loaded.Count == selected.Length * 3 &&
+            reads.All(loaded.ContainsKey) &&
+            selected.All(p => Math.Abs(loaded[p.VisionId] - visionRaw[p.VisionId] / 10000d) < 1e-9 &&
+                Math.Abs(loaded[p.BaseId] + visionRaw[p.VisionId] / 10000d) < 1e-9 && loaded.ContainsKey(p.RangeId)),
+            "Manual Load separates GLS, existing Base and Range");
+        reads.Clear();
+        var manualResult = await io.SetBase(selection, selected.ToDictionary(p => p.VisionId, p => loaded[p.VisionId]), default);
+        CheckBaseReadback(manualResult, selection, "Manual SetBase");
         Check(points.Where(p => !selection.Enabled(p.Camera)).All(p => !reads.Contains(p.VisionId) &&
             !memory.ContainsKey(p.BaseId) && !memory.ContainsKey(p.RangeId)), "Skip unselected CAMs");
         memory.Clear();
@@ -291,6 +337,14 @@ try
     var choice = new Selection(true, 5);
     writes.Clear();
     var validRanges = CAlignWapageService.ReadRanges(axisOptions, choice);
+    mismatch = "PROCESS_WAPAGE_ALIGNBASE_Y3";
+    reads.Clear();
+    await Reject(() => Auto(choice, validRanges), "AUTO Base readback mismatch");
+    Check(writes.Any(w => w.Id == mismatch) && reads.Contains(mismatch) && memory[global] == 0 &&
+        !writes.Contains((global, 10000)), "AUTO must not enable after bad Base readback");
+    mismatch = null;
+    writes.Clear();
+    Console.WriteLine("PASS GLS inputs, Wapage Base outputs, separate Distortion POS0, manual and AUTO Base readback");
     var lastId = points.Single(p => p.Camera == 3 && p.Axis == "Y").RangeId;
     var last = rows[lastId];
     ST_SYSTEM_PARAMETER[] ReplaceOption(string key, string value) =>

@@ -11,7 +11,7 @@ using Drilling.Common.Review;
 using Drilling.File.Parser;
 
 namespace Drilling.File.JHMI;
-public sealed class CSettingFile(string configRoot) : CSettingFileBase
+public sealed partial class CSettingFile(string configRoot) : CSettingFileBase
 {
     private static readonly IReadOnlyList<string> FormHeaders = ["TAB", "GROUP", "NAME", "DISPLAY NAME", "DATA TYPE", "UNIT", "SHOW", "USE", "VALUE", "MIN", "MAX", "DESCRIPTION"];
     private static readonly IReadOnlyList<string> ValueHeaders = ["TAB", "NAME", "VALUE"];

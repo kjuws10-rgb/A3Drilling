@@ -2667,6 +2667,9 @@
             {
                 var detail = new ST_INTERLOCK_DETAIL(item.Signal, IsOk(item), item.State, item.Detail);
                 var category = Category(item);
+                // Head laser states are already listed under each HEAD. X003 is a separate common shutter input.
+                if (category == "LASER")
+                    category = item.HeadNo is > 0 ? "HEAD" : "SAFETY";
                 // @상태 [알람] 분류 - BET·ATT 등 장치별 판정과 Head별 판정에 같은 측정 결과를 사용한다.
                 if (item.HeadNo is int head && head >= 1 && head <= checks.Length)
                     checks[head - 1].Add(detail);
@@ -2740,7 +2743,6 @@
             "BET" => 3,
             "ATT" => 4,
             "HEAD" => 5,
-            "LASER" => 20,
             "VISION" => 21,
             "MOTION" => 22,
             "SAFETY" => 23,

@@ -25,6 +25,7 @@ namespace Drilling.Common.Managers
         public const double DefaultVisionCameraResolution = 0.0025;
         public const string AlignCameraResolutionKey = "Align_Camera_Resolution";
         public const double DefaultAlignCameraResolution = 0.00345;
+        public CWapageBaseHistory WapageBases { get; } = new(settingFile as IWapageBaseStore);
         public const string WapageAlignBaseToleranceKey = "Wapage_AlignBase_Tolerance";
         public const double DefaultWapageAlignBaseTolerance = 0.1;
         public static string WapageToleranceKey(int camera, string axis)

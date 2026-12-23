@@ -7,6 +7,11 @@ static class Program
 {
     static async Task Main(string[] args)
     {
+        if (args is ["--wapage-base", var wapageConfig])
+        {
+            await WapageBaseTests.Run(wapageConfig);
+            return;
+        }
         if (args is ["--mof-aux", var configPath])
         {
             MofAuxTests.Run(configPath);
@@ -42,6 +47,8 @@ static class Program
         var items = Enumerable.Range(1, 8).SelectMany(head => new[]
         {
             Check(head, $"H{head:00} Laser ON"),
+            Check(head, $"H{head:00} Laser Gate") with { Group = "LASER" },
+            Check(head, $"H{head:00} Laser Shutter"),
             Check(head, $"H{head:00} BET Position"),
             Check(head, $"H{head:00} ATT Position"),
             Check(head, "DOE Z Position") with { Group = "HEAD" },
@@ -54,11 +61,26 @@ static class Program
         foreach (var number in Enumerable.Range(1, 8))
         {
             var head = root.ForHead(root.Details[number - 1].OpensHead);
-            Require(head.Item == $"HEAD {number}" && head.Details.Count == 5, "drill down");
+            Require(head.Item == $"HEAD {number}" && head.Details.Count == 7, "drill down");
+            foreach (var signal in new[] { "Laser ON", "Laser Gate", "Laser Shutter" })
+                Require(head.Details.Count(row => row.Item == $"H{number:00} {signal}") == 1, $"HEAD {number} {signal}");
             Require(head.Details[0].Item == $"H{number:00} Laser ON" && head.Details[^1].Item == $"H{number:00} USE", "head isolation");
             Require(head.Details.All(row => row.OpensHead is null), "leaf");
         }
         Require(root.ForHead(null) == root && root.SameContent(Head(items)), "back and unchanged refresh");
+        Require(groups.All(g => g.Item != "LASER") && groups.Single(g => g.Item == "ATT").Details.Count == 8,
+            "no duplicate LASER summary, ATT remains");
+        foreach (var ok in new[] { true, false })
+        {
+            var shutter = new ST_INTERLOCK_ITEM("Laser Shutter", ok ? EN_INTERLOCK_LEVEL.Ok : EN_INTERLOCK_LEVEL.Warn,
+                ok ? "SAFE" : "OPEN", "X003");
+            var displayed = CMainInterlockGroups.Build([.. items, shutter]);
+            var safety = displayed.Single(g => g.Item == "SAFETY");
+            Require(safety.IsOk == ok && safety.Details.Single().Detail == "X003" &&
+                displayed.All(g => g.Item != "LASER") && displayed.Single(g => g.Item == "HEAD").IsOk,
+                "common shutter X003 appears once in SAFETY, independent of per-head shutters");
+        }
+        Console.WriteLine("PASS Laser ON/Gate/Shutter under HEAD only, shared X003 in SAFETY");
 
         foreach (var item in items)
         {
