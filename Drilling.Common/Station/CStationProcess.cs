@@ -747,6 +747,7 @@
             }
 
             var headScripts = _lastScript.HeadScripts.Where(ShouldIncludeItem).ToArray();
+            CheckRunTiming(processModel, headScripts);
             var bufferedRun = IsBufferedRunEnabled(processModel.Parameters);
             using var queueCountLogger = CQueueCountLogger.Create(this, processModel.RecipeId, bufferedRun, headScripts);
             using var scannerStatusLogger = CScannerStatusLogger.Create(this, processModel.RecipeId, bufferedRun, processModel.Parameters, headScripts);
@@ -4208,6 +4209,27 @@
             }
         }
 
+        private void CheckRunTiming(ST_PROCESS_MODEL model, IReadOnlyList<ST_HEAD_SCRIPT_RESULT> heads)
+        {
+            var stageSpeed = ReadDoubleAny(model.Parameters, double.NaN, "STAGE_SPEED");
+            var problems = new List<string>();
+            foreach (var head in heads)
+            {
+                if (head.MofTiming is not { } timing) continue; // Automation1 simulator has no AUX waits.
+                try
+                {
+                    timing.RequireRunnable(stageSpeed);
+                    AddProcessLog("INFO", "MOF_TIMING", timing.Summary);
+                }
+                catch (InvalidOperationException error)
+                {
+                    AddProcessLog("ERROR", "MOF_TIMING", error.Message);
+                    problems.Add(error.Message);
+                }
+            }
+            if (problems.Count != 0) throw new InvalidOperationException(string.Join(Environment.NewLine, problems));
+        }
+
         private async Task RunStageTasks(CancellationToken token)
         {
             _stageMachiningCompleted = false;
@@ -4222,7 +4244,10 @@
             var readyRunId = _lastScript.MofReadyRunId;
             if (readyRunId <= 0)
                 throw new InvalidOperationException("Prepared scripts have no MOF readiness run ID. Rebuild the scripts before RUN.");
-            var buffered = IsBufferedRunEnabled(GetProcessModel().Parameters);
+            var model = GetProcessModel();
+            var buffered = IsBufferedRunEnabled(model.Parameters);
+            // Keep the generated files available. Reject the entire group before the first controller RUN.
+            CheckRunTiming(model, heads);
             await RequireStageTasksAvailable(heads, token).ConfigureAwait(false);
             // Reset every controller-local slot before starting any queue. A write must never wait behind a running queue.
             foreach (var head in heads)

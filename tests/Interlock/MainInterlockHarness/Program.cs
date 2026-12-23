@@ -7,6 +7,16 @@ static class Program
 {
     static async Task Main(string[] args)
     {
+        if (args is ["--mof-timing"])
+        {
+            MofTimingTests.Run();
+            return;
+        }
+        if (args is ["--auto-home"])
+        {
+            await AutoHomeTests.Run();
+            return;
+        }
         if (args is ["--laser-batch"])
         {
             await LaserBatchTests.Run();

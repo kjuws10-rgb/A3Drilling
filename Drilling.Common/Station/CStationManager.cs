@@ -343,7 +343,10 @@
         public long MofReadyRunId { get; init; }
     }
 
-    public sealed record ST_HEAD_SCRIPT_RESULT(int HeadNo, int AutomationNo, int TaskNo, string FileName, string FilePath, int TotalShots, int TotalLines, DateTimeOffset CreatedAt);
+    public sealed record ST_HEAD_SCRIPT_RESULT(int HeadNo, int AutomationNo, int TaskNo, string FileName, string FilePath, int TotalShots, int TotalLines, DateTimeOffset CreatedAt)
+    {
+        public CMofRunTiming? MofTiming { get; init; }
+    }
     public enum EN_AEROTECH_PSO_MODE
     {
         Unused = 0,

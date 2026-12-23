@@ -36,7 +36,15 @@ public static class CScannerAxisConfiguration
             return[];
         }
 
-        var automationNo = ReadHeadSettingInt(settings, normalizedHeadNo <= 4 ? 0 : 1, normalizedHeadNo, "AUTOMATION_NO");
+        return BuildConfiguredAxes(settings, normalizedHeadNo, normalizedHeadNo <= 4 ? 0 : 1);
+    }
+
+    // AUTO entry checks all physical heads, even those excluded from the current job.
+    // A missing controller must not silently substitute a different scanner.
+    internal static IReadOnlyList<ST_SCANNER_AXIS_SETTING> BuildConfiguredAxes(
+        IReadOnlyList<ST_SYSTEM_PARAMETER> settings, int normalizedHeadNo, int defaultController = -1)
+    {
+        var automationNo = ReadHeadSettingInt(settings, defaultController, normalizedHeadNo, "AUTOMATION_NO");
         var xAxis = ReadHeadSettingText(settings, "", normalizedHeadNo, "X_AXIS", "GX_AXIS");
         var yAxis = ReadHeadSettingText(settings, "", normalizedHeadNo, "Y_AXIS", "GY_AXIS");
         var aioNo = ReadHeadSettingInt(settings, 0, normalizedHeadNo, "SCANNER_AIO_NO");

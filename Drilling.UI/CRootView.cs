@@ -3,6 +3,7 @@ namespace Drilling.UI
     using System.Windows;
     using System.Windows.Threading;
     using Drilling.Common.Alarm;
+    using Drilling.Common.Automation;
     using Drilling.Common.Managers;
     using Drilling.Common.Review;
     using Drilling.Common.Station;
@@ -878,6 +879,14 @@ namespace Drilling.UI
                                 _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && await CheckAutoModeInterlocks(warn);
                         }
                         if (!await _stationManager.PrepareAutoTasks(ConfirmAuto)) return;
+
+                        // Only MANUAL -> AUTO. Never issue a Home or reuse evidence from before task cleanup.
+                        var settings = _manager.Setting().LoadSection(EN_SETTING_TAB.Option);
+                        var home = new CScannerAutoHome(settings, _manager.Automation());
+                        await home.WaitForFreshStatus();
+                        if (_pmLockStatus.IsLocked || !await CheckAutoModeInterlocks(warn))
+                            return;
+                        home.RequireReady(_manager.Setting().LoadSection(EN_SETTING_TAB.Option));
                     }
                     catch (Exception error)
                     {
@@ -885,10 +894,8 @@ namespace Drilling.UI
                         warn("AUTO 전환 불가", error.Message);
                         return;
                     }
-                    if (_pmLockStatus.IsLocked || !await CheckAutoModeInterlocks(warn))
-                        return;
                     // A mode change, PM lock or alarm can occur while awaiting the final status read.
-                    if (_operationMode != previousMode || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready ||
+                    if (_pmLockStatus.IsLocked || LaserCommandBusy || _operationMode != previousMode || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready ||
                         _isAutoSequenceInitializing || !CheckHeavyAlarmForOperation("AUTO"))
                         return;
                     if (_menus.TryGetValue(EN_MENU.Monitor, out var monitorMenu) && monitorMenu is CMenuMonitor monitor)

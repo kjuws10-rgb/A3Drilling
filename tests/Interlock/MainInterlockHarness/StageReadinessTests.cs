@@ -14,8 +14,10 @@ internal static class StageReadinessTests
         public string Mode = "running";
         public string? H05Response;
         public int Samples;
+        public int StatusRequests;
         public override Task<string> ReadTaskStatus(int taskIndex, int number, CancellationToken cancellationToken)
         {
+            StatusRequests++;
             if (number == 1 && taskIndex == 1 && H05Response is { } response)
                 return Task.FromResult(response);
             var state = Mode switch
@@ -59,6 +61,28 @@ internal static class StageReadinessTests
             var station = new CStationProcess(device, null!, null!, null!, null!, manager, dataDirectory: root.FullName);
             var heads = Enumerable.Range(0, 8).Select(i => new ST_HEAD_SCRIPT_RESULT(i + 1, i / 4, i % 4 + 1,
                 $"H{i + 1}", "", 58890, 117780, DateTimeOffset.UtcNow)).ToArray();
+            // A single slow head must reject the group before the first status request or queue.
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var slow = heads.ToArray();
+            slow[1] = slow[1] with { MofTiming = new(2, 80, 1500, 55, 156.16, 76.8, 57.68, 1075, null) };
+            var scripts = new ST_SCRIPT_BUILD_RESULT("test", "", 471120, DateTimeOffset.UtcNow, slow) { MofReadyRunId = 23 };
+            typeof(CStationProcess).GetField("_lastScript", flags)!.SetValue(station, scripts);
+            foreach (var buffered in new[] { "ON", "OFF" })
+            {
+                var model = MofAuxTests.Model();
+                var parameters = new Dictionary<string, string>(model.Parameters)
+                    { ["STAGE_SPEED"] = "80", ["SCRIPT_BUFFERED_RUN_USE"] = buffered };
+                typeof(CStationProcess).GetField("_processModel", flags)!.SetValue(station, model with { Parameters = parameters });
+                var runGroup = typeof(CStationProcess).GetMethod("RunStageTasks", flags)!;
+                try
+                {
+                    await (Task)runGroup.Invoke(station, [CancellationToken.None])!;
+                    throw new Exception("Late head reached RUN.");
+                }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("추종 시간 부족") && ex.Message.Contains("H02")) { }
+            }
+            if (manager.StatusRequests != 0) throw new Exception("Contacted controller before timing check.");
+            Console.WriteLine("PASS H02 time deficit rejects all 8 before controller access in both modes");
             var available = typeof(CStationProcess).GetMethod("RequireStageTasksAvailable", BindingFlags.NonPublic | BindingFlags.Instance)!;
             Task CheckBeforeRun() => (Task)available.Invoke(station, [heads, CancellationToken.None])!;
             manager.Mode = "stop";
@@ -115,6 +139,7 @@ internal static class StageReadinessTests
             var list = new CAlarmListFile(root.FullName);
             File.WriteAllText(list.FilePath, "CODE,GROUP,ID,LEVEL,CAUSE,SOLUTION,CIM_ADRESS\n" +
                 "1224,PROCESS,SEQ_PROCESS_PROCESS_TASK_RUN_NG,HEAVY,RUN NG,Reset,\n" +
+                "1225,PROCESS,SEQ_PROCESS_PROCESS_MACHINING_INSPECTION_NG,HEAVY,MOF NG,Reset,\n" +
                 "1229,PROCESS,SEQ_PROCESS_PROCESS_SIGNALS_CLEAR_NG,HEAVY,Clear NG,Reset,\n");
             var alarms = new CAlarmManager();
             alarms.InitializeDefinitions(list);
@@ -126,6 +151,12 @@ internal static class StageReadinessTests
             }
             alarms.SetSequenceFailure(CSequenceFailureException.Action(CSequenceActionIds.ProcessSignalsClear,
                 new AggregateException(new TimeoutException("A1/T4 queue termination"))));
+            alarms.SetSequenceFailure(CSequenceFailureException.Action(CSequenceActionIds.ProcessMachining,
+                new InvalidOperationException("T2 /scripts/PROCESS_H02.ascript · Error 55000 · GX2 AxisFault=FAULT  0x20 CcwSoftwareLimitFault PCMD=-60.2965 FPOS=-60.29654 AUX=4266625 · GY2 AxisFault=0x0")));
+            var cause = alarms.CurAlarm.Single(a => a.Code == 1225).Message;
+            if (!cause.Contains("GX2") || !cause.Contains("CCW") || !cause.Contains("4266625") || cause.Contains("/scripts/"))
+                throw new Exception("1225 must identify the GX2 limit without leaking a path.");
+            Console.WriteLine("PASS 1225 axis, direction and AUX without file path");
             var run = alarms.CurAlarm.Single(a => a.Code == 1224);
             var stop = alarms.CurAlarm.Single(a => a.Code == 1229);
             if (!run.Message.Contains("15초") || !run.Message.Contains("H08 A1/T4") || !stop.Message.Contains("A1/T4 queue"))
