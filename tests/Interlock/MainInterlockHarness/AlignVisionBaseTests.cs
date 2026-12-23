@@ -49,6 +49,7 @@ internal static class AlignVisionBaseTests
             var service = new CAlignLastLoadService(() => [connection], () => map, (signal, token) =>
             {
                 token.ThrowIfCancellationRequested();
+                if (signal == "PROCESS_DISTORTION_MODE") return 1;
                 reads.Add(signal);
                 onRead?.Invoke(reads.Count);
                 return samples[Array.FindIndex(ak, point => point.Id == signal)];

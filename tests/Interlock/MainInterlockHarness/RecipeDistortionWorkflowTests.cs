@@ -62,6 +62,7 @@ internal static class RecipeDistortionWorkflowTests
                     "RUNOPTION_DISTORTION_GROUP1_USE" => $"OPTION,{fields[1]},1",
                     "RUNOPTION_DISTORTION_GROUP2_USE" or "RUNOPTION_DISTORTION_GROUP3_USE" => $"OPTION,{fields[1]},0",
                     "AK_MARGIN_Y" => "OPTION,AK_MARGIN_Y,15.5",
+                    "DISTORTION_MODE" => "OPTION,DISTORTION_MODE,1",
                     _ => line
                 };
             }));
@@ -106,9 +107,9 @@ internal static class RecipeDistortionWorkflowTests
                 status = "";
             }
             void NoSend(string step) => Check(api.WriteCount == 0 && api.Raw.All(n => n == int.MinValue) && api.ForeignWrites == 0, step);
-            void Sent(int y1, int y2, int y3, string step)
+            void Sent(int y1, int y2, int y3, string step, int rawMode = 10000)
             {
-                Check(api.WriteCount == 7 && api.Raw.SequenceEqual([10000, 10000, 0, 0, y1, y2, y3])
+                Check(api.WriteCount == 8 && api.Raw.SequenceEqual([rawMode, 10000, 10000, 0, 0, y1, y2, y3])
                     && api.ReadAfterWrite.All(ok => ok) && api.ForeignWrites == 0, step + " raw/readback");
                 Check(confirmations == 1 && completions == 1 && warnings.Count == 0, step + " completion");
             }
@@ -172,9 +173,10 @@ internal static class RecipeDistortionWorkflowTests
                 selected == first && SavedSelection() == first, "failed SELECT changed active recipe");
             NoSend("failed SELECT");
 
+            settings.SetValue(EN_SETTING_TAB.Option, "DISTORTION_MODE", "2");
             Clear();
             await Invoke("Select", true);
-            Sent(5440000, 7580000, 9600000, "SELECT other recipe");
+            Sent(5440000, 7580000, 9600000, "SDC SELECT other recipe", 20000);
             Check(selected == second && SavedSelection() == second, "SELECT persistence");
 
             Clear();
@@ -184,7 +186,7 @@ internal static class RecipeDistortionWorkflowTests
             NoSend("already active SELECT");
 
             Clear();
-            api.Corrupt = true;
+            api.CorruptAddress = 0x80CA;
             menu.AllManagedItems.Single(p => p.Key == "DISTORTION_PAIR1_Y").Value = "926";
             await Invoke("Save", true);
             Check(api.Corrupted && warnings.Count == 1 && warnings[0].Contains("W80CA")
@@ -193,7 +195,18 @@ internal static class RecipeDistortionWorkflowTests
             Clear();
             await menu.Build();
             await Invoke("Save", true);
-            Sent(5430000, 7580000, 9600000, "retry SAVE without retoggling");
+            Sent(5430000, 7580000, 9600000, "SDC retry SAVE without retoggling", 20000);
+            settings.SetValue(EN_SETTING_TAB.Option, "DISTORTION_MODE", "1");
+            Clear();
+            api.CorruptAddress = 0x80BE;
+            await menu.Build();
+            await Invoke("Save", true);
+            Check(api.Corrupted && warnings.Count == 1 && warnings[0].Contains("W80BE") && completions == 0 &&
+                await SavedPair(second) == 926m, "mode mismatch must warn without losing CSV");
+            Clear();
+            await menu.Build();
+            await Invoke("Save", true);
+            Sent(5430000, 7580000, 9600000, "IPS retry SAVE after mode mismatch");
             async Task Rename(string name)
             {
                 var method = typeof(CMenuRecipe).GetMethod("Modify", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -211,9 +224,9 @@ internal static class RecipeDistortionWorkflowTests
             await menu.Build();
             menu.DistortionKeyItems.Single(item => item.PairIndex == 1).YItem!.Value = "927";
             await Rename("UpdatedQA");
-            Check(api.WriteCount == 7 && api.Raw[4] == 5420000 && api.ReadAfterWrite.All(ok => ok) &&
+            Check(api.WriteCount == 8 && api.Raw[0] == 10000 && api.Raw[5] == 5420000 && api.ReadAfterWrite.All(ok => ok) &&
                 await SavedPair("UpdatedQA") == 927m, "rename with an active draft save");
-            Console.WriteLine("PASS Recipe CELL SAVE/SELECT, CSV, raw W80C0..W80CC, inactive/cancel/invalid, readback, retry and rename");
+            Console.WriteLine("PASS Recipe CELL SAVE/SELECT, CSV, IPS/SDC W80BE..W80CC, inactive/cancel/invalid, readback, retry and rename");
         }
         finally
         {

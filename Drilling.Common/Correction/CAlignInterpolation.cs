@@ -284,6 +284,7 @@
         private ST_STAGE_PROCESS_REQUEST? _input, _pending;
         private ST_RECIPE_DEFINITION? _recipe;
         private int[] _groups = [];
+        private int _distortionMode;
         private IReadOnlyList<double> _stageYPositions = [];
         private ST_ALIGN_KEY_MARGINS _alignKeyMargins = new(
             CAlignKeyMarginSettings.DefaultMarginX,
@@ -346,9 +347,12 @@
             Volatile.Write(ref _snapshot, null);
             _pending = null; _results = null; _offsets = null; _model = null; _loadedAt = null; _saved = false;
             var watch = System.Diagnostics.Stopwatch.StartNew();
+            _distortionMode = 0;
+            var option = settings.LoadSection(EN_SETTING_TAB.Option).ToArray();
+            var mode = CDistortionMode.Read(option);
+            CDistortionMode.RequireIps(mode); // Do not signal ABLE for pixel data without an SDC algorithm.
             _input = await capture(token).ConfigureAwait(false);
             _recipe = await recipes.LoadDistortionInputs(_input.RecipeId, token).ConfigureAwait(false) ?? throw new InvalidOperationException("Distortion 레시피를 찾을 수 없습니다.");
-            var option = settings.LoadSection(EN_SETTING_TAB.Option).ToArray();
             _alignKeyMargins = CAlignKeyMarginSettings.Read(option);
             _stageYPositions = Array.AsReadOnly(CAlignKeyGeometry.ReadStagePositions(_recipe, _alignKeyMargins));
             _groups = CRunOptionSettings.Read(option).DistortionGroups.ToArray();
@@ -383,16 +387,19 @@
             var selected = _groups.Length == 0 ? "AK Only" : string.Join("→", order.Where(_groups.Contains));
             var positions = order.Select(index =>
                 $"POS{index} W{CDistortionIndex.PositionAddress(index):X}={rp[CDistortionIndex.PairKey(index)]}({_stageYPositions[CDistortionIndex.Slot(index)]:0.####})");
-            Log($"측정 조건 동결 · Recipe={_recipe.Name} · 기판 Gate→Rear · Index={selected} · Count={_groups.Length} · Wapage={wapage} · AK1 Y(POS0 기준 Stage Y) mm · {string.Join(", ", positions)}");
+            Log($"측정 조건 동결 · Mode={mode} IPS (mm) · Recipe={_recipe.Name} · 기판 Gate→Rear · Index={selected} · Count={_groups.Length} · Wapage={wapage} · AK1 Y(POS0 기준 Stage Y) mm · {string.Join(", ", positions)}");
             Log($"측정 조건 준비 완료 · {watch.ElapsedMilliseconds} ms · MELSEC 전송 시작");
             watch.Restart();
             settings.CheckDistortionSelection(_recipe.Id, _stageYPositions);
-            await _io.PrepareDistortion(selection, ranges, _groups, _stageYPositions, token).ConfigureAwait(false);
-            Log($"Wapage {wapage} · Distortion Count/Index/Stage Y 기록 및 읽기 확인 완료 · {watch.ElapsedMilliseconds} ms");
+            await _io.PrepareDistortion(selection, ranges, _groups, _stageYPositions, mode, token).ConfigureAwait(false);
+            _distortionMode = mode;
+            Log($"Wapage {wapage} · Distortion Mode/Count/Index/Stage Y 기록 및 읽기 확인 완료 · {watch.ElapsedMilliseconds} ms");
         }
         public async Task LoadResults(CancellationToken token)
         {
             if (_recipe is null) throw new InvalidOperationException("Distortion 준비가 필요합니다.");
+            CDistortionMode.RequireIps(_distortionMode);
+            await _io.VerifyIpsModeAsync(token).ConfigureAwait(false);
             var keys = ParameterKeys(_groups);
             var values = await _io.ReadValues(keys.Select(ResultId).ToArray(), token).ConfigureAwait(false);
             _results = keys.ToDictionary(key => key, key => values[ResultId(key)], StringComparer.OrdinalIgnoreCase);
@@ -405,6 +412,7 @@
         public Task Calculate(CancellationToken token) => Task.Run(() =>
         {
             token.ThrowIfCancellationRequested();
+            CDistortionMode.RequireIps(_distortionMode);
             if (_results is null || _recipe is null) throw new InvalidOperationException("Distortion 측정 결과가 없습니다.");
             var measuredKeys = Keys();
             _model = new(measuredKeys, Names(_groups).Where(name => name.StartsWith("DK", StringComparison.Ordinal)).ToArray());
@@ -421,6 +429,7 @@
         public async Task Save(CancellationToken token)
         {
             if (_saved) return;
+            CDistortionMode.RequireIps(_distortionMode);
             if (_recipe is null || _input is null || _model is null || _offsets is null || _results is null)
                 throw new InvalidOperationException("Distortion 보정 계산이 완료되지 않았습니다.");
             // @파일 [얼라인왜곡] 저장 - 준비 때 읽은 Recipe가 변경되지 않았을 때만 Offset과 감사 로그를 같은 측정 스냅샷으로 남긴다.
@@ -608,46 +617,80 @@
 
         // Main, Setting and AUTO use the same seven PLC fields. AK is always included
         // in the measurement, but is not a DK group. Positions are absolute Stage Y (mm) from POS0.
-        private (string Id, double Value)[] DistortionValues(IReadOnlyCollection<int> groups, IReadOnlyList<double> positions)
+        private static (string Id, double Value) ModeValue(int mode)
+        {
+            if (mode is not (CDistortionMode.Ips or CDistortionMode.Sdc))
+                throw new InvalidOperationException("Distortion Mode는 1 (IPS) 또는 2 (SDC)만 가능합니다.");
+            return (CDistortionMode.MapId, mode);
+        }
+
+        private (string Id, double Value)[] DistortionValues(IReadOnlyCollection<int> groups, IReadOnlyList<double> positions, int mode)
         {
             if (groups.Any(index => index is < 1 or > 3) || groups.Distinct().Count() != groups.Count || positions.Count != 3)
                 throw new InvalidOperationException("Distortion Index 3·2·1과 Gate→Rear 순서의 Stage Y 위치 3개를 확인하세요.");
 
-            var values = new (string Id, double Value)[7];
-            values[0] = ("PROCESS_DISTORTION_COUNT", groups.Count);
+            var values = new (string Id, double Value)[8];
+            values[0] = ModeValue(mode);
+            values[1] = ("PROCESS_DISTORTION_COUNT", groups.Count);
             foreach (var index in CDistortionIndex.MeasurementOrder)
             {
                 var slot = CDistortionIndex.TransferSlot(index);
-                values[1 + slot] = (CDistortionIndex.EnableId(index), groups.Contains(index) ? 1 : 0);
-                values[4 + slot] = (CDistortionIndex.PositionId(index), positions[CDistortionIndex.Slot(index)]);
+                values[2 + slot] = (CDistortionIndex.EnableId(index), groups.Contains(index) ? 1 : 0);
+                values[5 + slot] = (CDistortionIndex.PositionId(index), positions[CDistortionIndex.Slot(index)]);
             }
 
+            ValidateDistortionOutputs(values);
+            return values;
+        }
+
+        // The stand-alone mode write and full block share the same address and scaling checks.
+        private void ValidateDistortionOutputs((string Id, double Value)[] values)
+        {
             var map = Validate(values.Select(item => item.Id).ToArray(), true);
             for (var i = 0; i < values.Length; i++)
             {
                 var row = map[values[i].Id];
-                var expected = 0x80C0 + 2 * i;
+                var expected = CDistortionMode.Address + 2 * i;
                 var address = $"W{expected:X}";
                 if (row.DeviceNo != 0 || !row.Address.Equals(address, StringComparison.OrdinalIgnoreCase) ||
                     row.Length != 2 || row.ReadScale != 0.0001 || row.WriteScale != 10000)
                     throw new InvalidOperationException($"{row.Id} 매핑을 확인하세요. MELSEC 0 / {address} / 2 Word / Read 0.0001 / Write 10000");
-                var alias = map.Values.FirstOrDefault(other => other.Use && other != row && CMelsec.OverlapsWords(row, other));
+                var alias = map.Values.FirstOrDefault(other => other != row && other.Address.StartsWith('W') && CMelsec.OverlapsWords(row, other));
                 if (alias is not null)
                     throw new InvalidOperationException($"{row.Id}({address})와 {alias.Id}({alias.Address})의 MELSEC 영역이 겹칩니다.");
                 _ = ExpectedValue(row, values[i].Value);
             }
-            return values;
         }
 
         // The caller owns Enter() across the settings save and the entire readback.
+        public Task PublishDistortionMode(int mode, CancellationToken token = default)
+        {
+            var outputs = new[] { ModeValue(mode) };
+            ValidateDistortionOutputs(outputs);
+            return Write(outputs, token, "Distortion Mode");
+        }
+
+        public async Task VerifyIpsModeAsync(CancellationToken token)
+        {
+            ValidateDistortionOutputs([ModeValue(CDistortionMode.Ips)]);
+            var values = await ReadValues([CDistortionMode.MapId], token).ConfigureAwait(false);
+            var mode = values[CDistortionMode.MapId];
+            if (mode != CDistortionMode.Ips)
+                throw new InvalidOperationException($"W80BE Distortion Mode 수신값 {mode:0.####} · IPS (1) 확인이 필요합니다. Setting > ALIGN에서 모드를 저장한 후 다시 측정하세요.");
+        }
+
         public Task PublishDistortion(IReadOnlyCollection<int> groups, IReadOnlyList<double> stageYPositions, CancellationToken token = default) =>
-            Write(DistortionValues(groups, stageYPositions), token, "Distortion");
+            PublishDistortion(groups, stageYPositions, CDistortionMode.Ips, token);
+
+        public Task PublishDistortion(IReadOnlyCollection<int> groups, IReadOnlyList<double> stageYPositions, int mode, CancellationToken token) =>
+            Write(DistortionValues(groups, stageYPositions, mode), token, "Distortion");
 
         internal async Task PrepareDistortion(ST_WAPAGE_SELECTION selection, IReadOnlyDictionary<string, double> ranges, IReadOnlyCollection<int> groups,
-            IReadOnlyList<double> stageYPositions, CancellationToken token)
+            IReadOnlyList<double> stageYPositions, int mode, CancellationToken token)
         {
+            CDistortionMode.RequireIps(mode);
             selection.Validate();
-            var control = DistortionValues(groups, stageYPositions).ToList();
+            var control = DistortionValues(groups, stageYPositions, mode).ToList();
             if (selection.Used)
             {
                 var points = RequiredPoints(selection);

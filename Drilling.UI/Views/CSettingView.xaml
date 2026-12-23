@@ -597,7 +597,7 @@
                                                             </Button.Style>
                                                         </Button>
                                                         <ComboBox ItemsSource="{Binding ValueOptions}"
-                                                                  SelectedItem="{Binding Value, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                  SelectedItem="{Binding SelectionValue, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                                   VerticalContentAlignment="Center">
                                                             <ComboBox.Style>
                                                                 <Style TargetType="ComboBox"
@@ -669,7 +669,7 @@
                                                             </Button.Style>
                                                         </Button>
                                                         <ComboBox ItemsSource="{Binding ValueOptions}"
-                                                                  SelectedItem="{Binding Value, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                  SelectedItem="{Binding SelectionValue, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                                   VerticalContentAlignment="Center">
                                                             <ComboBox.Style>
                                                                 <Style TargetType="ComboBox"

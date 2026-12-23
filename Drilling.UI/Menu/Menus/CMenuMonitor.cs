@@ -7733,7 +7733,8 @@ namespace Drilling.UI.Menu.Menus
         {
             get
             {
-                return (Access is "W" or "RW") && !Id.Equals(CMelsec.ProcessAliveId, StringComparison.OrdinalIgnoreCase);
+                return (Access is "W" or "RW") && !Id.Equals(CMelsec.ProcessAliveId, StringComparison.OrdinalIgnoreCase)
+                    && !Id.Equals(CDistortionMode.MapId, StringComparison.OrdinalIgnoreCase);
             }
         }
 

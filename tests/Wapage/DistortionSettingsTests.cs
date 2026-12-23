@@ -34,6 +34,9 @@ internal static class DistortionSettingsTests
         const EN_SETTING_TAB option = EN_SETTING_TAB.Option, motor = EN_SETTING_TAB.Motor;
         var settings = new CSettingFile(root.FullName);
         var run = settings.Load(option);
+        Check(CDistortionMode.Read(run) == 1 &&
+            run.Single(p => p.Key == "DISTORTION_MODE") is { Show: true, Use: true, Group: "ALIGN", Min: 1, Max: 2 },
+            "older settings must default to IPS");
         var axes = settings.Load(motor);
         static IEnumerable<double> Archived(IReadOnlyList<ST_SYSTEM_PARAMETER> rows) =>
             new[] { 3, 2, 1 }.Select(i =>

@@ -455,20 +455,25 @@ public sealed class CMenuSetting : CMenuBase
         var parameters = AllParameterRows.Select(BuildSystem).ToArray();
         string? transferWarning = null;
         var publishWapage = false;
+        var publishMode = false;
         try
         {
             // All groups in the active tab are saved together, even when the operator changed tabs within COMMON.
             if (section == EN_SETTING_TAB.Option)
             {
                 var saved = _settingManager.LoadSection(section);
-                publishWapage = SelectedGroup.Equals("ALIGN", StringComparison.OrdinalIgnoreCase) ||
+                var align = SelectedGroup.Equals("ALIGN", StringComparison.OrdinalIgnoreCase);
+                var modeChanged = parameters.Any(edit => edit.Use && edit.Key.Equals(CDistortionMode.SettingKey, StringComparison.OrdinalIgnoreCase)
+                    && saved.FirstOrDefault(p => p.Key.Equals(edit.Key, StringComparison.OrdinalIgnoreCase))?.Value != edit.Value);
+                publishMode = align || modeChanged;
+                publishWapage = (align && !modeChanged) ||
                     parameters.Any(edit => edit.Use && (CSettingManager.IsWapageToleranceKey(edit.Key) ||
                         edit.Key.Equals(CSettingManager.AlignCameraResolutionKey, StringComparison.OrdinalIgnoreCase) ||
                         edit.Key.Equals(ST_WAPAGE_SELECTION.UseKey, StringComparison.OrdinalIgnoreCase)) &&
                         saved.FirstOrDefault(p => p.Key.Equals(edit.Key, StringComparison.OrdinalIgnoreCase))?.Value != edit.Value);
             }
-            if (publishWapage)
-                transferWarning = await _settingManager.SaveWapageOptions(parameters);
+            if (publishMode || publishWapage)
+                transferWarning = await _settingManager.SaveAlignOptions(parameters, publishMode, publishWapage);
             else
             {
                 using var guard = section == EN_SETTING_TAB.Option ? CAlignWapageService.Enter() : null;
@@ -506,7 +511,13 @@ public sealed class CMenuSetting : CMenuBase
             CRecipeConfirmDialog.ShowWarning("MELSEC 전송 확인", transferWarning);
             return;
         }
-        var verified = publishWapage ? "Wapage" : "";
+        var verified = (publishMode, publishWapage) switch
+        {
+            (true, true) => "Distortion Mode (W80BE) 및 Wapage",
+            (true, false) => "Distortion Mode (W80BE)",
+            (false, true) => "Wapage",
+            _ => ""
+        };
         CRecipeConfirmDialog.ShowCompletion("설정 저장 완료", verified.Length > 0
             ? $"설정을 저장하고 {verified} 전송값을 확인했습니다." : $"{SelectedTab} 설정을 저장하였습니다.");
     }
@@ -1193,6 +1204,7 @@ public sealed record ST_SETTING_HEAD_FILTER(string Name, bool IsSelected);
 public sealed class ST_SYSTEM_PARAMETER_ROW : CBindingBase
 {
     private static readonly IReadOnlyList<string> VisionFlipOptions = ["OFF", "ON"];
+    private static readonly IReadOnlyList<string> DistortionModeOptions = ["1 · IPS", "2 · SDC"];
     private static readonly IReadOnlyList<string> SignOptions = ["-1", "1"];
     private static readonly IReadOnlyList<string> NumericBooleanOptions = ["0", "1"];
     private readonly string _originalValue;
@@ -1254,6 +1266,7 @@ public sealed class ST_SYSTEM_PARAMETER_ROW : CBindingBase
             OnPropertyChanged(nameof(ModifiedText));
             OnPropertyChanged(nameof(ModifiedBrush));
             OnPropertyChanged(nameof(ColorBrush));
+            OnPropertyChanged(nameof(SelectionValue));
         }
     }
 
@@ -1314,11 +1327,31 @@ public sealed class ST_SYSTEM_PARAMETER_ROW : CBindingBase
         }
     }
 
+    private bool IsDistortionMode => Key.Equals(CDistortionMode.SettingKey, StringComparison.OrdinalIgnoreCase);
+
+    // Keep the numeric CSV value separate from the operator-facing choice.
+    public string SelectionValue
+    {
+        get => IsDistortionMode ? Value switch
+        {
+            "1" => DistortionModeOptions[0],
+            "2" => DistortionModeOptions[1],
+            _ => ""
+        } : Value;
+        set
+        {
+            if (string.IsNullOrEmpty(value)) return;
+            if (!IsDistortionMode) Value = value;
+            else if (value == DistortionModeOptions[0]) Value = "1";
+            else if (value == DistortionModeOptions[1]) Value = "2";
+        }
+    }
+
     public bool UsesSelectionEditor
     {
         get
         {
-            return IsVisionFlipOption || IsBoolean || IsSign;
+            return IsDistortionMode || IsVisionFlipOption || IsBoolean || IsSign;
         }
     }
 
@@ -1326,6 +1359,7 @@ public sealed class ST_SYSTEM_PARAMETER_ROW : CBindingBase
     {
         get
         {
+            if (IsDistortionMode) return DistortionModeOptions;
             return IsSign ? SignOptions : IsBoolean && CRunOptionSettings.IsKey(Key) ? NumericBooleanOptions : UsesSelectionEditor ? VisionFlipOptions : [];
         }
     }

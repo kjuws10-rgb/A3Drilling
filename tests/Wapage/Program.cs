@@ -29,7 +29,7 @@ try
     var path = Path.Combine(temp.FullName, "JHMI_MELSEC_MAP.csv");
     var lines = File.ReadAllLines(path);
     DistortionSettingsTests.Map(temp.CreateSubdirectory("distortion-map"), lines);
-    var added = ids.Concat(["OPTIC_ALIVE", "OPTIC_EQ_RUN_ABLE"]).ToArray();
+    var added = ids.Concat(["OPTIC_ALIVE", "OPTIC_EQ_RUN_ABLE", "PROCESS_DISTORTION_MODE"]).ToArray();
     foreach (var id in added)
     {
         var item = rows[id];
@@ -39,13 +39,15 @@ try
     }
     Check(rows["OPTIC_ALIVE"].Address == "W4000" && rows["OPTIC_EQ_RUN_ABLE"].Address == "W400A", "Optic inputs");
     var legacy = lines.Where(line => !added.Contains(line.Split(',')[0].Trim('"'))).ToArray();
-    Check(lines.Length - legacy.Length == 7, "Seven new rows");
+    Check(lines.Length - legacy.Length == 8, "Eight supplemental rows");
     File.WriteAllLines(path, legacy);
     var previous = File.ReadAllBytes(path);
     var merged = file.LoadAll();
     Check(added.All(id => merged.Single(r => r.Id == id) == rows[id]) && File.ReadAllBytes(path).SequenceEqual(previous), "Non-destructive map upgrade");
     File.AppendAllLines(path, ["RESERVED,0,TEST,Reserved,0,W8073,WORD,OUT,RW,1,1,1,0,reserved"]);
     Check(!file.LoadAll().Any(r => r.Id == ids[1]), "Respect reserved second word");
+    File.AppendAllLines(path, ["MODE_RESERVED,0,TEST,Reserved,0,W80BF,WORD,OUT,RW,1,1,1,0,reserved"]);
+    Check(!file.LoadAll().Any(r => r.Id == "PROCESS_DISTORTION_MODE"), "Respect reserved W80BF");
     if (args.Length == 1)
     {
         await DistortionSettingsTests.Recipe(temp.CreateSubdirectory("distortion-recipe"), args[0]);
@@ -156,7 +158,10 @@ try
     await Reject(() => { using var other = CAlignWapageService.Enter(); return Task.CompletedTask; }, "Concurrent editor");
     var prepare = typeof(CAlignWapageService).GetMethod("PrepareDistortion", BindingFlags.Instance | BindingFlags.NonPublic)!;
     Task Auto(Selection selection, IReadOnlyDictionary<string, double> ranges) =>
-        (Task)prepare.Invoke(io, [selection, ranges, new[] { 3, 2 }, new[] { 930d, 730d, 530d }, CancellationToken.None])!;
+        (Task)prepare.Invoke(io, [selection, ranges, new[] { 3, 2 }, new[] { 930d, 730d, 530d }, 1, CancellationToken.None])!;
+    await Reject(() => (Task)prepare.Invoke(io, [new Selection(false, 0), new Dictionary<string, double>(),
+        new[] { 3, 2 }, new[] { 930d, 730d, 530d }, 2, CancellationToken.None])!, "SDC not implemented");
+    Check(writes.Count == 0 && reads.Count == 0, "SDC started AUTO measurement");
     const string resolution = CSettingManager.AlignCameraResolutionKey;
     const decimal mmPerPixel = 0.00345m;
     var mm = new Dictionary<string, decimal> { [resolution] = mmPerPixel };
@@ -200,7 +205,7 @@ try
             Math.Abs(ranges[p.RangeId] - (double)(mm[p.ToleranceKey] / mmPerPixel)) < 1e-10), "Selected axis mm → pixels");
         await Auto(selection, ranges);
         Check(writes.First() == (global, 0) && (!enabled || writes.Last() == (global, 10000)), "Global enable order");
-        Check(memory["PROCESS_DISTORTION_COUNT"] == 20000 &&
+        Check(memory["PROCESS_DISTORTION_MODE"] == 10000 && memory["PROCESS_DISTORTION_COUNT"] == 20000 &&
             memory["PROCESS_DISTORTION_INDEX_3"] == 10000 && memory["PROCESS_DISTORTION_INDEX_3_POSITION"] == 9300000 &&
             memory["PROCESS_DISTORTION_INDEX_2"] == 10000 && memory["PROCESS_DISTORTION_INDEX_2_POSITION"] == 7300000 &&
             memory["PROCESS_DISTORTION_INDEX_1"] == 0 && memory["PROCESS_DISTORTION_INDEX_1_POSITION"] == 5300000,
@@ -243,6 +248,15 @@ try
     }
 
     writes.Clear();
+    var modeRow = rows["PROCESS_DISTORTION_MODE"];
+    foreach (var wrong in new[] { modeRow with { Address = "W80BC" }, modeRow with { ReadScale = 1 },
+        modeRow with { WriteScale = 1 }, modeRow with { Length = 4 }, modeRow with { DeviceNo = 1 } })
+    {
+        rows[modeRow.Id] = wrong;
+        await Reject(() => io.PublishDistortionMode(2), "invalid mode map");
+    }
+    rows[modeRow.Id] = modeRow;
+    Check(writes.Count == 0, "bad mode output touched PLC");
     var dk = rows["PROCESS_DISTORTION_INDEX_2_POSITION"];
     Task PublishDk() => io.PublishDistortion([3, 1], [930, 730, 530]);
     foreach (var invalid in new[] { dk with { Length = 1 }, dk with { Address = "W80CE" },

@@ -12,11 +12,11 @@ using Drilling.UI.Popup;
 internal static class DistortionTransferTests
 {
     // Keep the expected addresses independent of the map and production ID builder.
-    private const int First = 0x80C0;
+    private const int First = 0x80BE;
     private static readonly int[] GateToRear = [3, 2, 1];
     private static readonly string[] Ids =
     [
-        "PROCESS_DISTORTION_COUNT",
+        "PROCESS_DISTORTION_MODE", "PROCESS_DISTORTION_COUNT",
         "PROCESS_DISTORTION_INDEX_1", "PROCESS_DISTORTION_INDEX_2", "PROCESS_DISTORTION_INDEX_3",
         "PROCESS_DISTORTION_INDEX_1_POSITION", "PROCESS_DISTORTION_INDEX_2_POSITION", "PROCESS_DISTORTION_INDEX_3_POSITION"
     ];
@@ -54,35 +54,70 @@ internal static class DistortionTransferTests
         for (int mask = 0; mask < 8; mask++)
         {
             var groups = Selected(mask);
-            await VerifyInterpolation(manager, mask, timeout.Token);
             double[] positions = [930.1256 + mask, -730.9876, 530.0001];
-            int[] expected = [groups.Length * 10000, ((mask >> 2) & 1) * 10000, ((mask >> 1) & 1) * 10000,
+            int[] expected = [10000, groups.Length * 10000, ((mask >> 2) & 1) * 10000, ((mask >> 1) & 1) * 10000,
                 (mask & 1) * 10000, 5300001, -7309876, 9301256 + mask * 10000];
 
             api.Reset();
             await service.PublishDistortion(groups, positions, timeout.Token);
-            Require(api.Raw.SequenceEqual(expected), $"bad raw values, group mask {mask}: {string.Join(",", api.Raw)}");
+            Require(api.WriteCount == 8 && api.Raw.SequenceEqual(expected), $"bad raw values, group mask {mask}: {string.Join(",", api.Raw)}");
             for (int i = 0; i < Ids.Length; i++)
             {
                 var sample = plc.GetCachedValue(Ids[i]);
                 Require(api.ReadAfterWrite[i] && sample is { IsValid: true, Value: double value }
                     && Math.Abs(value - expected[i] / 10000d) < 1e-7, $"missing feedback for {Ids[i]}, group mask {mask}");
             }
+            await VerifyInterpolation(manager, mask, timeout.Token);
         }
-        Console.WriteLine("PASS Distortion Index 1/2/3 W80C0..W80CD all 8 masks, signed fractional Y, raw words, POS inputs and interpolation");
+        Console.WriteLine("PASS IPS default, W80BE..W80CD all 8 masks, signed fractional Y, raw words, POS inputs and interpolation");
 
         api.Reset();
-        api.Corrupt = true;
-        var rejected = false;
-        try { await service.PublishDistortion([3, 1], [930, -730.5, 530], timeout.Token); }
-        catch (InvalidOperationException error) when (error.Message.Contains("W80CA", StringComparison.Ordinal))
+        await service.PublishDistortion([3, 1], [930, -730.5, 530], 2, timeout.Token);
+        Require(api.WriteCount == 8 && api.Raw.SequenceEqual([20000, 20000, 10000, 0, 10000, 5300000, -7305000, 9300000])
+            && api.ReadAfterWrite.All(ok => ok), "SDC mode or existing 7 fields changed");
+        Require(plc.GetCachedValue("PROCESS_DISTORTION_MODE") is { IsValid: true, Value: double sdc } && sdc == 2,
+            "SDC W80BE readback was not scaled to 2");
+
+        // Mismatched operating modes and pixel frames must fail before the very first AK/DK read.
+        foreach (var (configuredMode, rawMode) in new[] { (2, 20000), (2, 10000), (1, 20000), (1, 0) })
         {
-            rejected = api.Corrupted;
+            api.Reset();
+            api.Raw[0] = rawMode;
+            var cycle = CreateCycle(manager, 7, configuredMode);
+            bool blocked = false;
+            try { await cycle.LoadResults(timeout.Token); }
+            catch (Exception error) when (error is InvalidOperationException or NotSupportedException or InvalidDataException) { blocked = true; }
+            Require(blocked && api.VisionReads == 0 && api.WriteCount == 0,
+                $"unexpected Vision access for setting {configuredMode}, raw mode {rawMode}");
         }
-        Require(rejected, "a successful send with incorrect W80CA feedback must fail");
+        Console.WriteLine("PASS SDC and W80BE mismatch never read AK/DK into the IPS path");
+
+        foreach (int invalid in new[] { 0, 3, -1, 10000 })
+        {
+            api.Reset();
+            bool blocked = false;
+            try { await service.PublishDistortion([3, 1], [930, -730.5, 530], invalid, timeout.Token); }
+            catch (Exception error) when (error is ArgumentException or InvalidOperationException or InvalidDataException) { blocked = true; }
+            Require(blocked && api.WriteCount == 0, $"invalid mode {invalid} must fail before the first write");
+        }
+        Console.WriteLine("PASS W80BE SDC raw 20000, decoded 2, invalid and pre-scaled modes blocked");
+
+        foreach (int address in new[] { 0x80BE, 0x80CA })
+        {
+            api.Reset();
+            api.CorruptAddress = address;
+            var rejected = false;
+            try { await service.PublishDistortion([3, 1], [930, -730.5, 530], timeout.Token); }
+            catch (InvalidOperationException error) when (error.Message.Contains($"W{address:X}", StringComparison.Ordinal))
+            {
+                rejected = api.Corrupted;
+            }
+            Require(rejected, $"a successful send with incorrect W{address:X} feedback must fail");
+        }
         Require(api.ForeignWrites == 0, "Wapage, handshake or adjacent words were touched");
-        Console.WriteLine("PASS Distortion rejects mismatched W80CA feedback and isolates non-Distortion outputs");
+        Console.WriteLine("PASS Distortion rejects mismatched W80BE/W80CA feedback and isolates non-Distortion outputs");
         guard.Dispose();
+        api.Reset();
         await VerifySettings(configRoot, manager, api);
         await RecipeDistortionWorkflowTests.Run(configRoot, manager, api);
         await AlignVisionBaseTests.Run(configRoot);
@@ -118,7 +153,7 @@ internal static class DistortionTransferTests
 
     // Give every camera and axis a unique signed reading. Check the actual input path
     // and the interpolated corrections against physical coordinates, not against ResultId.
-    private static async Task VerifyInterpolation(CInterfaceManager manager, int mask, CancellationToken token)
+    private static CAlignDistortionCycle CreateCycle(CInterfaceManager manager, int mask, int mode)
     {
         static ST_RECIPE_PARAMETER Parameter(string key, string value) => new(key, value, "mm", "", "0", Key: key);
         var recipe = new ST_RECIPE_DEFINITION("test", "test", [
@@ -129,11 +164,18 @@ internal static class DistortionTransferTests
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
         void Set(string field, object value) => typeof(CAlignDistortionCycle).GetField(field, flags)!.SetValue(cycle, value);
         Set("_recipe", recipe);
+        Set("_distortionMode", mode);
         Set("_groups", Selected(mask));
         Set("_stageYPositions", new double[] { 930, 730, 530 });
         Set("_alignKeyMargins", new ST_ALIGN_KEY_MARGINS(10, 10));
+        return cycle;
+    }
+
+    private static async Task VerifyInterpolation(CInterfaceManager manager, int mask, CancellationToken token)
+    {
+        var cycle = CreateCycle(manager, mask, 1);
         await cycle.LoadResults(token);
-        var keys = typeof(CAlignDistortionCycle).GetMethod("Keys", flags)!
+        var keys = typeof(CAlignDistortionCycle).GetMethod("Keys", BindingFlags.Instance | BindingFlags.NonPublic)!
             .CreateDelegate<Func<ST_ALIGN_INTERPOLATION_KEY[]>>(cycle)();
         var selected = keys.Where(k => k.Name.StartsWith("DK") && k.CorrectionX.HasValue).Select(k => k.Name).ToArray();
         var model = new CAlignInterpolation(keys, selected);
@@ -297,6 +339,19 @@ internal static class DistortionTransferTests
             foreach (var name in new[] { "JHMI_SETTING.csv", "Setting/Setting.csv" })
                 File.Copy(Path.Combine(configRoot, name), Path.Combine(temp.FullName, name));
             var settings = new CSettingManager(new CSettingFile(temp.FullName), null!, manager);
+            var mode = settings.LoadSection(EN_SETTING_TAB.Option).Single(p => p.Key == "DISTORTION_MODE");
+            Require(mode is { Use: true, Show: true, Group: "ALIGN", DataType: EN_RECIPE_DATA_TYPE.Int,
+                DefaultValue: "1", Min: 1, Max: 2 }, "Setting ALIGN mode metadata");
+            settings.SetValue(EN_SETTING_TAB.Option, mode.Key, "1");
+            foreach (string bad in new[] { "0", "3", "1.5", "10000", "IPS" })
+            {
+                bool blocked = false;
+                try { settings.SetValue(EN_SETTING_TAB.Option, mode.Key, bad); }
+                catch (Exception error) when (error is InvalidOperationException or InvalidDataException or ArgumentException) { blocked = true; }
+                Require(blocked && new CSettingFile(temp.FullName).Load(EN_SETTING_TAB.Option)
+                    .Single(p => p.Key == mode.Key).Value == "1", $"invalid Setting mode persisted: {bad}");
+            }
+            Console.WriteLine("PASS Setting ALIGN Distortion Mode default 1, integer validation and CSV preservation");
             const string id = "Type1_RealTest";
             temp.CreateSubdirectory("RECIPE");
             foreach (var name in new[] { "JHMI_RCP.csv", $"RECIPE/{id}.csv" })
@@ -354,16 +409,17 @@ internal static class DistortionTransferTests
                 wanted ^= index switch { 3 => 1, 2 => 2, _ => 4 };
                 CheckSelection();
                 var result = await settings.PublishRecipeDistortionAsync(id);
-                Require(result is null && api.WriteCount == 7 && api.Raw[0] == Selected(wanted).Length * 10000 &&
-                    api.Raw.Skip(4).SequenceEqual([5390000,7390000,9390000]) && api.ReadAfterWrite.All(ok => ok),
+                Require(result is null && api.WriteCount == 8 && api.Raw[0] == 10000 && api.Raw[1] == Selected(wanted).Length * 10000 &&
+                    api.Raw.Skip(5).SequenceEqual([5390000,7390000,9390000]) && api.ReadAfterWrite.All(ok => ok),
                     $"recipe mask {wanted} {result}");
                 for (int slot = 0; slot < 3; slot++)
-                    Require(api.Raw[3 - slot] == ((wanted >> slot) & 1) * 10000, $"recipe index {GateToRear[slot]}");
+                    Require(api.Raw[4 - slot] == ((wanted >> slot) & 1) * 10000, $"recipe index {GateToRear[slot]}");
             }
             Console.WriteLine("PASS Main ↔ Correction, all 8 masks both ways, CSV, no toggle writes, recipe publish and readback");
 
             // Pass actual signed 2-word frames through the production MELSEC worker.
             api.Reset();
+            api.Raw[0] = 10000;
             var vision = new CAlignLastLoadService(manager);
             var (saved, values) = await vision.SaveVisionBaseAsync(recipes, recipe, () => selectedId, EN_COMM_STATE.Online);
             correction.Update(saved, settings.CachedDistortionPositions(), settings.GetAlignKeyMargins());
@@ -381,6 +437,34 @@ internal static class DistortionTransferTests
             Require(correction.Keys.Single(k => k.Name == "AK1").BaseY == "-0.0003", "lost 4th decimal in UI");
             Console.WriteLine("PASS W10100..W1010E signed POS0 frames, production worker, Base and LastLoad precision, no write");
 
+            // Use the same choice binding as the ALIGN grid. Only the mode address changes.
+            var editor = new ST_SYSTEM_PARAMETER_ROW("ALIGN", mode.Name, mode.Value, "", mode.Description,
+                key: mode.Key, dataType: mode.DataType, min: 1, max: 2);
+            Require(editor.UsesSelectionEditor && editor.SelectionValue == "1 · IPS" &&
+                editor.ValueOptions.SequenceEqual(["1 · IPS", "2 · SDC"]), "IPS/SDC editor options");
+            editor.SelectionValue = "2 · SDC";
+            Require(editor.Value == "2" && editor.IsModified, "numeric SDC save value");
+            api.Reset();
+            var resultMode = await settings.SaveAlignOptions([mode with { Value = editor.Value }], true, false);
+            Require(resultMode is null && settings.GetDistortionMode() == 2 && api.WriteCount == 1 && api.Raw[0] == 20000 &&
+                api.ReadAfterWrite[0] && api.Raw.Skip(1).All(v => v == int.MinValue) && api.ForeignWrites == 0 &&
+                correction.LastLoadedAt is null && correction.Keys.All(k => k.LastLoadRawX is null && k.LastLoadRawY is null),
+                $"SDC mode save or stale LastLoad · {resultMode}");
+            bool refused = false;
+            try { await vision.SaveVisionBaseAsync(recipes, saved, () => selectedId, EN_COMM_STATE.Online); }
+            catch (InvalidOperationException e) when (e.Message.Contains("W80BE")) { refused = true; }
+            Require(refused && api.VisionReads == 0, "pixel frame reached Base");
+            api.Reset();
+            api.CorruptAddress = 0x80BE;
+            editor.SelectionValue = "1 · IPS";
+            resultMode = await settings.SaveAlignOptions([mode with { Value = editor.Value }], true, false);
+            Require(resultMode?.Contains("W80BE") == true && settings.GetDistortionMode() == 1 &&
+                api.Corrupted && api.WriteCount == 1, "mode mismatch failed to warn");
+            api.Reset();
+            Require(await settings.SaveAlignOptions([mode with { Value = "1" }], true, false) is null &&
+                api.WriteCount == 1 && api.Raw[0] == 10000 && api.ReadAfterWrite[0], "mode retry");
+            Console.WriteLine("PASS ALIGN mode editor, isolated W80BE save, SDC invalidation, blocked pixel Base, retry IPS");
+
             var motor = settings.LoadSection(EN_SETTING_TAB.Motor).Single(p => p.Key == "DK2_STAGE_Y_POSITION");
             Require(!motor.Show, "archived MOTOR input visible");
             const EN_SETTING_TAB tab = EN_SETTING_TAB.Option;
@@ -390,7 +474,7 @@ internal static class DistortionTransferTests
             panel.ReloadFromSettings();
             CheckSelection();
             var warning = await settings.PublishRecipeDistortionAsync(id);
-            Require(warning is null && api.Raw.Skip(4).SequenceEqual([5453088,7453088,9453088]) &&
+            Require(warning is null && api.WriteCount == 8 && api.Raw[0] == 10000 && api.Raw.Skip(5).SequenceEqual([5453088,7453088,9453088]) &&
                 panel.DistortionGroupChoices.Select(p => p.Position).SequenceEqual(["945.3088 mm","745.3088 mm","545.3088 mm"]) &&
                 api.ReadAfterWrite.All(ok => ok) && SavedMask() == wanted && api.ForeignWrites == 0,
                 "margin change / Main / PLC " + warning);
@@ -438,13 +522,15 @@ internal static class DistortionTransferTests
     {
         public readonly int[] Raw = new int[Ids.Length];
         public readonly bool[] ReadAfterWrite = new bool[Ids.Length];
-        public bool Corrupt, Corrupted;
-        public int ForeignWrites, WriteCount;
+        public int? CorruptAddress;
+        public bool Corrupted;
+        public int ForeignWrites, WriteCount, VisionReads;
 
         public void Reset()
         {
-            Corrupt = Corrupted = false;
-            WriteCount = 0;
+            CorruptAddress = null;
+            Corrupted = false;
+            WriteCount = VisionReads = 0;
             Array.Fill(Raw, int.MinValue);
             Array.Clear(ReadAfterWrite);
         }
@@ -471,6 +557,7 @@ internal static class DistortionTransferTests
             Array.Clear(data);
             if (deviceNo is >= 0x10100 and <= 0x10132)
             {
+                VisionReads++;
                 Require(deviceType == 24 && size == 4, "invalid vision frame");
                 int sample = (deviceNo - 0x10100 + 1) * ((deviceNo & 2) == 0 ? 1 : -1);
                 data[0] = unchecked((short)sample);
@@ -481,7 +568,7 @@ internal static class DistortionTransferTests
             Require(deviceType == 24 && (deviceNo & 1) == 0 && size == 4, "invalid feedback frame");
             int index = (deviceNo - First) / 2;
             int raw = Raw[index];
-            if (Corrupt && deviceNo == 0x80CA)
+            if (deviceNo == CorruptAddress)
             {
                 raw += 10000;
                 Corrupted = true;

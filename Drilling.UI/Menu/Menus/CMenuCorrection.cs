@@ -2849,6 +2849,7 @@ namespace Drilling.UI.Menu.Menus
                             CRecipeConfirmDialog.ShowCompletion("Base 저장 완료", $"{recipe.Name} 레시피에 Base 값을 저장했습니다.");
                         break;
                     case "LOAD_TO_BASE":
+                        CDistortionMode.RequireIps(_settingManager.GetDistortionMode());
                         var mode = _alignLastLoad.GetMode(CAlignBaseData.AlignParameterKeys);
                         if (mode == EN_COMM_STATE.Offline)
                             throw new InvalidOperationException("MELSEC 연결을 확인하세요. 기존 Base를 유지합니다.");
@@ -2982,6 +2983,7 @@ namespace Drilling.UI.Menu.Menus
             warn ??= (title, message) => CRecipeConfirmDialog.ShowWarning(title, message);
             var recipe = await LoadSelectedOutputViewerRecipe(CancellationToken.None, fallbackToFirst: false) ?? throw new InvalidOperationException("현재 선택된 레시피가 없습니다.");
             UpdateAlignPreview(recipe);
+            CDistortionMode.RequireIps(_settingManager.GetDistortionMode());
             var targets = AlignDistortion.LoadParameterKeys.ToArray();
             var selectionSignature = AlignDistortion.LoadSelectionSignature;
             var mode = _alignLastLoad.GetMode(targets);
@@ -3000,6 +3002,8 @@ namespace Drilling.UI.Menu.Menus
             if (_alignLastLoad.GetMode(targets) != mode)
                 throw new InvalidOperationException("MELSEC 상태가 변경되었습니다. Load를 다시 실행하세요.");
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var guard = CAlignWapageService.Enter();
+            CDistortionMode.RequireIps(_settingManager.GetDistortionMode());
             var values = simulation ? CAlignLastLoadService.CreateSimulationValues(recipe, parameterKeys: targets) : await _alignLastLoad.ReadOnlineAsync(timeout.Token, targets);
             var current = await LoadSelectedOutputViewerRecipe(CancellationToken.None, fallbackToFirst: false);
             if (current is null || !current.Id.Equals(recipe.Id, StringComparison.OrdinalIgnoreCase))
@@ -3059,6 +3063,15 @@ namespace Drilling.UI.Menu.Menus
                 return;
             }
 
+            if (action == "OFFSET_APPLY")
+            {
+                CDistortionMode.RequireIps(_settingManager.GetDistortionMode());
+                if (!AlignDistortion.LastLoadIsSimulation)
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    await _wapage.VerifyIpsModeAsync(timeout.Token);
+                }
+            }
             if (action == "OFFSET_APPLY" && tolerance is null)
                 throw new InvalidOperationException("Setting > COMMON > ALIGN의 Align Offset Tolerance를 확인해 주세요.");
             var inputSignature = AlignDistortion.OffsetInputSignature;
@@ -5302,7 +5315,11 @@ namespace Drilling.UI.Menu.Menus
             _executeBaseAction = executeBaseAction;
             _settings = settings;
             _reportError = reportError;
-            if (_settings is not null) _settings.DistortionSelectionChanged += SyncSelection;
+            if (_settings is not null)
+            {
+                _settings.DistortionSelectionChanged += SyncSelection;
+                _settings.DistortionModeChanged += InvalidateMeasurements;
+            }
             BaseActionCommand = new CButtonCommand(RunBaseAction, action => executeBaseAction is not null && !_baseActionRunning &&
                 (action?.ToString() switch
                 {
@@ -5551,6 +5568,19 @@ namespace Drilling.UI.Menu.Menus
             }
         }
 
+        private void InvalidateMeasurements()
+        {
+            if (LastLoadedAt is null || IsSavedLastLoad) return;
+            Keys = Keys.Select(key => key with
+            {
+                LastLoadX = "-", LastLoadY = "-", LastLoadRawX = null, LastLoadRawY = null
+            }).ToArray();
+            LastLoadedAt = null;
+            LastLoadIsSimulation = false;
+            _lastLoadedPositions = new Dictionary<string, (double, double)>();
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
+        }
+
         private void SyncSelection()
         {
             if (_settings is null || DkSelections.Count == 0) return;
@@ -5743,6 +5773,7 @@ namespace Drilling.UI.Menu.Menus
 
         public CAlignInterpolation CreateLoadedInterpolationModel()
         {
+            if (_settings is not null) CDistortionMode.RequireIps(_settings.GetDistortionMode());
             if (IsSavedLastLoad)
                 throw new InvalidOperationException("저장본은 조회용입니다. Load Data로 새 값을 읽고 Offset을 적용하세요.");
             if (LastLoadedAt is null)
@@ -6036,6 +6067,7 @@ namespace Drilling.UI.Menu.Menus
         private readonly Func<IReadOnlyList<ST_INTERFACE_COMM_STATUS>> _connections;
         private readonly Func<IReadOnlyList<ST_MELSEC_MAP_DATA>> _map;
         private readonly Func<string, CancellationToken, double> _read;
+        private readonly CAlignWapageService _modeReader;
         public CAlignLastLoadService(CInterfaceManager? manager) : this(() => manager?.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec) ?? [], () => manager?.Melsec.GetMapList() ?? [], (id, token) => manager?.Melsec.ReadDoubleNoLog(id, token) ?? throw new InvalidOperationException("MELSEC이 연결되어 있지 않습니다."))
         {
         }
@@ -6045,6 +6077,8 @@ namespace Drilling.UI.Menu.Menus
             _connections = connections;
             _map = map;
             _read = read;
+            _modeReader = new CAlignWapageService(map, connections, read,
+                (_, _, _) => throw new InvalidOperationException("Vision 읽기 전용입니다."));
         }
 
         public EN_COMM_STATE GetMode(IReadOnlyCollection<string>? parameterKeys = null)
@@ -6125,6 +6159,9 @@ namespace Drilling.UI.Menu.Menus
                 CMelsec.ValidateMapData(row);
             }
 
+            // The same POS addresses carry pixels for SDC. Never interpret an unknown
+            // or mismatched live controller mode as calibrated millimetres.
+            if (mode == EN_COMM_STATE.Online) await _modeReader.VerifyIpsModeAsync(token);
             var result = await Task.Run(() =>
             {
                 var values = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);

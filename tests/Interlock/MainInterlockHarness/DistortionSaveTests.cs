@@ -108,6 +108,7 @@ internal static class DistortionSaveTests
             Field("_recipe").SetValue(measurement, recipe);
             Field("_input").SetValue(measurement, new ST_STAGE_PROCESS_REQUEST("P", Id, glass, "L", input));
             Field("_groups").SetValue(measurement, groups);
+            Field("_distortionMode").SetValue(measurement, CDistortionMode.Ips);
             Field("_stageYPositions").SetValue(measurement, frame.StageYPositions);
             Field("_alignKeyMargins").SetValue(measurement, frame.AlignKeyMargins);
             Field("_results").SetValue(measurement, readings);
@@ -117,6 +118,15 @@ internal static class DistortionSaveTests
             return measurement;
         }
         var cycle = await Measured(recipes, "G", 0);
+        if (scenario == Scenario.Normal)
+        {
+            var pixel = await Measured(recipes, "SDC", 0);
+            Field("_distortionMode").SetValue(pixel, CDistortionMode.Sdc);
+            var rejected = false;
+            try { await pixel.Calculate(CancellationToken.None); }
+            catch (InvalidOperationException e) when (e.Message.Contains("SDC")) { rejected = true; }
+            Require(rejected && Field("_offsets").GetValue(pixel) is null, "SDC frame entered IPS calculation");
+        }
         await cycle.Calculate(CancellationToken.None);
         var shots = ((IReadOnlyList<ST_ALIGN_SHOT_OFFSET>)Field("_offsets").GetValue(cycle)!).ToArray();
         Require(shots.Length == 6 && shots.All(s => s.X == 0.012 && s.Y == -0.021), "calculation");

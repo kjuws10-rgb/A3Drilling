@@ -342,6 +342,8 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
 
     private static IEnumerable<ST_SETTING_FORM_ITEM> CreateAlignFormItems(string? legacyTolerance)
     {
+        yield return new("OPTION", "ALIGN", CDistortionMode.SettingKey, "Distortion Mode", EN_RECIPE_DATA_TYPE.Int,
+            "", true, true, "1", 1, 2, CDistortionMode.Description, 41);
         yield return new("OPTION", "ALIGN", CSettingManager.AlignCameraResolutionKey, CSettingManager.AlignCameraResolutionKey,
             EN_RECIPE_DATA_TYPE.Double, "mm/pixel", true, true,
             CSettingManager.DefaultAlignCameraResolution.ToString("R", CultureInfo.InvariantCulture), 0, 0,

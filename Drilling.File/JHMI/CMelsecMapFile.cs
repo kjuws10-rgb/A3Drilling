@@ -62,7 +62,7 @@
             NormalizeDistortionMap(configured);
             NormalizeDistortionLabels(configured);
             // @파일 [MELSEC] 구버전 호환 - 사용자 맵과 USE=0 예약을 보존하며 비어 있는 영역만 메모리에 보완한다.
-            foreach (var entry in CreateOpticAndWapageRows())
+            foreach (var entry in CreateSupplementalRows())
             {
                 var candidate = Parse(entry, 0);
                 if (configured.Any(row => row.Id == candidate.Id ||
@@ -202,7 +202,7 @@
                 return;
             }
 
-            CCsvParser.Write(path, Headers, CreateHandshakeRows().Concat(CreateMotorStatusRows()).Concat(CreateLatestScenarioRows()).Concat(CreateStageGlassDataRows()).Concat(CreateVisionSpecRows()).Concat(CreateOpticAndWapageRows()).Concat(CreateAlignDistortionRows()).Concat(CreateUnassignedLegacyRows()).ToArray());
+            CCsvParser.Write(path, Headers, CreateHandshakeRows().Concat(CreateMotorStatusRows()).Concat(CreateLatestScenarioRows()).Concat(CreateStageGlassDataRows()).Concat(CreateVisionSpecRows()).Concat(CreateSupplementalRows()).Concat(CreateAlignDistortionRows()).Concat(CreateUnassignedLegacyRows()).ToArray());
         }
 
         private string GetMapPath()
@@ -1761,8 +1761,12 @@
             Row("IOF_POS_ARRAY_X_1", "IF_IOF_DATA", "IOF X Array (Unused)", 0, "W8900", "DOUBLE", "OUT", "RW", "0.0001", "10000", "1000", "0", "Spec 0.10 가공 D1326:G1825; W8900~W8CE7; 좌표 500개/1000 Word; 문서에서 사용안함으로 명시; USE=0 유지; 일반 X용으로 자동 선택하지 않음", use: false),
         ];
         // Used only to create a missing map. Existing customer CSV addresses are never overwritten.
-        private static IEnumerable<IReadOnlyDictionary<string, string>> CreateOpticAndWapageRows()
+        private static IEnumerable<IReadOnlyDictionary<string, string>> CreateSupplementalRows()
         {
+            // Optional rows are backfilled in memory only when neither word is reserved.
+            yield return Row(CDistortionMode.MapId, "DISTORTION", CDistortionMode.MapId, 0, "W80BE",
+                "DOUBLE", "OUT", "RW", "0.0001", "10000", "2", "0",
+                "Distortion 측정 모드 1 = IPS (mm) / 2 = SDC (pixel) · W80BE~W80BF · signed Int32 · 쓰기 ×10000 · 읽기 ÷10000");
             // @통신 [MELSEC] OPTIC에서 보내는 1초 점멸을 여러 번 읽고 같은 주기로 운전 가능 신호를 읽는다. W400A는 배율을 적용하지 않는다.
             yield return Row("OPTIC_ALIVE", "OPTIC", "Optic Alive", 0, "W4000", "DWORD", "IN", "R",
                 "1", "1", "2", "200", "Optic PC 1초 ON/OFF");

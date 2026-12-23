@@ -190,6 +190,7 @@ namespace Drilling.Common.Managers
         }
 
         public event Action? DistortionSelectionChanged;
+        public event Action? DistortionModeChanged;
 
         // Main and Correction edit the same measurement mask. Only recipe operations and
         // the AUTO preparation step publish the conditions to the Stage PC.
@@ -206,35 +207,56 @@ namespace Drilling.Common.Managers
             {
                 using var guard = CAlignWapageService.Enter();
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                var groups = CRunOptionSettings.Read(this).DistortionGroups;
+                var options = LoadSection(EN_SETTING_TAB.Option);
+                var mode = CDistortionMode.Read(options);
+                var groups = CRunOptionSettings.Read(options).DistortionGroups;
                 var positions = await SelectedDistortionPositions(recipeId, timeout.Token).ConfigureAwait(false);
-                await new CAlignWapageService(interfaceManager).PublishDistortion(groups, positions, timeout.Token).ConfigureAwait(false);
+                await new CAlignWapageService(interfaceManager).PublishDistortion(groups, positions, mode, timeout.Token).ConfigureAwait(false);
                 CheckDistortionSelection(recipeId, positions);
                 return null;
             }
             catch (Exception ex) { return ex.Message; }
         }
 
-        public async Task<string?> SaveWapageOptions(IReadOnlyList<ST_SYSTEM_PARAMETER> edits)
+        public int GetDistortionMode() => CDistortionMode.Read(LoadSection(EN_SETTING_TAB.Option));
+
+        // Correction > Wapage must never change the active Distortion mode.
+        public Task<string?> SaveWapageOptions(IReadOnlyList<ST_SYSTEM_PARAMETER> edits) =>
+            SaveAlignOptions(edits, publishMode: false, publishWapage: true);
+
+        public async Task<string?> SaveAlignOptions(IReadOnlyList<ST_SYSTEM_PARAMETER> edits, bool publishMode, bool publishWapage)
         {
             using var guard = CAlignWapageService.Enter();
+            var previousMode = LoadSection(EN_SETTING_TAB.Option).FirstOrDefault(p =>
+                p.Key.Equals(CDistortionMode.SettingKey, StringComparison.OrdinalIgnoreCase))?.Value;
             SaveSection(EN_SETTING_TAB.Option, edits);
+            var options = LoadSection(EN_SETTING_TAB.Option);
+            var mode = CDistortionMode.Read(options);
+            if (mode.ToString(CultureInfo.InvariantCulture) != previousMode) DistortionModeChanged?.Invoke();
             var io = new CAlignWapageService(interfaceManager);
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            try
+            var warnings = new List<string>();
+            if (publishMode)
             {
-                var options = LoadSection(EN_SETTING_TAB.Option);
-                var selection = ST_WAPAGE_SELECTION.Read(options);
-                if (selection.Used)
-                    await io.SetRange(selection, CAlignWapageService.ReadRanges(options, selection), timeout.Token).ConfigureAwait(false);
-                else
-                    await io.Publish(selection, timeout.Token).ConfigureAwait(false);
-                return null;
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                try { await io.PublishDistortionMode(mode, timeout.Token).ConfigureAwait(false); }
+                catch (Exception ex) { warnings.Add($"Distortion Mode (W80BE) · {ex.Message}"); }
             }
-            catch (Exception ex)
+            if (publishWapage)
             {
-                return $"설정은 저장됐지만 MELSEC 반영을 확인하지 못했습니다. 연결 상태를 확인하고 다시 전송하세요.\nWapage · {ex.Message}";
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                try
+                {
+                    var selection = ST_WAPAGE_SELECTION.Read(options);
+                    if (selection.Used)
+                        await io.SetRange(selection, CAlignWapageService.ReadRanges(options, selection), timeout.Token).ConfigureAwait(false);
+                    else
+                        await io.Publish(selection, timeout.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) { warnings.Add($"Wapage · {ex.Message}"); }
             }
+            return warnings.Count == 0 ? null :
+                "설정은 저장됐지만 MELSEC 반영을 확인하지 못했습니다. 연결 상태를 확인하고 Setting > ALIGN에서 다시 저장하세요.\n" +
+                string.Join("\n", warnings);
         }
 
         public void SaveSection(EN_SETTING_TAB section, IReadOnlyList<ST_SYSTEM_PARAMETER> parameters, CancellationToken cancellationToken = default)
@@ -250,6 +272,7 @@ namespace Drilling.Common.Managers
                         p => string.IsNullOrWhiteSpace(p.Key) ? p.Name : p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
                     var merged = stored.Select(p => p.Use && edits.TryGetValue(p.Key, out var value)
                         ? p with { Value = value } : p).ToArray();
+                    _ = CDistortionMode.Read(merged);
                     _ = ReadMofZeroTolerance(merged);
                     var shiftRange = merged.FirstOrDefault(p => p.Key.Equals(ManualMofShiftOffsetRangeKey, StringComparison.OrdinalIgnoreCase));
                     if (shiftRange is not null && !CManualMofShiftOffset.TryParseRange(shiftRange.Value, out _))

@@ -12,6 +12,7 @@ internal static class CDistortionSignalOrder
     private static Dictionary<string, int> BuildRanks()
     {
         var ranks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        ranks[CDistortionMode.MapId] = -1; // W80BE precedes COUNT at W80C0.
         foreach (var index in CDistortionIndex.MeasurementOrder)
         {
             // COUNT, enables 1..3, absolute Stage Y targets 1..3. POS0 precedes the three DK rows.
