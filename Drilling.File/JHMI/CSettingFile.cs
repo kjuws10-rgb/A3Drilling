@@ -294,14 +294,14 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
     private static ST_SETTING_FORM_ITEM DistortionForm(int index, bool motor)
     {
         var slot = CDistortionIndex.Slot(index);
-        var label = $"{CDistortionIndex.PairLabel(index)} · POS{CDistortionIndex.ResultPosition(index)} · Rear→Gate 1→2→3";
+        var label = $"{CDistortionIndex.PairLabel(index)} · POS{CDistortionIndex.ResultPosition(index)} · 기판 Gate→Rear 1→2→3";
         var position = CDistortionIndex.MotorKey(index);
         return motor
-            ? new("MOTOR", "ALIGN", position, $"Index {index} Stage Y Position", EN_RECIPE_DATA_TYPE.Double, "mm", true, true,
+            ? new("MOTOR", "ALIGN", position, $"Index {index} Stage Y Position", EN_RECIPE_DATA_TYPE.Double, "mm", false, true,
                 (2000 - slot * 500).ToString(CultureInfo.InvariantCulture), -10000, 10000,
-                $"{label} · AK2/AK4 촬영 위치가 Stage Y=0입니다. 설계 Y=Glass Height-AK Margin Y-Stage Y", 44 + slot)
+                $"{label} · 구형 설정 보관용. 측정에는 Recipe의 AK1 기준 DK 거리를 사용합니다.", 44 + slot)
             : new("OPTION", "RUNOPTION", CDistortionIndex.UseKey(index), $"Distortion Index {index}", EN_RECIPE_DATA_TYPE.Bool, "", true, true,
-                "0", 0, 1, $"{label} · 0=미선택, 1=선택. Stage Y 위치는 MOTOR > ALIGN의 {position}에서 설정합니다.", 45 + slot);
+                "0", 0, 1, $"{label} · 0=미선택, 1=선택. Recipe의 {CDistortionIndex.PairKey(index)}에서 POS0 기준 절대 목표를 계산합니다.", 45 + slot);
     }
 
     private static IEnumerable<ST_SETTING_FORM_ITEM> CreateOffsetScaleFormItems()
@@ -480,15 +480,14 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
                     var row = Array.FindIndex(rows, r => NormalizeTab(CCsvParser.Get(r, "TAB")) == tab &&
                         CCsvParser.Get(r, "NAME").Trim().Equals(key(index), StringComparison.OrdinalIgnoreCase));
                     if (row < 0) continue;
-                    var oldFirst = 2 * CDistortionIndex.Slot(index) + 1;
-                    var oldLabel = $"Index {index} (DK{oldFirst}/DK{oldFirst + 1}) · Gate→Rear 3→2→1";
+                    var item = DistortionForm(index, motor: tab == "MOTOR");
+                    var migrated = new Dictionary<string, string>(rows[row], StringComparer.OrdinalIgnoreCase);
+                    if (tab == "MOTOR") migrated["SHOW"] = "0";
                     var description = CCsvParser.Get(rows[row], "DESCRIPTION");
-                    if (!description.Contains(oldLabel, StringComparison.Ordinal)) continue;
-                    rows[row] = new Dictionary<string, string>(rows[row], StringComparer.OrdinalIgnoreCase)
-                    {
-                        ["DESCRIPTION"] = description.Replace(oldLabel,
-                            $"{CDistortionIndex.PairLabel(index)} · POS{index} · Rear→Gate 1→2→3")
-                    };
+                    if (description.Contains("Stage Y", StringComparison.OrdinalIgnoreCase) ||
+                        description.Contains("Rear→Gate", StringComparison.Ordinal))
+                        migrated["DESCRIPTION"] = item.Description;
+                    rows[row] = migrated;
                 }
                 return;
             }
@@ -502,6 +501,7 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
                 {
                     var item = DistortionForm(index, motor: tab == "MOTOR");
                     migrated["DISPLAY NAME"] = item.DisplayName;
+                    if (tab == "MOTOR") migrated["SHOW"] = "0";
                     migrated["DESCRIPTION"] = item.Description;
                 }
                 rows[at[slot]] = migrated;

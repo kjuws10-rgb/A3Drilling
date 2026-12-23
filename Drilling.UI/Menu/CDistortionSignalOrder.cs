@@ -12,12 +12,12 @@ internal static class CDistortionSignalOrder
     private static Dictionary<string, int> BuildRanks()
     {
         var ranks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var index in CDistortionIndex.GateToRear)
+        foreach (var index in CDistortionIndex.MeasurementOrder)
         {
-            // Keep the transmitted conditions in physical address order. Results follow the Stage run.
-            var rank = CDistortionIndex.Slot(index) + 1;
+            // COUNT, enables 1..3, absolute Stage Y targets 1..3. POS0 precedes the three DK rows.
+            var rank = CDistortionIndex.TransferSlot(index) + 1;
             ranks[CDistortionIndex.EnableId(index)] = rank;
-            ranks[CDistortionIndex.PositionId(index)] = CDistortionIndex.GateToRear.Count + rank;
+            ranks[CDistortionIndex.PositionId(index)] = CDistortionIndex.MeasurementOrder.Count + rank;
             var position = CDistortionIndex.ResultPosition(index);
             foreach (var camera in new[] { 2, 4 })
             foreach (var axis in new[] { "X", "Y" })

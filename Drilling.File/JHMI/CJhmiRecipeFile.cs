@@ -485,7 +485,9 @@
             {
                 return new ST_RECIPE_PARAMETER(
                     item.DisplayName, 
-                    GetValue(values, item.Tab, item.Name, item.DefaultValue), 
+                    // Missing stored DK distances must never silently produce valid PLC targets from form defaults.
+                    GetValue(values, item.Tab, item.Name, item.Name.StartsWith("DISTORTION_PAIR", StringComparison.OrdinalIgnoreCase)
+                        ? "" : item.DefaultValue),
                     item.Unit, 
                     $"{item.Min.ToString("0.###", CultureInfo.InvariantCulture)} - {item.Max.ToString("0.###", CultureInfo.InvariantCulture)}", 
                     item.DefaultValue, 
@@ -906,19 +908,12 @@
                 if (row < 0) continue;
                 var item = form[row];
                 var first = CDistortionIndex.FirstKey(index);
-                if (legacy == null)
-                {
-                    // A 12.21 form already has indices 3/2/1, but its help text still names the old DK pair.
-                    var old = 2 * CDistortionIndex.Slot(index) + 1;
-                    form[row] = item with { Description = item.Description.Replace($"DK{old}/DK{old + 1}", $"DK{first}/DK{first + 1}") };
-                    continue;
-                }
                 form[row] = item with
                 {
                     Name = key,
                     CimName = item.CimName.Equals(item.Name, StringComparison.OrdinalIgnoreCase) ? key : item.CimName,
-                    DisplayName = $"Distortion Index {index} Design Y",
-                    Description = $"Index {index}(DK{first}/DK{first + 1})의 AK1 기준 설계 Y 거리. 촬영과 보간에는 MOTOR의 Stage Y를 사용합니다."
+                    DisplayName = legacy is null ? item.DisplayName : $"Distortion Index {index} Design Y",
+                    Description = $"Index {index} (DK{first}/DK{first + 1})의 AK1 기준 절대 Y 거리(mm). POS{index} 측정이동좌표 = AK1~AK2 거리 − 이 값."
                 };
             }
             return form;

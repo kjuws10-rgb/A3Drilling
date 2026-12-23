@@ -35,8 +35,15 @@ internal static class DistortionSettingsTests
         var settings = new CSettingFile(root.FullName);
         var run = settings.Load(option);
         var axes = settings.Load(motor);
+        static IEnumerable<double> Archived(IReadOnlyList<ST_SYSTEM_PARAMETER> rows) =>
+            new[] { 3, 2, 1 }.Select(i =>
+            {
+                var p = rows.Single(row => row.Key == $"DK{i}_STAGE_Y_POSITION");
+                Check(!p.Show && p.Use, "legacy MOTOR must be hidden and preserved");
+                return double.Parse(p.Value, System.Globalization.CultureInfo.InvariantCulture);
+            });
         Check(CRunOptionSettings.Read(run).DistortionGroups.SequenceEqual([3, 2]) &&
-            CAlignKeyGeometry.ReadStagePositions(axes).SequenceEqual([923.5, 721.5, 532.5]) &&
+            Archived(axes).SequenceEqual([923.5, 721.5, 532.5]) &&
             run.Single(p => p.Key == "RUNOPTION_DISTORTION_GROUP3_USE").Name.Contains("Index 3") &&
             axes.Single(p => p.Key == "DK1_STAGE_Y_POSITION").Name.Contains("Index 1") &&
             File.ReadAllLines(values).SequenceEqual(old), "legacy read-only migration and labels");
@@ -44,10 +51,10 @@ internal static class DistortionSettingsTests
         settings.Save(option, [run.Single(p => p.Key == "RUNOPTION_DISTORTION_GROUP3_USE") with { Value = "0" }]);
         var reloaded = new CSettingFile(root.FullName);
         Check(CRunOptionSettings.Read(reloaded.Load(option)).DistortionGroups.SequenceEqual([2]) &&
-            CAlignKeyGeometry.ReadStagePositions(reloaded.Load(motor)).SequenceEqual([923.5, 721.5, 532.5]) &&
+            Archived(reloaded.Load(motor)).SequenceEqual([923.5, 721.5, 532.5]) &&
             File.ReadAllBytes(form).SequenceEqual(original), "old form with updated settings");
         reloaded.Save(motor, [axes.Single(p => p.Key == "DK1_STAGE_Y_POSITION") with { Value = "548.75" }]);
-        Check(CAlignKeyGeometry.ReadStagePositions(reloaded.Load(motor)).SequenceEqual([923.5, 721.5, 548.75]) &&
+        Check(Archived(reloaded.Load(motor)).SequenceEqual([923.5, 721.5, 548.75]) &&
             CRunOptionSettings.Read(reloaded.Load(option)).DistortionGroups.SequenceEqual([2]) &&
             File.ReadAllBytes(form).SequenceEqual(original), "MOTOR edit after OPTION migration");
         var saved = File.ReadAllLines(values);
@@ -127,7 +134,7 @@ internal static class DistortionSettingsTests
         {
             for (int slot = 0; slot < 3; slot++)
             {
-                var key = prefix + (3 - slot);
+                var key = prefix + (1 + slot);
                 if (line.TrimStart('"').StartsWith(key, StringComparison.Ordinal))
                     return line.Replace(key, prefix + slot);
             }
@@ -136,7 +143,7 @@ internal static class DistortionSettingsTests
         File.WriteAllLines(path, old);
         var original = File.ReadAllBytes(path);
         var rows = new CMelsecMapFile(root.FullName).LoadAll().ToDictionary(row => row.Id);
-        foreach (var (index, use, position) in new[] { (3, "W80C2", "W80C8"), (2, "W80C4", "W80CA"), (1, "W80C6", "W80CC") })
+        foreach (var (index, use, position) in new[] { (1, "W80C2", "W80C8"), (2, "W80C4", "W80CA"), (3, "W80C6", "W80CC") })
         {
             var id = prefix + index;
             Check(rows[id].Address == use && rows[id].Name == id &&
@@ -144,6 +151,17 @@ internal static class DistortionSettingsTests
                 "preserve physical PLC slot " + index);
         }
         Check(!rows.ContainsKey(prefix + "0") && original.SequenceEqual(File.ReadAllBytes(path)), "read-only map upgrade");
+
+        var reversed = current.Select(line => line.Replace(prefix + "3", prefix + "X")
+            .Replace(prefix + "1", prefix + "3").Replace(prefix + "X", prefix + "1")).ToArray();
+        File.WriteAllLines(path, reversed);
+        var upgraded = new CMelsecMapFile(root.FullName).LoadAll().ToDictionary(row => row.Id);
+        foreach (var index in new[] { 1, 2, 3 })
+        {
+            var id = prefix + index;
+            Check(upgraded[id].Address == rows[id].Address && upgraded[id + "_POSITION"].Address == rows[id + "_POSITION"].Address,
+                "12.22.1 map -> POS order " + index);
+        }
 
         void RejectMap(IEnumerable<string> invalid)
         {
@@ -155,6 +173,7 @@ internal static class DistortionSettingsTests
         RejectMap(old.Select(line => line.Replace("W80C2", "W80C6")));
         RejectMap(old.Select(line => line.Replace(prefix + "0_POSITION", prefix + "3_POSITION")));
         RejectMap(current.Where(line => !(line.Contains(prefix) && line.Contains("_POSITION"))));
+        RejectMap(current.Select(line => line.Contains("_POSITION") ? line : line.Replace(prefix + "1", prefix + "X").Replace(prefix + "3", prefix + "1").Replace(prefix + "X", prefix + "3")));
         RejectMap(current.Append(old.First(line => line.Contains(prefix + "0_POSITION"))));
         Console.WriteLine("PASS Distortion legacy map, fixed addresses, mixed and missing rows");
     }

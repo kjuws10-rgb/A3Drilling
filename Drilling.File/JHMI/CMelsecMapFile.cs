@@ -76,64 +76,84 @@
             return rows;
         }
 
-        // Update only the old built-in captions. Preserve user addresses, scale, and custom notes.
-        private static void NormalizeDistortionLabels(List<ST_MELSEC_MAP_DATA> rows)
-        {
-            foreach (var index in CDistortionIndex.GateToRear)
-            {
-                var oldFirst = CDistortionIndex.Slot(index) * 2 + 1;
-                var label = CDistortionIndex.PairLabel(index);
-                var pos = CDistortionIndex.ResultPosition(index);
-                var enableId = CDistortionIndex.EnableId(index);
-                var prefix = $"DISTORTION_POS{pos}_";
-                for (var i = 0; i < rows.Count; i++)
-                {
-                    var row = rows[i];
-                    var text = row.Description;
-                    if (row.Id == enableId)
-                        text = text.Replace($"Index {index} (DK{oldFirst}/{oldFirst + 1}) 사용", $"{label} / POS{pos} 사용");
-                    else if (row.Id.StartsWith(prefix, StringComparison.Ordinal))
-                    {
-                        var oldIndex = CDistortionIndex.FromSlot(pos - 1);
-                        text = text.Replace($"Index {oldIndex} 고정 POS 유지", $"{label} / POS{pos}")
-                            .Replace("Group 고정 POS 유지", $"{label} / POS{pos}")
-                            .Replace($"Index {oldIndex} LastLoad (mm)", $"{label} / POS{pos} LastLoad (mm)");
-                    }
-                    if (text != row.Description) rows[i] = row with { Description = text };
-                }
-            }
-        }
+        private const string DistortionCount = "PROCESS_DISTORTION_COUNT";
+        private const string DistortionPrefix = "PROCESS_DISTORTION_INDEX_";
+
+        private static string DistortionConditionLabel(int index, bool position) =>
+            $"{CDistortionIndex.PairLabel(index)} / POS{index} " +
+            (position ? "POS0 기준 Stage Y 절대 목표 (mm)" : "사용 0/1");
 
         private static void NormalizeDistortionMap(List<ST_MELSEC_MAP_DATA> rows)
         {
-            var use = CDistortionIndexMigration.LegacyRows(rows, row => row.Id, "PROCESS_DISTORTION_INDEX_0",
-                CDistortionIndex.EnableId, TableName);
-            var position = CDistortionIndexMigration.LegacyRows(rows, row => row.Id, "PROCESS_DISTORTION_INDEX_0_POSITION",
-                CDistortionIndex.PositionId, TableName);
-            if (use == null && position == null)
+            // All three layouts share some IDs. Classify the entire output block before
+            // relabelling any rows. Never infer its version from CSV order or a single ID.
+            static bool IsCondition(string id) => id == DistortionCount || id.StartsWith(DistortionPrefix, StringComparison.Ordinal);
+            var byAddress = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (var i = 0; i < rows.Count; i++)
             {
-                var hasUse = rows.Any(r => r.Id == CDistortionIndex.EnableId(3));
-                var hasPosition = rows.Any(r => r.Id == CDistortionIndex.PositionId(3));
-                if (hasUse != hasPosition)
-                    throw new InvalidDataException("Distortion Index 사용 여부와 위치를 함께 설정하세요.");
-                return;
+                var row = rows[i];
+                if (!IsCondition(row.Id)) continue;
+                if (row is not { Use: true, Group: "DISTORTION", DeviceNo: 0, DataType: EN_MELSEC_DATA_TYPE.Double,
+                    Direction: EN_MELSEC_DIRECTION.Out, Access: EN_MELSEC_ACCESS.ReadWrite, Length: 2,
+                    ReadScale: 0.0001, WriteScale: 10000, PollMs: 0 } || !byAddress.TryAdd(row.Address, i))
+                    throw new InvalidDataException($"{TableName} · Distortion 송신 규격 또는 중복 주소를 확인하세요. {row.Id} / {row.Address}");
             }
-            if (use == null || position == null)
-                throw new InvalidDataException("Distortion Index 사용 여부와 위치의 MELSEC 맵 버전이 다릅니다.");
+            if (byAddress.Count == 0) return;
+            if (byAddress.Count != 7 || !byAddress.TryGetValue("W80C0", out var count) || rows[count].Id != DistortionCount)
+                throw new InvalidDataException($"{TableName} · Distortion W80C0 수량, 사용 3개 및 위치 3개를 함께 설정하세요.");
 
-            foreach (var index in CDistortionIndex.GateToRear)
+            bool Matches(int address, string id) => byAddress.TryGetValue($"W{address:X}", out var row) && rows[row].Id == id;
+            bool Layout(Func<int, int> sourceIndex) => CDistortionIndex.MeasurementOrder.All(index =>
             {
-                var slot = CDistortionIndex.Slot(index);
-                Rename(use[slot], CDistortionIndex.EnableId(index), CDistortionIndex.EnableAddress(index), $"{CDistortionIndex.PairLabel(index)} / POS{index} 사용 0/1");
-                Rename(position[slot], CDistortionIndex.PositionId(index), CDistortionIndex.PositionAddress(index), $"{CDistortionIndex.MotorKey(index)} (mm)");
+                var id = DistortionPrefix + sourceIndex(index);
+                return Matches(CDistortionIndex.EnableAddress(index), id) &&
+                       Matches(CDistortionIndex.PositionAddress(index), id + "_POSITION");
+            });
+
+            var current = Layout(index => index);
+            if (!current && !Layout(index => 4 - index) && !Layout(index => index - 1))
+                throw new InvalidDataException($"{TableName} · Distortion W80C2/4/6 및 W80C8/A/C의 Index 순서가 혼재되었거나 주소가 다릅니다.");
+
+            // Include each second word and reserved (USE=0) addresses in the conflict check.
+            var block = rows[count] with { Length = 14 };
+            var conflict = rows.FirstOrDefault(row => !IsCondition(row.Id) && row.Address.StartsWith('W') &&
+                CMelsec.OverlapsWords(block, row));
+            if (conflict is not null)
+                throw new InvalidDataException($"{TableName} · Distortion W80C0~W80CD 중복 영역입니다. {conflict.Id} / {conflict.Address}");
+            if (current) return;
+
+            // Legacy 3/2/1 and 0/1/2 maps retain their word addresses. Only upgrade in memory.
+            foreach (var index in CDistortionIndex.MeasurementOrder)
+            {
+                Rename(CDistortionIndex.EnableAddress(index), CDistortionIndex.EnableId(index), DistortionConditionLabel(index, false));
+                Rename(CDistortionIndex.PositionAddress(index), CDistortionIndex.PositionId(index), DistortionConditionLabel(index, true));
             }
-
-            void Rename(int row, string id, int address, string description)
+            void Rename(int address, string id, string description)
             {
-                var old = rows[row];
-                if (!old.Address.Equals($"W{address:X}", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException($"Distortion Index 구형 맵의 주소가 다릅니다. {old.Id} / {old.Address} 확인 필요");
-                rows[row] = old with { Id = id, Name = id, Description = description };
+                var row = byAddress[$"W{address:X}"];
+                rows[row] = rows[row] with { Id = id, Name = id, Description = description + " · signed Int32 ×10000" };
+            }
+        }
+
+        // Input words are unchanged. Update only obsolete built-in captions in memory.
+        private static void NormalizeDistortionLabels(List<ST_MELSEC_MAP_DATA> rows)
+        {
+            foreach (var index in CDistortionIndex.MeasurementOrder)
+            {
+                var pos = CDistortionIndex.ResultPosition(index);
+                var label = $"{CDistortionIndex.PairLabel(index)} / POS{pos}";
+                var prefix = $"DISTORTION_POS{pos}_";
+                var oldIndex = 4 - pos;
+                for (var i = 0; i < rows.Count; i++)
+                {
+                    var row = rows[i];
+                    if (!row.Id.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                    var text = row.Description.Replace($"Index {oldIndex} 고정 POS 유지", label)
+                        .Replace("Group 고정 POS 유지", label)
+                        .Replace($"Index {oldIndex} LastLoad (mm)", $"{label} LastLoad (mm)")
+                        .Replace("AK / DK LastLoad (mm); POS는 Group 고정", $"{label} LastLoad (mm)");
+                    if (text != row.Description) rows[i] = row with { Description = text };
+                }
             }
         }
 
@@ -1762,12 +1782,11 @@
             IReadOnlyDictionary<string, string> Value(string id, int address, string group, string direction = "OUT", string description = "") =>
                 Row(id, group, id, 0, "W" + address.ToString("X", CultureInfo.InvariantCulture), "DOUBLE", direction,
                     direction == "OUT" ? "RW" : "R", "0.0001", "10000", "2", "0", "Spec 0.12; " + description + "; 일회 읽기/쓰기; 자동 폴링 없음");
-            yield return Value("PROCESS_DISTORTION_COUNT", 0x80C0, "DISTORTION", description: "Distortion Index 수 0~3, AK 제외");
-            foreach (var index in CDistortionIndex.GateToRear)
-            {
-                yield return Value(CDistortionIndex.EnableId(index), CDistortionIndex.EnableAddress(index), "DISTORTION", description: $"{CDistortionIndex.PairLabel(index)} / POS{index} 사용 0/1");
-                yield return Value(CDistortionIndex.PositionId(index), CDistortionIndex.PositionAddress(index), "DISTORTION", description: $"{CDistortionIndex.MotorKey(index)} (mm)");
-            }
+            yield return Value(DistortionCount, 0x80C0, "DISTORTION", description: "Distortion Index 수 0~3, AK 제외");
+            foreach (var index in CDistortionIndex.MeasurementOrder)
+                yield return Value(CDistortionIndex.EnableId(index), CDistortionIndex.EnableAddress(index), "DISTORTION", description: DistortionConditionLabel(index, false));
+            foreach (var index in CDistortionIndex.MeasurementOrder)
+                yield return Value(CDistortionIndex.PositionId(index), CDistortionIndex.PositionAddress(index), "DISTORTION", description: DistortionConditionLabel(index, true));
             foreach (var signal in new[] { "ABLE", "COMPLETE" })
             {
                 var id = "HANDSHAKE_PRC_DISTORTION_" + signal;

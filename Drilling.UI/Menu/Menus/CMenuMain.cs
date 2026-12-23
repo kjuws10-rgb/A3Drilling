@@ -2445,7 +2445,7 @@
                 var source = !isSaved ? "실시간" : frame.IsLegacy ? "구버전 저장본" : "저장본";
                 var glass = string.IsNullOrWhiteSpace(frame.GlassId) ? "-" : frame.GlassId;
                 Header = $"{source}{(frame.IsSimulation ? " · SIM" : "")}    |    Recipe : {frame.Recipe.Name}    |    Glass ID : {glass}";
-                Status = $"Index {(frame.Groups.Count == 0 ? "AK Only" : string.Join(" → ", Preview.DkSelections.Where(s => s.IsSelected).Select(s => s.Index)))}    |    Last Load : {frame.LoadedAt?.ToString("yyMMdd-HH:mm:ss", CultureInfo.InvariantCulture) ?? "측정값 취득 대기"}    |    오차 : Base−Load (mm)";
+                Status = $"Index {(frame.Groups.Count == 0 ? "AK Only" : string.Join(" → ", CDistortionIndex.MeasurementOrder.Where(frame.Groups.Contains)))}    |    Last Load : {frame.LoadedAt?.ToString("yyMMdd-HH:mm:ss", CultureInfo.InvariantCulture) ?? "측정값 취득 대기"}    |    오차 : Base−Load (mm)";
             }
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
         }
@@ -3060,13 +3060,11 @@
             if (_settings is null)
                 return;
             var value = CRunOptionSettings.Read(_settings);
-            var motor = _settings.LoadSection(EN_SETTING_TAB.Motor);
-            var positions = CDistortionIndex.GateToRear.Select(index =>
-            {
-                var raw = motor.FirstOrDefault(item => item.Key.Equals(CAlignKeyGeometry.StagePositionKey(index), StringComparison.OrdinalIgnoreCase))?.Value;
-                return double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var position) && double.IsFinite(position)
-                    ? position.ToString("0.####", CultureInfo.InvariantCulture) + " mm" : "-";
-            }).ToArray();
+            double[]? targets;
+            try { targets = _settings.CachedDistortionPositions(); }
+            catch (Exception e) when (e is InvalidOperationException or System.IO.InvalidDataException) { targets = null; }
+            var positions = targets?.Select(y => y.ToString("0.####", CultureInfo.InvariantCulture) + " mm").ToArray()
+                ?? ["-", "-", "-"];
             if ((ZeroLineEnabled, CurrentGroup, FollowUpEnabled, ReviewMethod, ReviewLineCount, ReviewImmediateRetry, ReviewCountRetries) == (value.ZeroDefence, value.CurrentGroup, value.FollowUp, value.ReviewMethod == 0 ? "PtoP" : "IOF", value.ReviewLineCount, value.ImmediateRetry, value.RetryCount)
                 && _distortionGroupMask == value.DistortionGroupMask && _distortionPositions.SequenceEqual(positions))
                 return;

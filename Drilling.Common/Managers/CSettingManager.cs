@@ -150,17 +150,55 @@ namespace Drilling.Common.Managers
             return value;
         }
 
-        // The Setting screen saves the entire tab, even if the operator changed groups before Save.
+        private CRecipeManager? _distortionRecipes;
+        private Func<string>? _selectedRecipeId;
+
+        public void BindDistortionRecipe(CRecipeManager recipes, Func<string> selectedRecipeId)
+        {
+            _distortionRecipes = recipes;
+            _selectedRecipeId = selectedRecipeId;
+        }
+
+        // The Main display reads memory only. A send also checks the selected file under the recipe gate.
+        public double[]? CachedDistortionPositions()
+        {
+            if (_selectedRecipeId is null || _distortionRecipes is null) return null;
+            var recipe = _distortionRecipes.GetCachedRecipe(_selectedRecipeId());
+            return recipe is null ? null : CAlignKeyGeometry.ReadStagePositions(recipe, GetAlignKeyMargins());
+        }
+
+        private async Task<double[]> SelectedDistortionPositions(CancellationToken token)
+        {
+            var id = _selectedRecipeId?.Invoke();
+            if (string.IsNullOrWhiteSpace(id) || _distortionRecipes is null)
+                throw new InvalidOperationException("Distortion 대상 레시피를 선택하세요.");
+            var recipe = await _distortionRecipes.LoadDistortionInputs(id, token).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Distortion 레시피를 찾을 수 없습니다. {id}");
+            var targets = CAlignKeyGeometry.ReadStagePositions(recipe, GetAlignKeyMargins(token));
+            CheckDistortionSelection(id, targets);
+            return targets;
+        }
+
+        internal void CheckDistortionSelection(string id, IReadOnlyList<double> targets)
+        {
+            // Standalone cycles may have no Main panel. In the application never send a different
+            // recipe or a target different from the currently displayed recipe cache.
+            if (_selectedRecipeId is null) return;
+            if (!id.Equals(_selectedRecipeId(), StringComparison.OrdinalIgnoreCase) ||
+                CachedDistortionPositions() is not { } shown || !shown.SequenceEqual(targets))
+                throw new InvalidOperationException("선택 레시피 또는 DK 좌표가 변경되었습니다. 레시피를 다시 불러오세요.");
+        }
+
+        // The Setting screen saves the entire tab, including edits from other groups.
         public bool NeedsDistortionTransfer(EN_SETTING_TAB section, string group, IReadOnlyList<ST_SYSTEM_PARAMETER> edits)
         {
-            if (section is not (EN_SETTING_TAB.Option or EN_SETTING_TAB.Motor)) return false;
-            var motor = section == EN_SETTING_TAB.Motor;
-            var keys = CDistortionIndex.GateToRear.Select(index =>
-                motor ? CAlignKeyGeometry.StagePositionKey(index) : CDistortionIndex.UseKey(index)).ToArray();
+            if (section != EN_SETTING_TAB.Option) return false;
             var previous = LoadSection(section);
-            return edits.Any(edit => edit.Use && keys.Contains(edit.Key, StringComparer.OrdinalIgnoreCase) &&
-                (group.Equals(motor ? "ALIGN" : "RUNOPTION", StringComparison.OrdinalIgnoreCase) ||
-                 previous.FirstOrDefault(p => p.Key.Equals(edit.Key, StringComparison.OrdinalIgnoreCase))?.Value != edit.Value));
+            var flags = CDistortionIndex.MeasurementOrder.Select(CDistortionIndex.UseKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            return edits.Any(edit => edit.Use &&
+                ((flags.Contains(edit.Key) && group.Equals("RUNOPTION", StringComparison.OrdinalIgnoreCase)) ||
+                 ((flags.Contains(edit.Key) || edit.Key.Equals(CAlignKeyMarginSettings.MarginYKey, StringComparison.OrdinalIgnoreCase)) &&
+                  previous.FirstOrDefault(p => p.Key.Equals(edit.Key, StringComparison.OrdinalIgnoreCase))?.Value != edit.Value)));
         }
 
         public Task<string?> SaveWapageOptions(IReadOnlyList<ST_SYSTEM_PARAMETER> edits) =>
@@ -191,7 +229,7 @@ namespace Drilling.Common.Managers
                 try
                 {
                     var groups = CRunOptionSettings.Read(this).DistortionGroups;
-                    var positions = CAlignKeyGeometry.ReadStagePositions(LoadSection(EN_SETTING_TAB.Motor));
+                    var positions = await SelectedDistortionPositions(timeout.Token).ConfigureAwait(false);
                     await io.PublishDistortion(groups, positions, timeout.Token).ConfigureAwait(false);
                 }
                 catch (Exception ex) { warnings.Add($"Distortion · {ex.Message}"); }

@@ -19,6 +19,8 @@ public sealed partial class CJhmiRecipeFile
         // Keep the original JSON byte order for signature verification of pre-12.22.1 measurements.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? DkLayout { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool FromAk1 { get; init; }
     }
 
     private static string EncodeState(ST_RECIPE_DEFINITION recipe, ST_ALIGN_OFFSET_LOG entry)
@@ -37,7 +39,7 @@ public sealed partial class CJhmiRecipeFile
             .Where(index => readings.ContainsKey($"ALIGNBASE_DK{CDistortionIndex.FirstKey(index)}_X"))
             .Select(CDistortionIndex.Slot).ToArray();
         var state = new SavedMeasurement(entry.RunId, recipe.Id, entry.GlassId, entry.IsSimulation, at,
-            entry.StageYPositions.ToArray(), entry.AlignKeyMargins, groups, readings, "") { DkLayout = CDistortionLayout.Version };
+            entry.StageYPositions.ToArray(), entry.AlignKeyMargins, groups, readings, "") { DkLayout = CDistortionLayout.Version, FromAk1 = true };
         return JsonSerializer.Serialize(state with { Signature = Signature(recipe, state) });
     }
 
@@ -57,6 +59,7 @@ public sealed partial class CJhmiRecipeFile
         {
             var key = item.Key;
             if (key is "GLASS_SIZE_X" or "GLASS_SIZE_Y" or "MAX_CELL_NUMBER" or "PIXEL_SIZE" or "SPLITED_BEAM_COUNT" ||
+                (state.FromAk1 && key.StartsWith("DISTORTION_PAIR", StringComparison.OrdinalIgnoreCase)) ||
                 key.StartsWith("MODEL", StringComparison.OrdinalIgnoreCase) ||
                 key.StartsWith("ALIGNBASE_", StringComparison.OrdinalIgnoreCase) ||
                 key.StartsWith("CELL", StringComparison.OrdinalIgnoreCase))
@@ -86,6 +89,7 @@ public sealed partial class CJhmiRecipeFile
             var display = recipe with
             {
                 Parameters = recipe.Parameters.Where(p => p.Key is "GLASS_SIZE_X" or "GLASS_SIZE_Y" ||
+                    (data.FromAk1 && p.Key.StartsWith("DISTORTION_PAIR", StringComparison.OrdinalIgnoreCase)) ||
                     p.Key.StartsWith("ALIGNBASE_", StringComparison.OrdinalIgnoreCase)).ToArray(),
                 History = [], SavedDistortion = null, DistortionRevision = null
             };

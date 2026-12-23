@@ -80,8 +80,8 @@ internal static class CReviewGlassPreviewBuilder
         IReadOnlyList<ST_SYSTEM_PARAMETER>? settings = null
     )
     {
-        var glassWidth = ReadDouble(recipe, 500.0, "GLASS_SIZE_X");
-        var glassHeight = ReadDouble(recipe, 300.0, "GLASS_SIZE_Y");
+        var glassWidth = ReadDouble(recipe, double.NaN, "GLASS_SIZE_X");
+        var glassHeight = ReadDouble(recipe, double.NaN, "GLASS_SIZE_Y");
         if (settings is null)
         {
             return CreateErrorPreview("Setting > Common > ALIGN의 AK Margin X/Y를 불러올 수 없습니다.");
@@ -148,11 +148,7 @@ internal static class CReviewGlassPreviewBuilder
             glassHeight,
             akMarginX,
             akMarginY,
-            key =>
-            {
-                var text = settings?.FirstOrDefault(p => p.Key.Equals(key, StringComparison.OrdinalIgnoreCase))?.Value;
-                return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value) ? value : null;
-            });
+            key => ReadNullableDouble(recipe, key));
         var pixelSize = ReadDouble(recipe, 0.0, "PIXEL_SIZE");
         var splitBeamCount = ReadInt(recipe, 0, "SPLITED_BEAM_COUNT");
         var parameterMap = CreateParameterMap(recipe);

@@ -1,8 +1,8 @@
 namespace Drilling.Common.Managers;
 
 /// <summary>
-/// Condition slots and mask bits run Gate → Rear (3, 2, 1).
-/// Result POS and DK pairs run Rear → Gate (1, 2, 3), even for a partial selection.
+/// Stored geometry slots and mask bits run Gate → Rear (3, 2, 1).
+/// PLC conditions, result POS and DK pairs use fixed 1, 2, 3 slots, even for a partial selection.
 /// A public index of zero is invalid. POS0 is reserved for the four AK cameras.
 /// </summary>
 public static class CDistortionIndex
@@ -24,9 +24,11 @@ public static class CDistortionIndex
     public static int ResultPosition(int index) => Checked(index);
     public static int FromResultPosition(int position) => Checked(position);
 
-    // Stage condition addresses are fixed physical slots, independent of the result order.
-    public static int EnableAddress(int index) => 0x80C2 + 2 * Slot(index);
-    public static int PositionAddress(int index) => 0x80C8 + 2 * Slot(index);
+    // POS1 must always receive Index 1 / DK1,2, irrespective of the saved mask bit order.
+    public static IReadOnlyList<int> MeasurementOrder { get; } = Array.AsReadOnly(new[] { 1, 2, 3 });
+    public static int TransferSlot(int index) => Checked(index) - 1;
+    public static int EnableAddress(int index) => 0x80C2 + 2 * TransferSlot(index);
+    public static int PositionAddress(int index) => 0x80C8 + 2 * TransferSlot(index);
 
     private static int Checked(int index) => index is >= 1 and <= 3
         ? index : throw new ArgumentOutOfRangeException(nameof(index));

@@ -599,9 +599,9 @@ namespace Drilling.UI.Menu.Menus
             {
                 try
                 {
-                    UpdateAlignPreview(await LoadSelectedOutputViewerRecipe(cancellationToken, fallbackToFirst: false));
-                    RefreshAlignOffsetTolerance();
                     AlignDistortion.Wapage.UpdateSettings(_settingManager.LoadSection(EN_SETTING_TAB.Option, cancellationToken));
+                    RefreshAlignOffsetTolerance();
+                    UpdateAlignPreview(await LoadSelectedOutputViewerRecipe(cancellationToken, fallbackToFirst: false));
                 }
                 catch (OperationCanceledException)when (cancellationToken.IsCancellationRequested)
                 {
@@ -3084,7 +3084,7 @@ namespace Drilling.UI.Menu.Menus
             if (action == "OFFSET_APPLY" && RefreshAlignOffsetTolerance() != tolerance)
                 throw new InvalidOperationException("확인 중 Align Offset Tolerance가 변경되었습니다. 다시 Apply해 주세요.");
             if (alignKeyMargins != _settingManager.GetAlignKeyMargins() ||
-                !stageY.SequenceEqual(CAlignKeyGeometry.ReadStagePositions(_settingManager.LoadSection(EN_SETTING_TAB.Motor))))
+                !stageY.SequenceEqual(CAlignKeyGeometry.ReadStagePositions(recipe, alignKeyMargins)))
                 throw new InvalidOperationException("Stage Y 또는 AK Margin이 변경되었습니다. 키 위치를 다시 확인하세요.");
             var logFile = _alignOffsetLogFile ?? throw new InvalidOperationException("Align Offset 로그 저장 경로가 설정되지 않았습니다.");
             // Capture raw inputs before any await; UI selections may change during file I/O.
@@ -3120,10 +3120,18 @@ namespace Drilling.UI.Menu.Menus
 
         private (IReadOnlyList<double> StageY, ST_ALIGN_KEY_MARGINS Margins) UpdateAlignPreview(ST_RECIPE_DEFINITION? recipe)
         {
-            var stageY = CAlignKeyGeometry.ReadStagePositions(_settingManager.LoadSection(EN_SETTING_TAB.Motor));
             var margins = _settingManager.GetAlignKeyMargins();
-            AlignDistortion.Update(recipe, stageY, margins);
-            return (stageY, margins);
+            try
+            {
+                var stageY = recipe is null ? Array.Empty<double>() : CAlignKeyGeometry.ReadStagePositions(recipe, margins);
+                AlignDistortion.Update(recipe, stageY, margins);
+                return (stageY, margins);
+            }
+            catch (InvalidOperationException error)
+            {
+                AlignDistortion.Clear(error.Message, recipe);
+                throw;
+            }
         }
 
         private double? RefreshAlignOffsetTolerance()
@@ -5261,6 +5269,7 @@ namespace Drilling.UI.Menu.Menus
         private string _signature = "";
         private (Guid Id, DateTimeOffset At)? _savedRun;
         private IReadOnlyList<double> _stageYPositions = [];
+        private string _geometrySignature = "";
         private Rect _glassFrame;
         private IReadOnlyDictionary<string, (double X, double Y)> _lastLoadedPositions = new Dictionary<string, (double, double)>();
         private bool _baseActionRunning;
@@ -5276,7 +5285,8 @@ namespace Drilling.UI.Menu.Menus
             var first = CDistortionIndex.FirstKey(index);
             var left = Keys.Single(key => key.Name == $"DK{first}");
             var right = Keys.Single(key => key.Name == $"DK{first + 1}");
-            return new ST_ALIGN_DISTORTION_PAIR(index, left, right, Keys.Single(key => key.Name == "AK2").GlassY - left.GlassY);
+            return new ST_ALIGN_DISTORTION_PAIR(index, left, right, _stageYPositions[CDistortionIndex.Slot(index)],
+                left.GlassY - Keys.Single(key => key.Name == "AK1").GlassY);
         }).ToArray();
         private string _layoutSummary = "Recipe not loaded";
         public string Summary => _savedFrame is { } saved
@@ -5396,16 +5406,15 @@ namespace Drilling.UI.Menu.Menus
             var parameters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var parameter in recipe.Parameters)
                 if (parameter.Key.StartsWith("ALIGNBASE_", StringComparison.OrdinalIgnoreCase) ||
+                    parameter.Key.StartsWith("DISTORTION_PAIR", StringComparison.OrdinalIgnoreCase) ||
                     parameter.Key.Equals("GLASS_SIZE_X", StringComparison.OrdinalIgnoreCase) ||
                     parameter.Key.Equals("GLASS_SIZE_Y", StringComparison.OrdinalIgnoreCase))
                     parameters[parameter.Key] = parameter.Value;
-            var layoutKeys = new[]
-            {
-                "GLASS_SIZE_X",
-                "GLASS_SIZE_Y"
-            };
-            var signature = recipe.Id + "|" + recipe.Name + "|" + string.Join("|", layoutKeys.Concat(CAlignBaseData.ParameterKeys).Select(key => parameters.GetValueOrDefault(key, ""))) +
+            string[] layoutKeys = ["GLASS_SIZE_X", "GLASS_SIZE_Y", .. CDistortionIndex.MeasurementOrder.Select(CDistortionIndex.PairKey)];
+            var geometrySignature = string.Join("|", layoutKeys.Select(key => parameters.GetValueOrDefault(key, ""))) +
                 $"|AK={alignKeyMargins.Value.X:R},{alignKeyMargins.Value.Y:R}|StageY=" + string.Join(",", _stageYPositions.Select(v => v.ToString("R", CultureInfo.InvariantCulture)));
+            var signature = recipe.Id + "|" + recipe.Name + "|" + geometrySignature + "|" +
+                string.Join("|", CAlignBaseData.ParameterKeys.Select(key => parameters.GetValueOrDefault(key, "")));
             // Recipe storage validates Base and shot data. Check the current machine geometry as well.
             var saved = recipe.SavedDistortion;
             if (saved is not null && (!recipe.Id.Equals(saved.Recipe.Id, StringComparison.OrdinalIgnoreCase) ||
@@ -5418,7 +5427,7 @@ namespace Drilling.UI.Menu.Menus
             // Never replay the same saved frame over a later manual Load or a changed DK selection.
             var sameRecipe = RecipeId.Equals(recipe.Id, StringComparison.OrdinalIgnoreCase);
             var restore = run.HasValue && (!sameRecipe || _savedRun != run);
-            var keep = sameRecipe && !restore && (!IsSavedLastLoad || run.HasValue);
+            var keep = sameRecipe && _geometrySignature == geometrySignature && !restore && (!IsSavedLastLoad || run.HasValue);
             var previousLoads = keep ? Keys.ToDictionary(key => key.Name, key => (key.LastLoadX, key.LastLoadY, key.LastLoadRawX, key.LastLoadRawY), StringComparer.OrdinalIgnoreCase) : null;
             if (!sameRecipe)
                 Wapage.ResetVision();
@@ -5490,7 +5499,8 @@ namespace Drilling.UI.Menu.Menus
             _glassFrame = frame;
             Keys = keys.ToArray();
             RefreshPreviewImage();
-            _layoutSummary = $"Glass {width:0.###} × {height:0.###} mm · Stage Y 기준: AK2/AK4 = 0 mm · DK 위치: Setting > Motor > ALIGN";
+            _layoutSummary = $"Glass {width:0.###} × {height:0.###} mm · Y 절대좌표(측정이동좌표) · AK1 기준 거리(POS0 기준 Stage Y)";
+            _geometrySignature = geometrySignature;
             RecipeName = recipe.Name;
             RecipeId = recipe.Id;
             _signature = signature;
@@ -5679,14 +5689,15 @@ namespace Drilling.UI.Menu.Menus
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SettingToleranceText)));
         }
 
-        private ST_ALIGN_INTERPOLATION_KEY[] InterpolationKeys() => Keys.Select(key => new ST_ALIGN_INTERPOLATION_KEY(key.Name, key.GlassX, key.GlassY, key.BaseRawX - key.LastLoadRawX, key.BaseRawY - key.LastLoadRawY)).ToArray();
+        private ST_ALIGN_INTERPOLATION_KEY[] InterpolationKeys() => Keys.Select(key => new ST_ALIGN_INTERPOLATION_KEY(key.Name, key.GlassX, key.GlassY)
+            .WithMeasurement(key.BaseRawX, key.BaseRawY, key.LastLoadRawX, key.LastLoadRawY)).ToArray();
         private CAlignInterpolation CreateInterpolationModel()
         {
             if (Keys.Count != 10)
                 throw new InvalidOperationException("현재 레시피의 AK / DK 위치를 확인하세요.");
             var selected = LoadKeyNames;
             if (Keys.Any(key => selected.Contains(key.Name) && !key.IsInsideGlass))
-                throw new InvalidOperationException("선택한 키가 Glass 영역 밖에 있습니다. Setting > Motor > ALIGN의 Stage Y Position과 Glass Size/AK Margin을 확인하세요.");
+                throw new InvalidOperationException("선택한 키가 Glass 영역 밖에 있습니다. Recipe의 AK1 기준 DK 거리와 Glass Size/AK Margin을 확인하세요.");
             return new CAlignInterpolation(InterpolationKeys(), selected.Where(name => name.StartsWith("DK", StringComparison.Ordinal)).ToArray());
         }
 
@@ -5801,11 +5812,11 @@ namespace Drilling.UI.Menu.Menus
         public Brush KeyBrush => Left.KeyBrush;
     }
 
-    public sealed record ST_ALIGN_DISTORTION_PAIR(int Index, ST_ALIGN_DISTORTION_KEY Left, ST_ALIGN_DISTORTION_KEY Right, double StageY)
+    public sealed record ST_ALIGN_DISTORTION_PAIR(int Index, ST_ALIGN_DISTORTION_KEY Left, ST_ALIGN_DISTORTION_KEY Right, double StageY, double AbsoluteY)
     {
         public const double EditorHeight = 190;
         public string Name => $"Index {Index}";
-        public string StageYText => $"POS{CDistortionIndex.ResultPosition(Index)}    Stage Y (Setting): {StageY:0.000} mm";
+        public string StageYText => FormattableString.Invariant($"POS{Index}    Y   {AbsoluteY:0.000#}({StageY:0.000#}) mm");
         public double EditorLeft => Left.EditorLeft;
         public double EditorTop => Left.EditorTop;
         public Brush KeyBrush => Left.KeyBrush;

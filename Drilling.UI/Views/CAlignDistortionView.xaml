@@ -68,7 +68,7 @@
                     <StackPanel>
                         <TextBlock Text="Action" Style="{StaticResource PanelTitle}" FontSize="18" />
                         <TextBlock Text="Distortion Index   ·   Gate → Rear" FontSize="16" FontWeight="SemiBold" Margin="0,6,0,6"
-                                   ToolTip="측정 순서   Rear → Gate   POS1 → POS2 → POS3"
+                                   ToolTip="기판 이동   Gate → Rear   POS1 → POS2 → POS3"
                                    Foreground="{DynamicResource TextPrimaryBrush}" />
                         <ItemsControl x:Name="DkSelectItems" ItemsSource="{Binding DkSelections}">
                             <ItemsControl.ItemsPanel>
@@ -311,7 +311,8 @@
                                         <RowDefinition Height="22" />
                                     </Grid.RowDefinitions>
                                     <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="Bold" Foreground="{Binding KeyBrush}" />
-                                    <TextBlock Grid.Column="1" Grid.ColumnSpan="3" Text="{Binding StageYText}" FontSize="12"
+                                    <TextBlock Grid.Column="1" Grid.ColumnSpan="3" Text="{Binding StageYText}" FontSize="14" FontWeight="SemiBold"
+                                               ToolTip="AK1 기준 절대좌표(측정이동좌표) · 괄호 안은 CAM2·4 Align 완료 위치를 0으로 한 Stage Y입니다."
                                                HorizontalAlignment="Right" Foreground="{DynamicResource TextSecondaryBrush}" />
                                     <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding Left.Name, StringFormat='좌 · {0} (CAM2)'}"
                                                TextAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="{Binding KeyBrush}" />

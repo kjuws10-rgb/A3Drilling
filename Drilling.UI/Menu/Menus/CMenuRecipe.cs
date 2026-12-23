@@ -689,7 +689,7 @@
                 BuildGroupTabs(groups, selectedGroup), 
                 BuildCellOverviewRows(cells, allManagedItems), 
                 isCellCategory, 
-                isCellCategory ? BuildLayoutPreview(allManagedItems, cells, _selectedCellNo, optionSettings) : null, 
+                isCellCategory ? BuildLayoutPreview(allManagedItems, cells, _selectedCellNo) : null,
                 isHeadCategory, 
                 isHeadCategory ? BuildHeadPreview(allManagedItems, optionSettings, selectedGroup, _alignKeyMargins) : null, 
                 optionSettings, 
@@ -2278,7 +2278,7 @@
             return _recipeCells.FirstOrDefault(MatchesItem);
         }
 
-        private ST_RECIPE_LAYOUT_PREVIEW BuildLayoutPreview(IReadOnlyList<ST_RECIPE_PARAMETER_EDITOR_ITEM> managedItems, IReadOnlyList<ST_RECIPE_CELL_VIEW_MODEL> cells, int selectedCellNo, IReadOnlyList<ST_SYSTEM_PARAMETER>? settings = null)
+        private ST_RECIPE_LAYOUT_PREVIEW BuildLayoutPreview(IReadOnlyList<ST_RECIPE_PARAMETER_EDITOR_ITEM> managedItems, IReadOnlyList<ST_RECIPE_CELL_VIEW_MODEL> cells, int selectedCellNo)
         {
             const double canvasWidth = 860.0;
             const double canvasHeight = 430.0;
@@ -2286,23 +2286,18 @@
             const double maxTop = 50.0;
             const double maxWidth = 772.0;
             const double maxHeight = 340.0;
-            var glassWidth = ReadManagedDouble(managedItems, "GLASS_SIZE_X", 500.0);
-            var glassHeight = ReadManagedDouble(managedItems, "GLASS_SIZE_Y", 300.0);
+            var glassWidth = ReadManagedFiniteDouble(managedItems, "GLASS_SIZE_X", 0);
+            var glassHeight = ReadManagedFiniteDouble(managedItems, "GLASS_SIZE_Y", 0);
             var akMarginX = _alignKeyMargins.X;
             var akMarginY = _alignKeyMargins.Y;
             var pixelSize = ReadManagedDouble(managedItems, "PIXEL_SIZE", 0.09);
-            double? SelectValue(string key)
-            {
-                var text = (settings ?? _headPreviewSettings).FirstOrDefault(p => p.Key.Equals(key, StringComparison.OrdinalIgnoreCase))?.Value;
-                return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value) ? value : null;
-            }
-
-            var distortionKeys = CCellPreviewDrawing.CreateDistortionKeyPreviews(glassWidth, glassHeight, akMarginX, akMarginY, SelectValue);
             if (glassWidth <= 0 || glassHeight <= 0)
             {
                 return new ST_RECIPE_LAYOUT_PREVIEW(null, [], "Glass size is not valid.");
             }
 
+            var distortionKeys = CCellPreviewDrawing.CreateDistortionKeyPreviews(glassWidth, glassHeight, akMarginX, akMarginY,
+                key => ReadManagedNullableDouble(managedItems, key));
             var scale = Math.Min(maxWidth / glassWidth, maxHeight / glassHeight);
             var frameWidth = glassWidth * scale;
             var frameHeight = glassHeight * scale;
@@ -2401,6 +2396,8 @@
             var cellImage = new DrawingImage(cellDrawing);
             cellImage.Freeze();
             var summaryText = BuildLayoutPreviewSummary(cells.Count, totalShotGroupCount, glassWidth, glassHeight, invalidCellCount, expandedCellCount);
+            if (distortionKeys.Count == 0)
+                summaryText += " / DK 위치 확인 필요";
             return new ST_RECIPE_LAYOUT_PREVIEW(cellImage, translatedCellLabels, summaryText);
         }
 
@@ -3280,6 +3277,11 @@
             var error = ValidateRecipeParameters(parameters);
             if (error.Length > 0)
                 return error;
+            if (parameters.Any(p => p.Key.StartsWith("DISTORTION_PAIR", StringComparison.OrdinalIgnoreCase)))
+            {
+                try { CAlignKeyGeometry.ReadStagePositions(new("DRAFT", "DRAFT", parameters, []), _settingManager.GetAlignKeyMargins()); }
+                catch (Exception ex) when (ex is InvalidOperationException or System.IO.InvalidDataException) { return ex.Message; }
+            }
             var count = parameters.FirstOrDefault(p => p.Key == CZeroDefenceRecipePlan.CountKey)?.Value ?? "2";
             if (count is not ("2" or "4"))
                 return "0선방어 검사 개수는 2 또는 4만 가능합니다.";
@@ -3673,8 +3675,8 @@
     public sealed record ST_RECIPE_DISTORTION_KEY_ITEM(int PairIndex, ST_RECIPE_PARAMETER_EDITOR_ITEM? YItem)
     {
         private int FirstKey => CDistortionIndex.FirstKey(PairIndex);
-        public string DisplayText => $"Index {PairIndex} (DK{FirstKey}/DK{FirstKey + 1})";
-        public string YLabel => $"{DisplayText}의 AK1 기준 설계 Y 거리입니다. 촬영 Stage Y는 Setting > Motor > ALIGN에서 설정합니다.";
+        public string DisplayText => $"Index {PairIndex} · POS{CDistortionIndex.ResultPosition(PairIndex)} · DK{FirstKey}/{FirstKey + 1}";
+        public string YLabel => $"{DisplayText}\nAK1 기준 DK 절대 Y 좌표(mm)를 입력하세요.\nStage Y = 기판 높이 − 2 × AK Margin Y − 입력 거리";
     }
 
     public sealed class ST_RECIPE_CELL_OVERVIEW_ROW : CBindingBase

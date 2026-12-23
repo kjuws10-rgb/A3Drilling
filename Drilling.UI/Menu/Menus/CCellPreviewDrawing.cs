@@ -1,4 +1,5 @@
 ﻿using System.Globalization;
+using Drilling.Common.Correction;
 using Drilling.Common.Managers;
 using System.Threading;
 using System.Windows;
@@ -59,15 +60,27 @@ internal static class CCellPreviewDrawing
         }
     }
 
-    public static IReadOnlyList<ST_DISTORTION_KEY_PREVIEW> CreateDistortionKeyPreviews(double glassWidth, double glassHeight, double akMarginX, double akMarginY, Func<string, double?> readValue)
+    public static IReadOnlyList<ST_DISTORTION_KEY_PREVIEW> CreateDistortionKeyPreviews(double glassWidth, double glassHeight, double akMarginX, double akMarginY, Func<string, double?> readDistance)
     {
-        if (!double.IsFinite(glassWidth) || !double.IsFinite(glassHeight) || glassWidth <= 0 || glassHeight <= 0) return [];
-        // Never use legacy recipe DK Y fields or invent evenly spaced DK rows.
+        if (!double.IsFinite(glassWidth) || !double.IsFinite(akMarginX) || akMarginX < 0 || glassWidth <= 2 * akMarginX)
+            return [];
+
+        // Validate the transfer order, but draw the original design Y even for sub-count values.
+        var distances = CDistortionIndex.MeasurementOrder.Select(CDistortionIndex.PairKey)
+            .ToDictionary(key => key, readDistance);
+        try
+        {
+            CAlignKeyGeometry.StagePositionsFromAk1(glassHeight, akMarginY, key => distances[key]);
+        }
+        catch (InvalidOperationException)
+        {
+            // Incomplete or out-of-order inputs must not leave a misleading partial DK overlay.
+            return [];
+        }
+
         return CDistortionIndex.GateToRear.SelectMany(index =>
         {
-            var stageY = readValue(Drilling.Common.Correction.CAlignKeyGeometry.StagePositionKey(index));
-            if (stageY is not { } position || !double.IsFinite(position)) return Array.Empty<ST_DISTORTION_KEY_PREVIEW>();
-            var y = Drilling.Common.Correction.CAlignKeyGeometry.DesignY(glassHeight, akMarginY, position);
+            var y = akMarginY + distances[CDistortionIndex.PairKey(index)]!.Value;
             var left = CDistortionIndex.FirstKey(index);
             return new[] { new ST_DISTORTION_KEY_PREVIEW(left, akMarginX, y), new ST_DISTORTION_KEY_PREVIEW(left + 1, glassWidth - akMarginX, y) };
         }).ToArray();

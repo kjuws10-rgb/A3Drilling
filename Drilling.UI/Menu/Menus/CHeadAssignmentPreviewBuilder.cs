@@ -110,12 +110,6 @@ internal static class CHeadAssignmentPreviewBuilder
             return CreateRecipePreviewError(frame, cellCountValidationMessage);
         }
 
-        double? SelectValue(string key)
-        {
-            return ReadNullableDoubleAny(parameters, key);
-        }
-
-        var distortionKeys = CCellPreviewDrawing.CreateDistortionKeyPreviews(glassWidth, glassHeight, akMarginX, akMarginY, SelectValue);
         var pixelSize = ReadDoubleAny(parameters, 0.0, "PIXEL_SIZE");
         var splitBeamCount = ReadIntAny(parameters, 0, "SPLITED_BEAM_COUNT");
         var modelTypeCount = CRecipeModelPixelCountReader.ReadModelTypeCount(parameters);
@@ -219,6 +213,8 @@ internal static class CHeadAssignmentPreviewBuilder
             context.Pop();
             if (showKeys)
             {
+                var distortionKeys = CCellPreviewDrawing.CreateDistortionKeyPreviews(glassWidth, glassHeight, akMarginX, akMarginY,
+                    key => ReadNullableDoubleAny(parameters, key));
                 CCellPreviewDrawing.DrawAlignKeys(context, frame, glassWidth, glassHeight, akMarginX, akMarginY);
                 CCellPreviewDrawing.DrawDistortionKeys(context, frame, glassWidth, glassHeight, distortionKeys);
             }

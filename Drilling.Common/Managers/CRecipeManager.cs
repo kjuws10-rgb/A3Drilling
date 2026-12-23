@@ -97,12 +97,15 @@ namespace Drilling.Common.Managers
             WithRecipeOperation(() => recipeFile is IDistortionRecipeStore store
                 ? store.LoadDistortionInputs(id, token) : recipeFile.Find(id, token), token);
 
-        public ST_DISTORTION_MEASUREMENT_SNAPSHOT? GetSavedDistortion(string recipeId)
+        public ST_RECIPE_DEFINITION? GetCachedRecipe(string recipeId)
         {
             lock (_cacheLock)
                 return _recipeCache?.FirstOrDefault(recipe =>
-                    recipe.Id.Equals(recipeId, StringComparison.OrdinalIgnoreCase))?.SavedDistortion;
+                    recipe.Id.Equals(recipeId, StringComparison.OrdinalIgnoreCase));
         }
+
+        public ST_DISTORTION_MEASUREMENT_SNAPSHOT? GetSavedDistortion(string recipeId) =>
+            GetCachedRecipe(recipeId)?.SavedDistortion;
 
         public Task<ST_RECIPE_DEFINITION> SaveDistortion(ST_RECIPE_DEFINITION expected,
             ST_ALIGN_OFFSET_LOG entry, CAlignOffsetLogFileBase audit, CancellationToken token = default) =>

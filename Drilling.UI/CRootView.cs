@@ -180,6 +180,7 @@ namespace Drilling.UI
                 _selectedRecipeId = DefaultRecipeId;
             }
 
+            settingManager.BindDistortionRecipe(recipeManager, () => _selectedRecipeId);
             _viewRecipeId = _selectedRecipeId;
             CThemeManager.Apply(_currentTheme);
             global::Drilling.UI.Menu.Menus.CMenuItem BuildCMenuItem(global::Drilling.UI.Menu.Menus.EN_MENU menu)
