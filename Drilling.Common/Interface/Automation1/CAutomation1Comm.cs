@@ -637,7 +637,7 @@
                         _controller.Start();
                     }
 
-                    // Keep invalid axis names out of status polling and movement commands.
+                    // Keep invalid axis names out of status polling and movement commands. 
                     var mismatch = AxisValidator?.Invoke(Data.Number, _controller.Runtime.Axes.Select(axis => axis.AxisName).ToArray());
                     if (mismatch is not null)
                     {
