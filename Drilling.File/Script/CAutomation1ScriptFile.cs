@@ -111,7 +111,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
                 var lines = new HeadLines(writer, cancellationToken, CreateBudget(processModel.Parameters, head));
                 WriteHeadLines(lines, processModel, head, createdAt, isBufferedRun, readyRunId, laserEnabled, out suppressed[index]);
                 headScripts[index] = new ST_HEAD_SCRIPT_RESULT(head.HeadNo, head.AutomationNo, head.TaskNo,
-                    head.ScriptFileName, path, head.Shots.Count, lines.Count, createdAt) { MofTiming = lines.Timing, HasLaserExposure = lines.HasLaserExposure };
+                    head.ScriptFileName, path, head.Shots.Count, lines.Count, createdAt) { MofTiming = lines.Timing, HasLaserExposure = lines.HasLaserExposure, IsAutoLaserOff = !laserEnabled };
             });
         }
         catch (AggregateException error) when (error.InnerExceptions.Count == 1)
@@ -179,15 +179,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             cancellationToken.ThrowIfCancellationRequested();
             var newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
             var script = text.Split(newline, StringSplitOptions.None);
-            var lineCount = script.Length - (script[^1].Length == 0 ? 1 : 0);
             if (script.Take(16).Contains(SimulatorHeader) != simulatorMode)
                 throw new InvalidDataException($"HEAD {headNo:00}의 저장 스크립트와 Automation1 시뮬레이터 설정이 다릅니다. DoReady를 다시 진행해 주세요.");
-            var budget = CreateBudget(common, plan);
-            if (budget is not null)
-            {
-                ValidateReplayMotion(script, common, plan);
-                ValidateSavedEncoderWait(script, common, headNo, budget, cancellationToken);
-            }
             foreach (var line in script.Take(16))
             {
                 var marker = Regex.Match(line, @"^// MOF Ready: GlobalInteger\[\d+\], RunId=(\d+)$");
@@ -198,9 +191,19 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             readyRunId = headRunId;
             var suppressed = i + 1 < lines.Length && lines[i + 1].StartsWith(SuppressedShotLines, StringComparison.Ordinal)
                 ? lines[++i][SuppressedShotLines.Length..] : "";
-            var replayPath = PrepareMofReplay(filePath, script, laserEnabled, suppressed, newline, reader.CurrentEncoding, cancellationToken);
+            var x = ReadText(common, "GX", CreateHeadKeys(headNo, "X_AXIS"));
+            var axis = simulatorMode ? "" : ValidateAeroScriptAxisName("LASER_AXIS", ReadText(common, x, CreateHeadKeys(headNo, "LASER_AXIS")));
+            var setupChanged = !simulatorMode && PrepareLaserSetup(ref script, common, plan, axis, laserEnabled, suppressed.Length > 0);
+            var budget = CreateBudget(common, plan);
+            if (budget is not null)
+            {
+                ValidateReplayMotion(script, common, plan);
+                ValidateSavedEncoderWait(script, common, headNo, budget, cancellationToken);
+            }
+            var replayPath = PrepareMofReplay(filePath, script, laserEnabled, suppressed, setupChanged, axis, newline, reader.CurrentEncoding, cancellationToken);
+            var lineCount = script.Length - (script[^1].Length == 0 ? 1 : 0);
             heads.Add(new(headNo, controller, task, fileName, replayPath, shots, lineCount, createdAt)
-                { MofTiming = budget?.Result(), HasLaserExposure = script.Any(IsExposure) });
+                { MofTiming = budget?.Result(), HasLaserExposure = script.Any(IsExposure), IsAutoLaserOff = !laserEnabled });
         }
         var expectedHeads = processModel.HeadPlans.Where(head => ReadBool(processModel.Parameters, true, CreateHeadKeys(head.HeadNo, "USE")) && head.Shots.Count > 0).Select(head => head.HeadNo).Order().ToArray();
         if (heads.Count != int.Parse(Header("HeadScriptCount"), CultureInfo.InvariantCulture) || heads.Count == 0
@@ -211,7 +214,58 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return new(ProcessCoordinateListFileName, manifest, heads.Sum(head => head.TotalShots), createdAt, heads) { MofReadyRunId = readyRunId!.Value };
     }
 
-    private static string PrepareMofReplay(string path, string[] lines, bool laserEnabled, string suppressed,
+    private static string SavedPower(string axis, double period, double rate) =>
+        $"// MOF suppressed setup {axis} {Format(period)} {Format(rate)}";
+
+    // Replay always reads the original file. Never overwrite it or shift the indices used
+    // to restore masked shots. Only an OFF execution copy of an older/ON file needs an insert.
+    private static bool PrepareLaserSetup(ref string[] lines, IReadOnlyDictionary<string, string> common,
+        ST_HEAD_PROCESS_PLAN plan, string axis, bool enable, bool hasSuppressedShots)
+    {
+        if (enable && !hasSuppressedShots) return false;
+        var off = $"GalvoLaserOutput({axis},GalvoLaser.Off)";
+        var move = Array.FindIndex(lines, line => line.StartsWith("MoveRapid(", StringComparison.Ordinal));
+        var analog = Array.FindIndex(lines, line => line.StartsWith("AnalogOutputSet(", StringComparison.Ordinal));
+        InvalidDataException Invalid() => new($"H{plan.HeadNo:00} MOF 출력 설정이 다릅니다. DoReady를 다시 진행해 주세요.");
+        if (move < 1 || analog <= move + 1 || analog + 1 >= lines.Length ||
+            !lines[analog - 1].StartsWith($"GalvoConfigureLaserOutputPeriod({axis}, ", StringComparison.Ordinal) ||
+            !lines[analog].StartsWith($"AnalogOutputSet({axis}, 0, ", StringComparison.Ordinal) ||
+            !lines[analog + 1].StartsWith($"GalvoConfigureLaser1PulseWidth({axis}, ", StringComparison.Ordinal))
+            throw Invalid();
+
+        var period = enable ? CalculateLaserPeriod(plan.FrequencyKhz) : 0;
+        var rate = enable ? ReadDouble(common, 10.0, "LASER_OUTPUT_RATE") : 0;
+        string[] setup = [$"GalvoConfigureLaserOutputPeriod({axis}, {Format(period)})",
+            $"AnalogOutputSet({axis}, 0, {Format(rate)})", $"GalvoConfigureLaser1PulseWidth({axis}, {Format(period)})"];
+        if (enable)
+        {
+            var saved = Array.FindIndex(lines, 0, move, line => line.StartsWith("// MOF suppressed setup ", StringComparison.Ordinal));
+            if (saved < 0)
+            {
+                // Legacy OFF scripts retained all three active values. Never infer a missing setup.
+                if (!lines.AsSpan(analog - 1, 3).SequenceEqual(setup)) throw Invalid();
+                return false;
+            }
+            if (lines[saved] != SavedPower(axis, period, rate)) throw Invalid();
+            lines[saved] = "// MOF setup restored";
+        }
+        var changed = enable;
+        for (var i = 0; i < setup.Length; i++)
+        {
+            changed |= lines[analog - 1 + i] != setup[i];
+            lines[analog - 1 + i] = setup[i];
+        }
+        if (!enable && !lines.Take(move).Contains(off))
+        {
+            Array.Resize(ref lines, lines.Length + 1);
+            Array.Copy(lines, move, lines, move + 1, lines.Length - move - 1);
+            lines[move] = off;
+            changed = true;
+        }
+        return changed;
+    }
+
+    private static string PrepareMofReplay(string path, string[] lines, bool laserEnabled, string suppressed, bool setupChanged, string axis,
         string newline, Encoding encoding, CancellationToken token)
     {
         // @파일 [스크립트] Process 단독 - 직전 회차의 좌표와 RunId를 보존하고, 출력 변경이 필요할 때만 실행용 사본을 만든다.
@@ -231,17 +285,27 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         }
         else
         {
-            var changed = false;
+            var changed = setupChanged;
+            var off = $"GalvoLaserOutput({axis},GalvoLaser.Off)";
+            var on = $"GalvoLaserOutput({axis},GalvoLaser.On)";
+            // Only the generated zero-output commands are allowed in an OFF replay.
+            HashSet<string> safe = new(StringComparer.Ordinal)
+            {
+                off, $"GalvoConfigureLaserOutputPeriod({axis}, 0)", $"GalvoConfigureLaser1PulseWidth({axis}, 0)",
+                $"GalvoConfigureLaserMode({axis}, 0)", $"GalvoConfigureLaserDelays({axis}, 0.000, 0.000)",
+                $"AnalogOutputSet({axis}, 0, 0)"
+            };
             for (var i = 0; i < lines.Length; i++)
             {
                 token.ThrowIfCancellationRequested();
                 var line = lines[i];
-                if (!line.Contains("GalvoLaserOutput", StringComparison.OrdinalIgnoreCase) || line.TrimStart().StartsWith("//", StringComparison.Ordinal)) continue;
-                var output = Regex.Match(line, @"^\s*GalvoLaserOutput\s*\(\s*(\w+)\s*,\s*GalvoLaser\.(On|Off)\s*\)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-                if (!output.Success)
-                    throw new InvalidDataException($"저장된 MOF 출력 명령을 확인할 수 없습니다. DoReady를 다시 진행해 주세요. {path} ({i + 1})");
-                if (output.Groups[2].Value.Equals("Off", StringComparison.OrdinalIgnoreCase)) continue;
-                lines[i] = $"GalvoLaserOutput({output.Groups[1].Value},GalvoLaser.Off)";
+                if (line.TrimStart().StartsWith("//", StringComparison.Ordinal)) continue;
+                if (!line.Contains("Laser", StringComparison.OrdinalIgnoreCase) &&
+                    !line.Contains("Output", StringComparison.OrdinalIgnoreCase)) continue;
+                if (axis.Length == 0 || (line != on && !safe.Contains(line)))
+                    throw new InvalidDataException($"무출사 스크립트의 출력 명령을 확인해 주세요. {path} ({i + 1})");
+                if (line != on) continue;
+                lines[i] = off;
                 changed = true;
             }
             if (!changed) return path;
@@ -376,6 +440,12 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             lines.Add($"GalvoConfigureLaserOutputPeriod({laserAxis}, 0)");
             lines.Add($"GalvoConfigureLaser1PulseWidth({laserAxis}, 0)");
             lines.Add($"GalvoConfigureLaserMode({laserAxis}, 0)");
+            if (!laserEnabled)
+            {
+                lines.Add($"GalvoLaserOutput({laserAxis},GalvoLaser.Off)");
+                lines.Add(SavedPower(laserAxis, laserOutputPeriodUsec, laserOutputRate));
+                laserOutputPeriodUsec = laserOutputRate = 0;
+            }
         }
 
         lines.Add($"ParameterSetTaskValue(TaskGetIndex(), TaskParameter.MotionUpdateRate, {motionUpdateRate})");
@@ -407,7 +477,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             lines.Add($"MoveDelay([{xAxis},{yAxis}], {Format(MofSetupDelayMsec)})");
             lines.Add($"GalvoConfigureLaserOutputPeriod({laserAxis}, {Format(laserOutputPeriodUsec)})");
             lines.Add($"AnalogOutputSet({laserAxis}, 0, {Format(laserOutputRate)})");
-            // Keep 100% electrical duty; optical power is controlled separately with the ATT.
+            // Exposure uses 100% electrical duty. Dry runs keep period, width and analog output at zero.
             lines.Add($"GalvoConfigureLaser1PulseWidth({laserAxis}, {Format(laserOutputPeriodUsec)})");
             lines.Add($"GalvoConfigureLaserDelays({laserAxis}, 0.000, 0.000)");
             lines.Add($"GalvoConfigureLaserMode({laserAxis}, 0)");

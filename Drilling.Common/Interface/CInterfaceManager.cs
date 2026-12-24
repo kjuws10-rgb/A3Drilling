@@ -955,6 +955,7 @@
                 SetSimulLaserHead(number, headNo, enabled);
                 var status = CTalonLaser.Apply(EN_TALON_COMMAND.SetLaserOnOff, enabled ? 1.0 : 0.0, "", GetTalonStatus(number), simulation: true);
                 SetTalonStatus(number, status);
+                OpticSnapshots.Invalidate(EN_EQP_MODULE.TalonLaser, number);
                 return;
             }
 
@@ -990,6 +991,9 @@
             {
                 var simulated = CTalonLaser.Apply(command, parameter, "", GetTalonStatus(number), simulation: true);
                 SetTalonStatus(number, simulated);
+                // A dry-run permit must not reuse an older OFF/CLOSE sample after a SIM write.
+                if (!CTalonLaser.ExpectsResponse(command))
+                    OpticSnapshots.Invalidate(EN_EQP_MODULE.TalonLaser, number);
                 if (!suppressCommandLog)
                 {
                     WriteTalonCommandLog(interfaceData, commandText, "SIMULATION OK");

@@ -788,7 +788,8 @@
             var parameters = await LoadPreviewParameters(snapshot, cancellationToken);
             var items = LoadLiveInterlockItems(snapshot, parameters, cancellationToken);
             InterlockItem[] checks = [.. items, CInterLockManager.EvaluateOptic(interfaceManager?.Melsec), PtwItem()];
-            InterlockItems = CMainInterlockGroups.Build(checks);
+            // The final AUTO check waits for new samples after task cleanup. Do not veto it with older UI data.
+            InterlockItems = BuildWithScannerHome(checks);
             return checks.Where(item => item.Group == "PTW" ? item.BlocksAutoRun : !CMainInterlockGroups.IsOk(item)).ToArray();
         }
 
@@ -2091,7 +2092,14 @@
 
         // @보호 [MELSEC] 표시 - OPTIC을 표시하되 공통 인터락 목록은 변경하지 않는다.
         private IReadOnlyList<ST_INTERLOCK_GROUP> BuildDisplayedInterlocks(IReadOnlyList<InterlockItem> items) =>
-            CMainInterlockGroups.Build([.. items, CInterLockManager.EvaluateOptic(interfaceManager?.Melsec), PtwItem()]);
+            BuildWithScannerHome([.. items, CInterLockManager.EvaluateOptic(interfaceManager?.Melsec), PtwItem()]);
+
+        private IReadOnlyList<ST_INTERLOCK_GROUP> BuildWithScannerHome(IReadOnlyList<InterlockItem> checks)
+        {
+            var settings = settingManager.LoadSection(EN_SETTING_TAB.Option);
+            var home = CScannerAutoHome.EvaluateDisplay(settings, automationManager);
+            return CMainInterlockGroups.Build([.. checks, .. home]);
+        }
 
         private InterlockItem PtwItem()
         {

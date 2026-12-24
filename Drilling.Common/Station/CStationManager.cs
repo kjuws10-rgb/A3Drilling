@@ -347,6 +347,8 @@
     {
         // Unknown script sources require a permit. Only the writer/replay reader can prove laser OFF.
         public bool HasLaserExposure { get; init; } = true;
+        // All shots may be masked even with an energized setup. Only a dry build/replay can opt in.
+        public bool IsAutoLaserOff { get; init; }
         public CMofRunTiming? MofTiming { get; init; }
     }
     public enum EN_AEROTECH_PSO_MODE

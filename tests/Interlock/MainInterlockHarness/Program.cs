@@ -10,7 +10,7 @@ static class Program
         if (args is ["--ptw", var ptwConfig])
         {
             await PtwMapTests.Run(ptwConfig);
-            await PtwExchangeTests.Run();
+            await PtwExchangeTests.Run(ptwConfig);
             await PtwPermitTests.Run(ptwConfig);
             PtwLaserTests.Run();
             Console.WriteLine("PTW PASS");
@@ -24,6 +24,7 @@ static class Program
         if (args is ["--auto-home"])
         {
             await AutoHomeTests.Run();
+            HeadStatusTests.Run();
             return;
         }
         if (args is ["--laser-batch"])

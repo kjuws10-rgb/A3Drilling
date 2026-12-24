@@ -54,10 +54,34 @@ internal static class PtwLaserTests
             {
                 var on = writer.Build(WithOutput(true), folder).HeadScripts.Single();
                 VerifyFile(on, true);
+                var activeLines = File.ReadAllLines(on.FilePath);
                 VerifyFile(writer.LoadLatest(WithOutput(false), folder).HeadScripts.Single(), false);
+                if (!File.ReadAllLines(on.FilePath).SequenceEqual(activeLines))
+                    throw new Exception("Dry replay edited original");
                 var off = writer.Build(WithOutput(false), folder).HeadScripts.Single();
                 VerifyFile(off, false);
-                VerifyFile(writer.LoadLatest(WithOutput(true), folder).HeadScripts.Single(), true);
+                VerifyFile(writer.LoadLatest(WithOutput(false), folder).HeadScripts.Single(), false);
+                var restored = writer.LoadLatest(WithOutput(true), folder).HeadScripts.Single();
+                VerifyFile(restored, true);
+                static bool Power(string line) => line.StartsWith("AnalogOutputSet") || line.StartsWith("GalvoConfigureLaser");
+                if (!File.ReadLines(restored.FilePath).Where(Power).SequenceEqual(activeLines.Where(Power)))
+                    throw new Exception("Laser setup not preserved");
+                var different = WithOutput(true);
+                different = different with { Parameters = new Dictionary<string, string>(different.Parameters) { ["LASER_OUTPUT_RATE"] = "2.50" } };
+                try { writer.LoadLatest(different, folder); throw new Exception("Unsafe power restore"); }
+                catch (InvalidDataException) { }
+                var originalDry = File.ReadAllText(off.FilePath);
+                foreach (var command in new[] { "LaserOutputSet(GX1, 1)", "GalvoConfigureLaser1PulseWidth(GX1, 5)",
+                    "GalvoConfigureLaserMode(GX1, 1)", "GalvoLaserOutput(GX2,GalvoLaser.On)", "AnalogOutputSet(GX1, 0, 5)" })
+                {
+                    File.WriteAllText(off.FilePath, originalDry + command + Environment.NewLine);
+                    try { writer.LoadLatest(WithOutput(false), folder); throw new Exception("Unexpected output command"); }
+                    catch (InvalidDataException) { }
+                }
+                File.WriteAllText(off.FilePath, originalDry.Replace("// MOF suppressed setup", "// missing"));
+                try { writer.LoadLatest(WithOutput(true), folder); throw new Exception("Missing laser power setup"); }
+                catch (InvalidDataException) { }
+                File.WriteAllText(off.FilePath, originalDry);
                 VerifyFile(writer.Build(WithOutput(false) with { IsAutoRun = false }, "ManualMOF/" + folder).HeadScripts.Single(), true);
                 var station = new CStationProcess(offline, null!, null!, null!, writer, null!, dataDirectory: temp.FullName);
                 var permit = typeof(CStationProcess).GetMethod("RequireScriptPermit", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -111,8 +135,19 @@ internal static class PtwLaserTests
 
     private static void VerifyFile(ST_HEAD_SCRIPT_RESULT result, bool expected)
     {
-        var actual = File.ReadLines(result.FilePath).Any(line => line.Contains("GalvoLaser.On)", StringComparison.Ordinal));
-        if (expected != actual || result.HasLaserExposure != actual)
+        var lines = File.ReadAllLines(result.FilePath);
+        var actual = lines.Any(line => line.Contains("GalvoLaser.On)", StringComparison.Ordinal));
+        if (lines.Length != result.TotalLines) throw new Exception("Script line count mismatch");
+        if (!expected)
+        {
+            var move = Array.FindIndex(lines, line => line.StartsWith("MoveRapid("));
+            var off = Array.FindIndex(lines, line => line == "GalvoLaserOutput(GX1,GalvoLaser.Off)");
+            if (off < 0 || off >= move || !lines.Contains("AnalogOutputSet(GX1, 0, 0)") ||
+                lines.Any(line => (line.StartsWith("GalvoConfigureLaserOutputPeriod(") ||
+                    line.StartsWith("GalvoConfigureLaser1PulseWidth(")) && !line.EndsWith(", 0)")))
+                throw new Exception($"Live output setup in dry file {result.FileName}");
+        }
+        if (expected != actual || result.HasLaserExposure != actual || result.IsAutoLaserOff == expected)
             throw new Exception($"PTW exposure classification {result.FileName}, expected={expected}, actual={actual}");
     }
 

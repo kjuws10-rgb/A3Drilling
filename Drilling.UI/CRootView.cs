@@ -872,6 +872,7 @@ namespace Drilling.UI
                     try
                     {
                         long? approvedAbsence = null;
+                        bool approvedSimulatedTalon = false;
                         bool ApprovePtw()
                         {
                             var signal = _manager.Interface().Melsec.GetPtwSnapshot().Exist;
@@ -879,9 +880,11 @@ namespace Drilling.UI
                             if (!status.CanEnterAuto) throw new InvalidOperationException(status.EmissionBlockReason);
                             if (!status.NeedsConfirmation) return true;
                             if (signal.Value != 0) throw new InvalidOperationException("WF140 변경 · 다시 확인해 주세요.");
-                            if (approvedAbsence == signal.Zero) return true;
+                            var simulatedTalon = CInterLockManager.IsTalonSimulationBank(_manager.Interface());
+                            if (approvedAbsence == signal.Zero && approvedSimulatedTalon == simulatedTalon) return true;
                             const string title = "AUTO 전환 · 보호윈도우 없음";
                             var question = "보호윈도우가 없습니다 (WF140 = 0).\n수동 출사 예외는 AUTO에 적용되지 않습니다.\n"
+                                + (simulatedTalon ? "TALON 8대 SIM · 실제 레이저 차단 상태를 별도로 확인해 주세요.\n" : "")
                                 + (status.AutoDryRun ? "MOF Laser OFF · 무출사 동작만 가능합니다." : "Laser ON 및 출사 가공이 차단됩니다.")
                                 + "\n\nAUTO 모드로 전환하시겠습니까?";
                             var result = customConfirm?.Invoke(title, question)
@@ -889,6 +892,7 @@ namespace Drilling.UI
                             QueueStationStateLog("PROTECT_WINDOW", result ? "AUTO_APPROVED" : "AUTO_DENIED", question);
                             if (!result) return false;
                             approvedAbsence = signal.Zero;
+                            approvedSimulatedTalon = simulatedTalon;
                             return true;
                         }
                         async Task<bool> ConfirmAuto(string tasks)
@@ -910,7 +914,8 @@ namespace Drilling.UI
                             return;
                         var currentPtw = ptw.Read();
                         if (!currentPtw.CanEnterAuto || ptw.IsCounting || (currentPtw.NeedsConfirmation &&
-                            approvedAbsence != _manager.Interface().Melsec.GetPtwSnapshot().Exist.Zero))
+                            (approvedAbsence != _manager.Interface().Melsec.GetPtwSnapshot().Exist.Zero ||
+                             approvedSimulatedTalon != CInterLockManager.IsTalonSimulationBank(_manager.Interface()))))
                             throw new InvalidOperationException(currentPtw.EmissionBlockReason + " · 상태가 변경되었습니다. 다시 확인해 주세요.");
                         if (currentPtw.Absent) ptw.RequireSourcesClosed();
                         home.RequireReady(_manager.Setting().LoadSection(EN_SETTING_TAB.Option));

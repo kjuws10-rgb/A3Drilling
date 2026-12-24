@@ -271,19 +271,38 @@
 
 #region Laser·BET·ATT - 레시피 준비 판정
         public const double OpticPositionTolerance = 0.01;
-        // In a PTW-absent AUTO dry run all eight sources must be observed OFF and both
-        // optical outputs closed. The dry run never sends a device command to make this true.
+        // SIM evidence is valid only for the entire configured bank, never for one missing
+        // physical source. A valid WF140 absence and explicit OFF are checked at each use.
+        public static bool IsTalonSimulationBank(CInterfaceManager devices)
+        {
+            const EN_EQP_MODULE module = EN_EQP_MODULE.TalonLaser;
+            for (int number = 0; number < 8; number++)
+                if (devices.GetInterfaceData(module, number) is not { IsSimulation: true } ||
+                    !devices.IsSimul(module, number))
+                    return false;
+            return devices.GetInterfaceList(module).Count == 8;
+        }
+
         public static IReadOnlyList<ST_INTERLOCK_ITEM> EvaluateDryRunLasers(CInterfaceManager devices)
         {
-            var simulation = devices.IsSimulation;
+            var simulated = IsTalonSimulationBank(devices) &&
+                devices.ProtectWindow.Read() is { Absent: true, AutoDryRun: true };
             return EvaluateDryRunLasers(number =>
-                !simulation && devices.IsSimul(EN_EQP_MODULE.TalonLaser, number)
-                    ? new(null, "SIM", "실장비의 Laser 상태를 확인할 수 없습니다.", default)
-                    : devices.OpticSnapshots.GetLaser(number));
+            {
+                var source = devices.GetInterfaceData(EN_EQP_MODULE.TalonLaser, number);
+                if (source is null || source.IsSimulation != simulated ||
+                    devices.IsSimul(EN_EQP_MODULE.TalonLaser, number) != simulated)
+                    return new(null, source is null ? "N/C" : "SIM",
+                        "TALON 8대의 설정과 연결 상태, AUTO MOF Laser OFF 조건을 확인해 주세요.", default);
+                return devices.OpticSnapshots.GetLaser(number);
+            }, simulated);
         }
 
         public static IReadOnlyList<ST_INTERLOCK_ITEM> EvaluateDryRunLasers(
-            Func<int, ST_SHARED_DEVICE_SNAPSHOT<ST_LASER_STATUS>> laser)
+            Func<int, ST_SHARED_DEVICE_SNAPSHOT<ST_LASER_STATUS>> laser) => EvaluateDryRunLasers(laser, false);
+
+        private static IReadOnlyList<ST_INTERLOCK_ITEM> EvaluateDryRunLasers(
+            Func<int, ST_SHARED_DEVICE_SNAPSHOT<ST_LASER_STATUS>> laser, bool simulated)
         {
             var items = new List<ST_INTERLOCK_ITEM>(24);
             for (var head = 1; head <= 8; head++)
@@ -299,6 +318,7 @@
                 {
                     var ok = valid && asserted == false;
                     var state = !valid ? (sample.State == "OK" ? "INVALID" : sample.State) : ok ? expected : unexpected;
+                    if (simulated) state = $"SIM · {state}";
                     var detail = $"AUTO · PTW 없음 · {expected} 필요 · {state}";
                     if (!valid && !string.IsNullOrEmpty(sample.Detail)) detail += $" · {sample.Detail}";
                     items.Add(new($"H{head:00} {signal}", ok ? EN_INTERLOCK_LEVEL.Ok : EN_INTERLOCK_LEVEL.Error, state, detail)

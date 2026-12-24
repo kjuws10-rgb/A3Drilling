@@ -4280,9 +4280,12 @@
             if (problems.Count != 0) throw new InvalidOperationException(string.Join(Environment.NewLine, problems));
         }
 
+        private static bool NeedsLaserPermit(IEnumerable<ST_HEAD_SCRIPT_RESULT> scripts, bool stageAuto) =>
+            scripts.Any(head => head.HasLaserExposure || (stageAuto && !head.IsAutoLaserOff));
+
         private IDisposable? WatchScriptDispatch(IEnumerable<ST_HEAD_SCRIPT_RESULT> scripts, bool stageAuto)
         {
-            var exposure = scripts.Any(head => head.HasLaserExposure);
+            var exposure = NeedsLaserPermit(scripts, stageAuto);
             return exposure || stageAuto
                 ? _interfaceManager.ProtectWindow.WatchScriptDispatch(autoDryRun: !exposure, stageAuto: stageAuto)
                 : null;
@@ -4290,7 +4293,7 @@
 
         private void RequireScriptPermit(IEnumerable<ST_HEAD_SCRIPT_RESULT> scripts, bool stageAuto = false)
         {
-            if (scripts.Any(head => head.HasLaserExposure))
+            if (NeedsLaserPermit(scripts, stageAuto))
             {
                 if (stageAuto) _interfaceManager.ProtectWindow.RequireAutoEmission(mof: true);
                 else _interfaceManager.ProtectWindow.RequireEmission();

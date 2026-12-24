@@ -15,7 +15,7 @@ internal static class PtwExchangeTests
     private const string Flatness = "PTW_EXCHANGE_FLATNESS_COMPLETE";
     private const string Recipe = "PTW_TEST";
 
-    public static async Task Run()
+    public static async Task Run(string config)
     {
         VerifyDryRun();
         // Real worker and Recipe manager, memory-only driver and store. Never register vendor drivers.
@@ -44,6 +44,9 @@ internal static class PtwExchangeTests
             await plc.RefreshCachedValueAsync(id, token);
         }
 
+        await Input(Present, 0);
+        await PtwDryRunTests.Run(manager, config, token);
+        await Input(Present, 10000);
         var store = new MemoryRecipes();
         var errors = new List<string>();
         var exhausted = new List<ST_PROTECT_WINDOW_RETRY_EXHAUSTED>();
