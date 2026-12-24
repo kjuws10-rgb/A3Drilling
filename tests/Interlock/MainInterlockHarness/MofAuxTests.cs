@@ -94,7 +94,9 @@ internal static class MofAuxTests
         {
             var key = $"{prefix}_ENCODER_FEEDBACK_FLIP";
             var item = options.Single(p => p.Key == key);
-            Require(item.Use && item.Value == "ON" && item.DefaultValue == "ON" && saved.Contains($"OPTION,{key},ON"), key);
+            // The common fallback can be OFF. Explicit H01..H08 settings take precedence.
+            var expected = prefix == "SCAN" ? "OFF" : "ON";
+            Require(item.Use && item.Value == expected && item.DefaultValue == "ON" && saved.Contains($"OPTION,{key},{expected}"), key);
         }
 
         Require(!options.Any(p => p.Key == "SCAN_ENCODER_SCALE"), "Retired scale exposed in settings.");

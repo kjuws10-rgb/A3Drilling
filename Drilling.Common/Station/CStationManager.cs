@@ -71,7 +71,7 @@
             return _processStation.Current;
         }
 
-        public IReadOnlyList<ST_INTERLOCK_ITEM> GetLiveInterlockItems(IReadOnlyDictionary<string, string> parameters, CancellationToken cancellationToken = default) => _processStation.GetLiveInterlockItems(parameters, cancellationToken);
+        public IReadOnlyList<ST_INTERLOCK_ITEM> GetLiveInterlockItems(IReadOnlyDictionary<string, string> parameters, CancellationToken cancellationToken = default, bool forAuto = true) => _processStation.GetLiveInterlockItems(parameters, cancellationToken, forAuto);
         public IReadOnlyList<ST_INTERLOCK_ITEM> GetLiveInterlockItems(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -343,7 +343,12 @@
         public long MofReadyRunId { get; init; }
     }
 
-    public sealed record ST_HEAD_SCRIPT_RESULT(int HeadNo, int AutomationNo, int TaskNo, string FileName, string FilePath, int TotalShots, int TotalLines, DateTimeOffset CreatedAt);
+    public sealed record ST_HEAD_SCRIPT_RESULT(int HeadNo, int AutomationNo, int TaskNo, string FileName, string FilePath, int TotalShots, int TotalLines, DateTimeOffset CreatedAt)
+    {
+        // Unknown script sources require a permit. Only the writer/replay reader can prove laser OFF.
+        public bool HasLaserExposure { get; init; } = true;
+        public CMofRunTiming? MofTiming { get; init; }
+    }
     public enum EN_AEROTECH_PSO_MODE
     {
         Unused = 0,

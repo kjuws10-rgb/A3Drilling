@@ -11,7 +11,7 @@ using Drilling.Common.Review;
 using Drilling.File.Parser;
 
 namespace Drilling.File.JHMI;
-public sealed class CSettingFile(string configRoot) : CSettingFileBase
+public sealed partial class CSettingFile(string configRoot) : CSettingFileBase
 {
     private static readonly IReadOnlyList<string> FormHeaders = ["TAB", "GROUP", "NAME", "DISPLAY NAME", "DATA TYPE", "UNIT", "SHOW", "USE", "VALUE", "MIN", "MAX", "DESCRIPTION"];
     private static readonly IReadOnlyList<string> ValueHeaders = ["TAB", "NAME", "VALUE"];
@@ -249,6 +249,9 @@ public sealed class CSettingFile(string configRoot) : CSettingFileBase
             .Append(new ST_SETTING_FORM_ITEM(
                 "OPTION", "TEST", CSettingManager.AutoRunMofLaserKey, "AutoRun Mof Laser ON OFF", EN_RECIPE_DATA_TYPE.Bool, "", true, true,
                 "OFF", 0, 1, "평가기간 오토런 내 Mof시 Laser ON 여부 ( ON = LASER ON / OFF - LASER OFF)", 57))
+            .Append(new ST_SETTING_FORM_ITEM(
+                "OPTION", "TEST", Drilling.Common.Automation.CProtectWindowPermit.OptionKey, "PTW Manual Emission Exception", EN_RECIPE_DATA_TYPE.Bool, "", true, true,
+                "OFF", 0, 1, "기본 OFF · ON은 보호윈도우가 없을 때 수동 작업별 경고 확인 후 해당 작업만 허용합니다. AUTO 출사 및 통신 이상은 예외 불가", 59))
             .Append(new ST_SETTING_FORM_ITEM(
                 "OPTION", "TEST", CSettingManager.ManualMofShiftOffsetRangeKey, CManualMofShiftOffset.RangeName, EN_RECIPE_DATA_TYPE.Double, "mm", true, true,
                 CManualMofShiftOffset.DefaultRange.ToString(CultureInfo.InvariantCulture), 0, double.MaxValue,

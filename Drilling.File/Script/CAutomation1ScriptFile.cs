@@ -108,10 +108,10 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
                 var head = activeHeads[index];
                 var path = Path.Combine(targetDirectory, head.ScriptFileName);
                 using var writer = new StreamWriter(path, false, Encoding.UTF8, 32768);
-                var lines = new HeadLines(writer, cancellationToken);
+                var lines = new HeadLines(writer, cancellationToken, CreateBudget(processModel.Parameters, head));
                 WriteHeadLines(lines, processModel, head, createdAt, isBufferedRun, readyRunId, laserEnabled, out suppressed[index]);
                 headScripts[index] = new ST_HEAD_SCRIPT_RESULT(head.HeadNo, head.AutomationNo, head.TaskNo,
-                    head.ScriptFileName, path, head.Shots.Count, lines.Count, createdAt);
+                    head.ScriptFileName, path, head.Shots.Count, lines.Count, createdAt) { MofTiming = lines.Timing, HasLaserExposure = lines.HasLaserExposure };
             });
         }
         catch (AggregateException error) when (error.InnerExceptions.Count == 1)
@@ -182,8 +182,12 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             var lineCount = script.Length - (script[^1].Length == 0 ? 1 : 0);
             if (script.Take(16).Contains(SimulatorHeader) != simulatorMode)
                 throw new InvalidDataException($"HEAD {headNo:00}의 저장 스크립트와 Automation1 시뮬레이터 설정이 다릅니다. DoReady를 다시 진행해 주세요.");
-            if (!simulatorMode)
-                ValidateSavedEncoderWait(script, common, headNo, cancellationToken);
+            var budget = CreateBudget(common, plan);
+            if (budget is not null)
+            {
+                ValidateReplayMotion(script, common, plan);
+                ValidateSavedEncoderWait(script, common, headNo, budget, cancellationToken);
+            }
             foreach (var line in script.Take(16))
             {
                 var marker = Regex.Match(line, @"^// MOF Ready: GlobalInteger\[\d+\], RunId=(\d+)$");
@@ -195,7 +199,8 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             var suppressed = i + 1 < lines.Length && lines[i + 1].StartsWith(SuppressedShotLines, StringComparison.Ordinal)
                 ? lines[++i][SuppressedShotLines.Length..] : "";
             var replayPath = PrepareMofReplay(filePath, script, laserEnabled, suppressed, newline, reader.CurrentEncoding, cancellationToken);
-            heads.Add(new(headNo, controller, task, fileName, replayPath, shots, lineCount, createdAt));
+            heads.Add(new(headNo, controller, task, fileName, replayPath, shots, lineCount, createdAt)
+                { MofTiming = budget?.Result(), HasLaserExposure = script.Any(IsExposure) });
         }
         var expectedHeads = processModel.HeadPlans.Where(head => ReadBool(processModel.Parameters, true, CreateHeadKeys(head.HeadNo, "USE")) && head.Shots.Count > 0).Select(head => head.HeadNo).Order().ToArray();
         if (heads.Count != int.Parse(Header("HeadScriptCount"), CultureInfo.InvariantCulture) || heads.Count == 0
@@ -270,14 +275,23 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return !model.IsAutoRun || ReadOnOff(model.Parameters, false, [CSettingManager.AutoRunMofLaserKey]);
     }
 
+    private static bool IsExposure(string line) =>
+        (line.Contains("GalvoLaser.On", StringComparison.OrdinalIgnoreCase) ||
+         line.Contains("GalvoLaser.Auto", StringComparison.OrdinalIgnoreCase)) &&
+        !line.AsSpan().TrimStart().StartsWith("//", StringComparison.Ordinal);
+
     // Keep the same 1-based suppressed-line references without retaining millions of strings.
-    private sealed class HeadLines(StreamWriter writer, CancellationToken token)
+    private sealed class HeadLines(StreamWriter writer, CancellationToken token, CMofCycleBudget? budget)
     {
+        public CMofRunTiming? Timing => budget?.Result();
+        public bool HasLaserExposure { get; private set; }
         public int Count { get; private set; }
         public void Add(string command)
         {
             if ((Count & 1023) == 0) token.ThrowIfCancellationRequested();
             writer.WriteLine(command);
+            if (!HasLaserExposure && IsExposure(command)) HasLaserExposure = true;
+            budget?.Observe(command, Count + 1);
             Count++;
         }
     }
@@ -859,8 +873,36 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
     private static string EncoderScaleCommand(string axis, double scale) =>
         $"GalvoEncoderScaleFactorSet({axis}, ParameterGetAxisValue({axis}, AxisParameter.CountsPerUnit) / {Format(scale)})";
 
+    private static CMofCycleBudget? CreateBudget(IReadOnlyDictionary<string, string> common, ST_HEAD_PROCESS_PLAN head)
+    {
+        if (ReadBool(common, false, Automation1SimulatorUseKey)) return null;
+        var (_, scale) = CScanEncoderScale.Resolve(common, head.HeadNo);
+        var stage = ReadDouble(common, double.NaN, "STAGE_SPEED");
+        var height = ReadDouble(common, double.NaN, CreateHeadKeys(head.HeadNo, "SCAN_FIELD_HEIGHT_Y"));
+        return new(head.HeadNo, stage, ToAutomationSpeed(head.JumpSpeed), Math.Abs(scale), height);
+    }
+
+    // Process-only can otherwise keep running an old low-speed script after a recipe correction.
+    private static void ValidateReplayMotion(string[] script, IReadOnlyDictionary<string, string> common, ST_HEAD_PROCESS_PLAN head)
+    {
+        var n = head.HeadNo;
+        var header = script.TakeWhile(line => !line.StartsWith("MoveRapid(", StringComparison.Ordinal)).ToArray();
+        var x = ReadText(common, "GX", CreateHeadKeys(n, "X_AXIS"));
+        var y = ReadText(common, "GY", CreateHeadKeys(n, "Y_AXIS"));
+        var jump = Format(ToAutomationSpeed(head.JumpSpeed));
+        var on = Format(ReadDouble(common, 0.8, CreateHeadKeys(n, "LASER_ON_DELAY")));
+        var off = Format(ReadDouble(common, 0.2, CreateHeadKeys(n, "LASER_OFF_DELAY")));
+        if (!header.Contains($"// LaserOnDelay={on} msec LaserOffDelay={off} msec")
+            || !header.Where(line => line.StartsWith("SetupAxisSpeed(", StringComparison.Ordinal))
+                .SequenceEqual([$"SetupAxisSpeed({x}, {jump})", $"SetupAxisSpeed({y}, {jump})"])
+            || !header.Where(line => line.StartsWith("SetupAxisRampValue(", StringComparison.Ordinal))
+                .SequenceEqual([$"SetupAxisRampValue([{x}], RampMode.Rate, {Format(head.ScannerXRampRate)})",
+                    $"SetupAxisRampValue([{y}], RampMode.Rate, {Format(head.ScannerYRampRate)})"]))
+            throw new InvalidDataException($"H{n:00} 저장본의 Jump · Ramp · 조사 지연이 현재 레시피와 다릅니다. DoReady를 다시 진행하세요.");
+    }
+
     private static void ValidateSavedEncoderWait(string[] script, IReadOnlyDictionary<string, string> common,
-        int headNo, CancellationToken token)
+        int headNo, CMofCycleBudget budget, CancellationToken token)
     {
         // Process 단독 실행은 저장 파일을 재사용한다. 이전 방향으로 생성된 파일을 그대로 전송하지 않는다.
         var flip = ReadEncoderFeedbackFlip(common, headNo);
@@ -880,6 +922,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         {
             token.ThrowIfCancellationRequested();
             var line = script[i];
+            budget.Observe(line, i + 1);
             if (line.StartsWith("GalvoEncoderScaleFactorSet(", StringComparison.Ordinal)
                 && !line.EndsWith(", 0)", StringComparison.Ordinal))
             {

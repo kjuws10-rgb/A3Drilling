@@ -248,6 +248,7 @@
                 "SEQ_DISTORTION_DISTORTION_SAVE_NG" => 1307,
                 "SEQ_PROCESS_PROCESS_MOF_ZERO_NG" => 1223,
                 "SEQ_PROCESS_PROCESS_TASK_RUN_NG" => 1224,
+                "SEQ_PROCESS_PROCESS_MACHINING_INSPECTION_NG" => 1225,
                 "SEQ_PROCESS_PROCESS_SIGNALS_CLEAR_NG" => 1229,
                 _ => 0
             };
@@ -255,7 +256,9 @@
                 rows.FirstOrDefault(row => row.Id == id) is { } definition && definition.Code == code)
             {
                 // 현재 알람과 이력에만 실패 지점을 남긴다. 원본 정의와 다른 알람은 유지한다.
-                SetAlarm(definition with { Cause = $"{definition.Cause} · {SequenceDetail(error, definition.Code)}" });
+                var detail = SequenceDetail(error, definition.Code);
+                if (detail.Length == 0) SetAlarm(id);
+                else SetAlarm(definition with { Cause = $"{definition.Cause} · {detail}" });
                 return;
             }
             SetAlarm(id);
@@ -263,6 +266,19 @@
 
         private static string SequenceDetail(Exception error, int code)
         {
+            // Fault snapshots follow the SDK message and file path. Show only the axis,
+            // direction and numeric readings. Keep the original 1225 definition otherwise.
+            if (code is 1224 or 1225)
+            {
+                var fault = System.Text.RegularExpressions.Regex.Match(error.Message,
+                    @"\b([A-Za-z][A-Za-z0-9_]{0,31}) AxisFault=FAULT\s+0x[0-9a-fA-F]+ [^·\r\n]{0,256}?\b(Ccw|Cw)SoftwareLimitFault\b[^·\r\n]{0,128}? PCMD=([-+0-9.Ee]+) FPOS=[-+0-9.Ee]+ AUX=([-+0-9.Ee]+)");
+                if (fault.Success)
+                {
+                    var direction = fault.Groups[2].Value == "Ccw" ? "CCW 하한" : "CW 상한";
+                    return $"{fault.Groups[1].Value} 소프트웨어 {direction} · PCMD={fault.Groups[3].Value} · AUX={fault.Groups[4].Value}";
+                }
+                if (code == 1225) return "";
+            }
             var reason = error switch
             {
                 AggregateException group when code == 1229 => group.Flatten().InnerExceptions.FirstOrDefault()?.Message ?? "",

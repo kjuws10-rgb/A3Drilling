@@ -12,7 +12,7 @@ internal static class ProcessAbleDelayTests
     {
         foreach (var scenario in Enum.GetValues<Scenario>())
             await Check(scenario);
-        Console.WriteLine("PASS AUTO Process ABLE held for 30 s after RUN, STOP, lost ABLE, early START/COMPLETE, Task fault and cleanup");
+        Console.WriteLine("PASS AUTO Process ABLE after verification, STOP, lost ABLE, early START/COMPLETE, Task fault and cleanup");
     }
 
     private static async Task Check(Scenario scenario)
@@ -42,6 +42,10 @@ internal static class ProcessAbleDelayTests
             return Task.CompletedTask;
         }
         static Task Done(CancellationToken _) => Task.CompletedTask;
+        // Production rechecks controller readiness just before ABLE. Pause exactly there,
+        // instead of waiting for the retired PROCESS_ABLE_DELAY state.
+        var verifying = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var sequence = new CStageRequestSequence(Read, Write, new(), _ => { },
             stopTasks: _ => { stops++; return Task.CompletedTask; },
             checkActiveWork: () =>
@@ -49,7 +53,12 @@ internal static class ProcessAbleDelayTests
                 if (Volatile.Read(ref fault) != 0) throw new InvalidOperationException("H05 A1/T1 simulated Task fault");
             },
             processMachining: _ => { machining++; return Task.CompletedTask; },
-            readOpticPermit: () => new(true, 0L));
+            readOpticPermit: () => new(true, 0L),
+            verifyBeforeProcessAble: token =>
+            {
+                verifying.SetResult();
+                return release.Task.WaitAsync(token);
+            });
         sequence.Failed += _ => failures++;
 
         async Task WaitFor(string? state, int timeoutSeconds)
@@ -72,7 +81,8 @@ internal static class ProcessAbleDelayTests
                 elapsed.Restart();
                 return Task.CompletedTask;
             }, loadLatestScripts: Done);
-            await WaitFor("PROCESS_ABLE_DELAY", 10);
+            await verifying.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Require(high.Count == 0, "output went high before final controller verification");
             Require(!sequence.Status.ReadyForProcess, "ready was published before ABLE");
             switch (scenario)
             {
@@ -82,13 +92,17 @@ internal static class ProcessAbleDelayTests
                 case Scenario.TaskFault: Volatile.Write(ref fault, 1); break;
                 case Scenario.Normal:
                     // Leave STG START low and stop only after the PC has confirmed ABLE.
-                    await WaitFor("PROCESS_WAIT_START", 65);
+                    release.SetResult();
+                    await WaitFor("PROCESS_WAIT_START", 10);
                     Require(sequence.Status.ReadyForProcess && words[PrcProcessAble] == 1, "missing confirmed ABLE");
                     break;
                 case Scenario.Stop: break;
             }
             if (scenario is not (Scenario.Stop or Scenario.Normal))
+            {
+                release.SetResult();
                 await WaitFor(null, 10);
+            }
         }
         finally
         {
@@ -103,9 +117,9 @@ internal static class ProcessAbleDelayTests
         if (scenario == Scenario.Normal)
         {
             Require(high.Count == 1 && high[0].Id == PrcProcessAble, "unexpected output before Stage START");
-            Require(high[0].At >= TimeSpan.FromSeconds(30), $"early ABLE at {high[0].At.TotalSeconds:F3} s");
+            Require(release.Task.IsCompletedSuccessfully, "missing verification");
             Console.WriteLine($"PASS PRC PROCESS ABLE ON at {high[0].At.TotalSeconds:F3} s after simulated RUN");
         }
-        else Require(high.Count == 0, "Process output went high during interrupted delay");
+        else Require(high.Count == 0, "Process output went high during interrupted verification");
     }
 }

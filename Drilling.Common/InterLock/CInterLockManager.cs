@@ -271,15 +271,58 @@
 
 #region Laser·BET·ATT - 레시피 준비 판정
         public const double OpticPositionTolerance = 0.01;
+        // In a PTW-absent AUTO dry run all eight sources must be observed OFF and both
+        // optical outputs closed. The dry run never sends a device command to make this true.
+        public static IReadOnlyList<ST_INTERLOCK_ITEM> EvaluateDryRunLasers(CInterfaceManager devices)
+        {
+            var simulation = devices.IsSimulation;
+            return EvaluateDryRunLasers(number =>
+                !simulation && devices.IsSimul(EN_EQP_MODULE.TalonLaser, number)
+                    ? new(null, "SIM", "실장비의 Laser 상태를 확인할 수 없습니다.", default)
+                    : devices.OpticSnapshots.GetLaser(number));
+        }
+
+        public static IReadOnlyList<ST_INTERLOCK_ITEM> EvaluateDryRunLasers(
+            Func<int, ST_SHARED_DEVICE_SNAPSHOT<ST_LASER_STATUS>> laser)
+        {
+            var items = new List<ST_INTERLOCK_ITEM>(24);
+            for (var head = 1; head <= 8; head++)
+            {
+                var sample = laser(head - 1);
+                var value = sample.Value;
+                var age = DateTimeOffset.UtcNow - sample.UpdatedAt;
+                var valid = sample.State == "OK" && value is not null &&
+                    value.Talon is { LastError: EN_TALON_ERROR.Ok } talon &&
+                    talon.LaserOn == value.PowerOn && talon.ShutterOpen == value.ShutterOpen && talon.GateOpen == value.GateOn &&
+                    age >= TimeSpan.Zero && age <= TimeSpan.FromSeconds(5);
+                void Check(string signal, bool? asserted, string expected, string unexpected)
+                {
+                    var ok = valid && asserted == false;
+                    var state = !valid ? (sample.State == "OK" ? "INVALID" : sample.State) : ok ? expected : unexpected;
+                    var detail = $"AUTO · PTW 없음 · {expected} 필요 · {state}";
+                    if (!valid && !string.IsNullOrEmpty(sample.Detail)) detail += $" · {sample.Detail}";
+                    items.Add(new($"H{head:00} {signal}", ok ? EN_INTERLOCK_LEVEL.Ok : EN_INTERLOCK_LEVEL.Error, state, detail)
+                        { HeadNo = head, BlocksAutoRun = !ok });
+                }
+                Check("Laser OFF", value?.PowerOn, "OFF", "ON");
+                Check("Laser Gate", value?.GateOn, "CLOSE", "OPEN");
+                Check("Laser Shutter", value?.ShutterOpen, "CLOSE", "OPEN");
+            }
+            return items;
+        }
+
         public static IReadOnlyList<ST_INTERLOCK_ITEM> EvaluateOptics(
             IReadOnlyDictionary<string, string> parameters, 
             IReadOnlyList<ST_INTERFACE_DATA> devices, 
             Func<int, ST_SHARED_DEVICE_SNAPSHOT<ST_LASER_STATUS>> laser, 
             Func<int, ST_SHARED_DEVICE_SNAPSHOT<ST_BET_STATUS>> bet, 
-            Func<int, ST_ATTENUATOR_STATUS_SNAPSHOT> attenuator
+            Func<int, ST_ATTENUATOR_STATUS_SNAPSHOT> attenuator,
+            CInterfaceManager? dryRunDevices = null
         )
         {
             var items = new List<ST_INTERLOCK_ITEM>();
+            if (dryRunDevices is not null)
+                items.AddRange(EvaluateDryRunLasers(dryRunDevices));
             for (var head = 1; head <= 8; head++)
             {
                 if (parameters.TryGetValue($"H{head:00}_USE", out var use) && use.Trim().ToUpperInvariant()is "OFF" or "FALSE" or "0" or "NO")
@@ -287,7 +330,7 @@
                 var name = $"H{head:00}";
                 void Add(string signal, bool ready, string detail, string state = "NOT READY") => items.Add(new($"{name} {signal}", ready ? EN_INTERLOCK_LEVEL.Ok : EN_INTERLOCK_LEVEL.Error, ready ? "READY" : state, detail) { HeadNo = head, BlocksAutoRun = !ready });
                 bool Registered(EN_EQP_MODULE module) => devices.Any(device => device.Device == module && device.Number == head - 1);
-                if (Registered(EN_EQP_MODULE.TalonLaser))
+                if (dryRunDevices is null && Registered(EN_EQP_MODULE.TalonLaser))
                 {
                     var laserStatus = laser(head - 1);
                     var laserValid = laserStatus is { State: "OK", Value: not null };

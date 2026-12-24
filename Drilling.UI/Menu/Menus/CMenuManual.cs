@@ -3535,6 +3535,10 @@
                 if (TryBlockManualAutomationCommand("MANUAL_MOF_RUN"))
                     return;
                 var request = new ST_STAGE_PROCESS_REQUEST($"MANUAL_MOF_{DateTime.Now:yyyyMMdd_HHmmss_fff}", recipe.Id, recipe.Name, "", parameters);
+                using var ptw = _manager.Interface().ProtectWindow.BeginManualEmission($"Manual MOF · Head {string.Join(", ", heads.Order())}");
+                if (!heads.SetEquals(SelectedManualHeadNos) || !recipe.Id.Equals(_selectedRecipeIdProvider(), StringComparison.OrdinalIgnoreCase)
+                    || TryBlockManualAutomationCommand("MANUAL_MOF_RUN"))
+                    throw new InvalidOperationException("수동 가공 조건이 변경됐습니다. 다시 확인해 주세요.");
                 var execution = _manager.Station().RunManualMofAsync(request, heads);
                 MofRun.RefreshExecution();
                 _refreshShellStatus();
@@ -4689,8 +4693,12 @@
             }
         }
 
-        private async Task ExecuteManualShapeScanPrograms(IReadOnlyList<ST_MANUAL_SHAPE_SCAN_PROGRAM> programs, CancellationToken cancellationToken)
+        private async Task ExecuteManualShapeScanPrograms(IReadOnlyList<ST_MANUAL_SHAPE_SCAN_PROGRAM> programs, CancellationToken cancellationToken, bool positionAttenuators = true)
         {
+            var heads = string.Join(", ", programs.Select(p => $"H{p.HeadNo:00}"));
+            var action = !positionAttenuators ? "CENTER ON" : _lastCommand == "SHAPE_START" ? "형상 가공" : "Laser ON";
+            using var approval = _manager.Interface().ProtectWindow.BeginManualEmission($"Manual · {action} · {heads}", cancellationToken);
+            EnsureManualShapeScanAutoStopped();
             var started = new List<ST_MANUAL_SHAPE_SCAN_PROGRAM>(programs.Count);
             try
             {
@@ -4704,14 +4712,18 @@
 
                 await EnsureManualShapeScanTasksReady(programs, cancellationToken);
                 EnsureManualShapeScanAutoStopped();
-                await PrepareManualShapeScanAttenuators(programs, cancellationToken);
-                // Tasks may have changed while the ATT devices were moving.
-                await EnsureManualShapeScanTasksReady(programs, cancellationToken);
+                if (positionAttenuators)
+                {
+                    await PrepareManualShapeScanAttenuators(programs, cancellationToken);
+                    // Tasks may have changed while the ATT devices were moving.
+                    await EnsureManualShapeScanTasksReady(programs, cancellationToken);
+                }
                 var responses = new List<string>(programs.Count);
                 foreach (var program in programs)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     EnsureManualShapeScanAutoStopped();
+                    using var dispatch = _manager.Interface().ProtectWindow.WatchScriptDispatch();
                     // Include an attempted RUN, because a lost response can still mean the controller started it.
                     started.Add(program);
                     var response = await _manager.automation.RunScript(program.FileName, program.TaskNo, program.AutomationNo, cancellationToken);
@@ -4724,7 +4736,7 @@
                 {
                     try
                     {
-                        await WaitManualTaskCompleted(response, !_manager.automation.IsSimul(program.AutomationNo), program.AutomationNo, program.TaskNo, monitors.Token);
+                        await WaitManualTaskCompleted(response, !_manager.automation.IsSimul(program.AutomationNo), program.AutomationNo, program.TaskNo, monitors.Token, monitorEmission: true);
                     }
                     catch
                     {
@@ -5513,13 +5525,27 @@
                 var fileName = string.IsNullOrWhiteSpace(scriptFileName) ? $"MANUAL_H{headNo:00}_{NormalizeScriptName(commandName)}.ascript" : $"{NormalizeScriptName(scriptFileName)}.ascript";
                 var script = _scriptFile.Create(fileName);
                 script.SetDeviceNo(headNo - 1);
-                SetManualScriptAxes(script, headNo, cancellationToken);
+                var axes = ReadManualScriptAxes(headNo, cancellationToken);
+                script.SetAxis(axes.XAxis, axes.YAxis);
                 AppendManualSettingComment(script, settings);
                 script.Start($"Manual H{headNo:00} {commandName}");
                 (setupScript ?? ApplyManualScriptSetup)(script, settings);
                 buildScript(script, settings);
                 script.End();
                 var savedScript = script.Save(cancellationToken);
+                if (commandName == "CENTER_ON")
+                {
+                    // Use the same PTW watch and Task STOP / laser OFF as other emission commands.
+                    var center = new ST_MANUAL_SHAPE_SCAN_PROGRAM(headNo, automationNo, ManualTaskIndex, commandName,
+                        settings, savedScript.FileName, savedScript.FilePath) { LaserAxis = axes.XAxis };
+                    _lastManualScriptAutomationNo = automationNo;
+                    await ExecuteManualShapeScanPrograms([center], cancellationToken, positionAttenuators: false);
+                    _lastResult = $"Completed {savedScript.FileName}";
+                    _setStatusMessage($"{commandName} completed: {savedScript.FileName}");
+                    RefreshCommandStateRows();
+                    _refreshShellStatus();
+                    return;
+                }
                 var uploadResponse = await _manager.automation.UploadScript(savedScript.FilePath, savedScript.FileName, number: automationNo, cancellationToken: cancellationToken);
                 EnsureAutomationResponse(uploadResponse, $"{commandName} upload");
                 _lastManualScriptAutomationNo = automationNo;
@@ -5564,12 +5590,6 @@
                     CRecipeConfirmDialog.ShowWarning("수동 동작 실패", $"동작을 완료하지 못했습니다.\n{exception.Message}");
                 }
             }
-        }
-
-        private void SetManualScriptAxes(CAutomation1ScriptBase script, int headNo, CancellationToken cancellationToken)
-        {
-            var axes = ReadManualScriptAxes(headNo, cancellationToken);
-            script.SetAxis(axes.XAxis, axes.YAxis);
         }
 
         private ST_MANUAL_SCRIPT_AXES ReadManualScriptAxes(int headNo, CancellationToken cancellationToken)
@@ -5691,7 +5711,7 @@
             }
         }
 
-        private async Task WaitManualTaskCompleted(string initialResponse, bool requireExecutionStart, int automationNo = 0, int taskNo = ManualTaskIndex, CancellationToken cancellationToken = default)
+        private async Task WaitManualTaskCompleted(string initialResponse, bool requireExecutionStart, int automationNo = 0, int taskNo = ManualTaskIndex, CancellationToken cancellationToken = default, bool monitorEmission = false)
         {
             if (taskNo < 1)
                 throw new ArgumentOutOfRangeException(nameof(taskNo), taskNo, "Automation1 task index must be 1 or greater.");
@@ -5700,6 +5720,7 @@
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (monitorEmission) _manager.Interface().ProtectWindow.RequireEmission();
                 var fields = response.Split(':');
                 // @보호 [Automation] 응답검증 - 다른 Task의 완료나 이전 Queue 완료를 이번 일반 프로그램의 실행 근거로 사용하지 않는다.
                 if (fields.Length < 4 || !fields[0].Equals("OK", StringComparison.OrdinalIgnoreCase) || !fields[1].Equals("TASK", StringComparison.OrdinalIgnoreCase) || !int.TryParse(fields[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var receivedTask) || receivedTask != taskNo)
@@ -6517,6 +6538,7 @@
                     runMeasurement: async (targets, token) =>
                     {
                         var recipe = await LoadSelectedRecipe(token) ?? throw new InvalidOperationException("선택된 Recipe가 없습니다.");
+                        using var ptw = _manager.Interface().ProtectWindow.BeginManualEmission("Manual · 파워 측정 및 보정", token);
                         await CPowerTableFile.CreateRun(_manager, recipe, targets, automatic: false, onLogWarning: CRecipeConfirmDialog.PostPowerLogWarning).Execute(token);
                     }
                 );

@@ -660,6 +660,7 @@ namespace Drilling.Common.Interface
         {
             ST_MELSEC_MAP_DATA data = PrepareWrite(id, [EN_MELSEC_DATA_TYPE.Word, EN_MELSEC_DATA_TYPE.DWord], cancellationToken);
             int wordCount = data.DataType == EN_MELSEC_DATA_TYPE.DWord ? Math.Max(2, data.Length) : 1;
+            GuardPtwManualOutput(data, value == 0);
             int rawValue = EncodeIntegerValue(data, value * data.WriteScale);
             ushort[] words = data.DataType == EN_MELSEC_DATA_TYPE.DWord ? Int32ToWords(rawValue, wordCount) : [(ushort)rawValue];
             WriteWords(data, ParseAddress(data.Address), words, cancellationToken);
@@ -818,6 +819,9 @@ namespace Drilling.Common.Interface
                     case EN_MELSEC_THREAD_COMMAND.ReadDouble:
                         request.Result = ReadDoubleCore(request.Id, request.CancellationToken, request.SuppressLog);
                         break;
+                    case EN_MELSEC_THREAD_COMMAND.WritePtwManualCount:
+                        WritePtwManualCountCore((PtwManualWrite)request.Value!, request.CancellationToken);
+                        break;
                     case EN_MELSEC_THREAD_COMMAND.WriteDouble:
                         WriteDoubleCore(request.Id, (double)request.Value!, request.CancellationToken);
                         break;
@@ -932,7 +936,7 @@ namespace Drilling.Common.Interface
             }
 
             var (path, interfaceData, option) = channel;
-            ResetOpticConnection(deviceNo);
+            ResetControlInputs(deviceNo);
             int returnCode;
             try
             {
@@ -1110,6 +1114,7 @@ namespace Drilling.Common.Interface
         {
             ST_MELSEC_MAP_DATA writeData = GetMapData(command.WriteId);
             ValidateRequestedDataType(writeData, command.RequestedDataType, true);
+            GuardPtwManualOutput(writeData, command.ExpectedValue is 0d);
             PrepareWrite(writeData.Id, GetAcceptedDataTypes(command.RequestedDataType), CancellationToken.None);
             if (string.IsNullOrWhiteSpace(command.ReadbackId))
             {
@@ -1749,10 +1754,21 @@ namespace Drilling.Common.Interface
             }
         }
 
+        private void ResetControlInputs(int deviceNo)
+        {
+            lock (_pollLock)
+            {
+                ResetOpticConnection(deviceNo);
+                foreach (var signal in _ptw.Values)
+                    if (signal.Item.Data.DeviceNo == deviceNo)
+                        SetItemState(signal.Item, EN_MELSEC_CACHE_STATE.Offline, "MELSEC 통신 오류 · PTW 재수신 필요");
+            }
+        }
+
         private void RegisterReadFailure(int returnCode, int deviceNo)
         {
             // @보호 [MELSEC] 수신 오류 - 장치 통신 오류 시 이전 수신값을 운전 허가로 재사용하지 않는다.
-            ResetOpticConnection(deviceNo);
+            ResetControlInputs(deviceNo);
             lock (_readStateLock)
             {
                 _lastReadReturnCode = returnCode;
@@ -1914,6 +1930,8 @@ namespace Drilling.Common.Interface
             if (IsSimulation(interfaceData))
             {
                 WriteSimulationWords(data.DeviceNo, address, words);
+                if (data.Id.Equals(PtwRequestId, StringComparison.OrdinalIgnoreCase) && words.Count == 2 && WordsToInt32(words) == 10000)
+                    lock (_pollLock) ResetSimulatedPtwResults(exchangeStart: true);
                 WriteTransferLog(data, address, words, "WRITE", logSource, "WRITE_ACCEPTED");
                 RegisterCommunicationSuccess();
                 return;
@@ -2026,7 +2044,7 @@ namespace Drilling.Common.Interface
 
         private void RegisterMelsecNetCommunicationError(ST_MELSEC_MAP_DATA data, ST_INTERFACE_DATA interfaceData, ST_MELSEC_NET_OPTION option, int path, int dataSize, string functionName, string detail)
         {
-            ResetOpticConnection(data.DeviceNo);
+            ResetControlInputs(data.DeviceNo);
             RegisterCommunicationFailure();
             string message = "[I/F][COMM_ERROR] " + functionName + " / " + detail + " / " + FormatMelsecNetContext(option, path, dataSize, 0);
             WriteErrorLog(data, interfaceData, functionName, message);
@@ -2101,6 +2119,8 @@ namespace Drilling.Common.Interface
             EnsureDataType(data, dataTypes);
             if (data.Id.Equals(ProcessAliveId, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("W8007 ALIVE는 자동 송신 전용입니다.");
+            if (data.Id.Equals(PtwManualRequestId, StringComparison.OrdinalIgnoreCase) && !IsPtwSignal(data))
+                throw new InvalidOperationException("보호윈도우 수동 카운트 요청 맵 오류");
             if (data.Access == EN_MELSEC_ACCESS.Read)
             {
                 throw new InvalidOperationException($"MELSEC map is read only: {FormatMap(data)}");
@@ -2402,6 +2422,7 @@ namespace Drilling.Common.Interface
             WriteBit,
             ReadWord,
             WriteWord,
+            WritePtwManualCount,
             ReadDouble,
             WriteDouble,
             WriteDoubleArray,
@@ -2961,6 +2982,7 @@ namespace Drilling.Common.Interface
                 foreach (var old in _pollBlocks)
                     old.NotifyWaiters();
                 BindOpticInputs(items);
+                BindPtwInputs(items, sortedMap);
                 _pollBlocks = blocks;
                 _monitorBlocks = monitorBlocks;
                 _requestedPollBlocks.Clear();
@@ -3166,7 +3188,7 @@ namespace Drilling.Common.Interface
                     foreach (var item in block.Items)
                         if ((long)item.Address.Number < (long)address.Number + count
                             && (long)item.Address.Number + item.WordCount > address.Number)
-                            SetItemState(item, EN_MELSEC_CACHE_STATE.Pending, "Waiting for feedback after write.");
+                            SetItemState(item, EN_MELSEC_CACHE_STATE.Pending, "Waiting for feedback after write.", ownWrite: true);
                     RequestPollingBlock(block);
                 }
             }
@@ -3178,11 +3200,14 @@ namespace Drilling.Common.Interface
                 SetItemState(item, state, message);
         }
 
-        private void SetItemState(PollItem item, EN_MELSEC_CACHE_STATE state, string message)
+        private void SetItemState(PollItem item, EN_MELSEC_CACHE_STATE state, string message, bool ownWrite = false)
         {
             var id = NormalizeId(item.Data.Id);
             if (id == _opticRunAbleId)
                 RecordOpticFault(message);
+            if (_ptw.TryGetValue(id, out var ptw))
+                InvalidatePtw(ptw, state == EN_MELSEC_CACHE_STATE.Error ? "INVALID" : state.ToString().ToUpperInvariant(),
+                    ownWrite && item.Data.Direction == EN_MELSEC_DIRECTION.Out);
             if (!_cachedValues.TryGetValue(id, out var previous) ||
                 (previous.State == state && previous.ErrorMessage == message && previous.Value is null))
                 return;
@@ -3345,7 +3370,12 @@ namespace Drilling.Common.Interface
                     CompletePollingFailure(selected, generation, EN_MELSEC_CACHE_STATE.Offline, $"MELSEC_{first.DeviceNo} is not registered.");
                     return true;
                 }
-                if (!IsSimulation(connection))
+                var simulation = IsSimulation(connection);
+                if (simulation && selected.Items.Any(item => IsPtwResult(item.Data.Id)))
+                {
+                    lock (_pollLock) ResetSimulatedPtwResults(exchangeStart: false);
+                }
+                if (!simulation)
                 {
                     bool open;
                     lock (_ioLock)
@@ -3374,6 +3404,11 @@ namespace Drilling.Common.Interface
                         var previousQuality = _cachedValues.TryGetValue(id, out var previous)
                             ? WithPollingFreshness(id, previous, updatedAt).State : EN_MELSEC_CACHE_STATE.Pending;
                         QueuePollReadLog(pair.Item, words, selected.Start, previousQuality, updatedAt);
+                        if (!ObservePtwRead(id, words, selected.Start, received, simulation))
+                        {
+                            SetItemState(pair.Item, EN_MELSEC_CACHE_STATE.Error, "Invalid PTW raw value.");
+                            continue;
+                        }
                         if (_stageChanged is not null && id.StartsWith("HANDSHAKE_STG_", StringComparison.OrdinalIgnoreCase)
                             && (previousQuality != EN_MELSEC_CACHE_STATE.Valid || !Equals(previous?.Value, pair.Value)))
                             NotifyStageChange();
@@ -3470,7 +3505,7 @@ namespace Drilling.Common.Interface
             || item.Data.Id.StartsWith("MOTOR_STAGE_", StringComparison.OrdinalIgnoreCase)
             || item.Data.Id.StartsWith("MOTOR_CAMERA_", StringComparison.OrdinalIgnoreCase)
             || item.Data.Id.Equals(StageAlignBusyWordId, StringComparison.OrdinalIgnoreCase)
-            || item.Data.Id.Equals(StageProtectWindowCompleteId, StringComparison.OrdinalIgnoreCase);
+            || IsPtwSignal(item.Data);
         private sealed class PollBlock(PollItem first, bool monitorOnly)
         {
             public bool MonitorOnly { get; } = monitorOnly;
@@ -3644,8 +3679,11 @@ namespace Drilling.Common.Interface
             }
         }
 
-        public static bool IsStageProtectWindowSimulationSignal(ST_MELSEC_MAP_DATA data) => data.Use && data.Direction == EN_MELSEC_DIRECTION.In && data.Access != EN_MELSEC_ACCESS.Write && double.IsFinite(data.ReadScale) && data.ReadScale > 0 && ((data.Id.Equals(StageProtectWindowCountId, StringComparison.OrdinalIgnoreCase) && data.DataType == EN_MELSEC_DATA_TYPE.Word && data.Length == 1) || (data.Id.Equals(StageProtectWindowCompleteId, StringComparison.OrdinalIgnoreCase) && data.DataType == EN_MELSEC_DATA_TYPE.DWord && data.Length == 2));
-        /// <summary>Stage-owned Tray Count / completion input in simulation memory only.</summary>
+        public static bool IsStageProtectWindowSimulationSignal(ST_MELSEC_MAP_DATA data) =>
+            data.Use && data.Direction == EN_MELSEC_DIRECTION.In && data.Access != EN_MELSEC_ACCESS.Write
+            && (IsPtwSignal(data) || (data.Id.Equals(StageProtectWindowCountId, StringComparison.OrdinalIgnoreCase)
+                && data.DataType == EN_MELSEC_DATA_TYPE.Word && data.Length == 1 && data.ReadScale == 1));
+
         public void SetStageProtectWindowSimulationValue(string id, int value)
         {
             lock (_pollLock)
@@ -3654,11 +3692,15 @@ namespace Drilling.Common.Interface
                 if (!IsStageProtectWindowSimulationSignal(data))
                     throw new InvalidOperationException($"Stage 수신용 Protect Window 항목이 아닙니다: {id}");
                 var isCount = data.Id.Equals(StageProtectWindowCountId, StringComparison.OrdinalIgnoreCase);
-                if (isCount ? value is < 0 or > ushort.MaxValue : value is not (0 or 1))
-                    throw new ArgumentOutOfRangeException(nameof(value), isCount ? "Tray Count 원시값은 0~65535의 정수여야 합니다." : "교체완료 신호는 0 또는 1이어야 합니다.");
+                var result = IsPtwResult(id);
+                if (value < 0 || value > (isCount ? ushort.MaxValue : result ? 2 : 1))
+                    throw new ArgumentOutOfRangeException(nameof(value), isCount ? "Tray Count 범위는 0~65535입니다."
+                        : result ? "결과 신호는 0(대기) / 1(OK) / 2(NG)입니다." : "이 신호는 0 또는 1만 허용합니다.");
                 if (!IsSimulation(GetInterfaceData(data)))
                     throw new InvalidOperationException($"MELSEC_{data.DeviceNo}가 SIMULATION 상태일 때만 변경할 수 있습니다.");
                 WriteSimulationValue(data, isCount ? value * data.ReadScale : value);
+                if (result && _ptw.TryGetValue(id, out var signal))
+                    signal.SimulationPulse = value == 0 ? 0 : Stopwatch.GetTimestamp();
                 if (_pollBlockById.TryGetValue(NormalizeId(id), out var block))
                     block.NextReadAt = DateTimeOffset.MinValue;
             }

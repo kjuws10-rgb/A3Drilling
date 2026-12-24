@@ -20,6 +20,17 @@ public partial class CRecipeConfirmDialog : Window
         return dialog.ShowDialog() == true;
     }
 
+    public static bool ConfirmProtectWindow(string title, string message, string action)
+    {
+        var dialog = new CRecipeConfirmDialog(title, message, action, useDangerStyle: true)
+        {
+            Owner = Application.Current?.MainWindow
+        };
+        dialog.CancelButton.IsCancel = true;
+        dialog.Loaded += (_, _) => Keyboard.Focus(dialog.CancelButton);
+        return dialog.ShowDialog() == true;
+    }
+
     internal static int? ShowReinspectionBeamChoice(string message, int maximumBeam)
     {
         var dialog = CreateReinspectionBeamChoice(message, maximumBeam);

@@ -282,19 +282,37 @@ namespace Drilling.UI.Menu.Menus
             }
 
             SelectHeadDeviceCommand = new CButtonCommand(SelectHeadDeviceCallback, CanSelectHeadDeviceCallback);
+            ToggleLaserTargetsCommand = new CButtonCommand(_ => ToggleLaserTargets(), _ => CanEditLaserSelection);
             async void ExecuteOperationCallback(object? parameter)
             {
+                if (IsLaserCommandBusy) return;
+                bool laser = IsLaser && parameter is not ST_PWM_DEVICE_ROW;
                 try
                 {
+                    if (laser)
+                    {
+                        IsLaserCommandBusy = true;
+                        RefreshLaserSelection();
+                    }
                     await ExecuteOperation(parameter);
                 }
                 catch (Exception exception)
                 {
                     _setStatusMessage($"Monitor operation failed. {exception.Message}");
+                    if (laser) CRecipeConfirmDialog.ShowWarning("Laser", exception.Message);
+                }
+                finally
+                {
+                    if (laser)
+                    {
+                        IsLaserCommandBusy = false;
+                        RefreshLaserSelection();
+                    }
                 }
             }
 
-            ExecuteOperationCommand = new CButtonCommand(ExecuteOperationCallback);
+            ExecuteOperationCommand = new CButtonCommand(ExecuteOperationCallback, p => !IsLaserCommandBusy &&
+                (!IsLaser || !MultiLaser || p is ST_PWM_DEVICE_ROW || _laserTargets.Count != 0));
             async void SelectMelsecGroupCallback(object? parameter)
             {
                 await SelectMelsecGroup(parameter);
@@ -783,7 +801,15 @@ namespace Drilling.UI.Menu.Menus
         {
             _monitorMenuActive = active;
             if (!active)
+            {
                 StopMelsecRefresh();
+                if (_multiLaser)
+                {
+                    _multiLaser = false;
+                    _laserTargets.Clear();
+                    RefreshLaserSelection();
+                }
+            }
             _statusPollingService.SetActive(active && !IsLogViewer);
         }
 
@@ -801,6 +827,7 @@ namespace Drilling.UI.Menu.Menus
         public override async Task<CScreenViewModel> Build(CancellationToken cancellationToken = default)
         {
             var selectedTab = NormalizeMonitorScreenTab(_selectedTabAccessor());
+            if (selectedTab != "LASER") MultiLaser = false;
             if (selectedTab != "MELSEC")
                 StopMelsecRefresh();
             _statusPollingService.SetActive(_monitorMenuActive && selectedTab != "LOG VIEWER");
@@ -1204,6 +1231,8 @@ namespace Drilling.UI.Menu.Menus
                     break;
                 case "LASER":
                     hash.Add(_selectedLaserNumber);
+                    hash.Add(MultiLaser);
+                    foreach (var target in _laserTargets) hash.Add(target);
                     hash.Add(snapshot.Laser);
                     hash.Add(monitorSnapshot.TalonStatus);
                     hash.Add(_selectedPowerMeterNumber);
@@ -1296,6 +1325,7 @@ namespace Drilling.UI.Menu.Menus
 
         private async Task SelectTab(object? parameter)
         {
+            if (IsLaserCommandBusy) return;
             if (parameter is not string tab || string.IsNullOrWhiteSpace(tab))
             {
                 return;
@@ -1363,6 +1393,11 @@ namespace Drilling.UI.Menu.Menus
                     break;
                 default:
                     _selectedLaserNumber = number;
+                    if (IsLaser)
+                    {
+                        if (MultiLaser && !_laserTargets.Add(number)) _laserTargets.Remove(number);
+                        RefreshLaserSelection();
+                    }
                     break;
             }
 
@@ -1394,6 +1429,8 @@ namespace Drilling.UI.Menu.Menus
 
         private bool CanSelectHeadDevice(object? parameter)
         {
+            if (IsLaserCommandBusy) return false;
+            if (IsLaser && MultiLaser && parameter is ST_MONITOR_HEAD_SELECT_ROW { IsRegistered: false }) return false;
             return parameter switch
             {
                 ST_MONITOR_HEAD_SELECT_ROW row => row.IsEnabled,
@@ -1459,6 +1496,11 @@ namespace Drilling.UI.Menu.Menus
                 }
             }
 
+            if (laserCommand && MultiLaser)
+            {
+                await ExecuteLaserBatch(label, confirmationKey, laserValue);
+                return;
+            }
             var isAttenuatorReset = SelectedTab == "ATTENUATOR" && confirmationKey == "RESET";
             var title = laserCommand ? $"레이저 제어 · {SelectedLaserName}"
                 : isAttenuatorReset ? "감쇠기 초기화" : GetOperationConfirmationTitle(tab);
@@ -1467,9 +1509,11 @@ namespace Drilling.UI.Menu.Menus
                 return;
             }
 
+            using var approval = laserCommand && NeedsLaserPermit(confirmationKey)
+                ? _interfaceManager.ProtectWindow.BeginManualEmission($"Monitor · H{laserNumber + 1:00} · {label}") : null;
             if (tab != SelectedTab || (tab is "XPS" or "PICO MOTOR" && session != _tiltSession))
                 return;
-            if (laserCommand && (laserNumber != _selectedLaserNumber ||
+            if (laserCommand && (!_isManualMode() || !_monitorMenuActive || laserNumber != _selectedLaserNumber ||
                 !LoadEnabledHeadDeviceNumbers(CancellationToken.None).Contains(laserNumber)))
             {
                 CRecipeConfirmDialog.ShowWarning("레이저 제어", $"H{laserNumber + 1:00} 선택 또는 사용 설정이 변경되어 명령을 보내지 않았습니다.");
@@ -2612,7 +2656,13 @@ namespace Drilling.UI.Menu.Menus
 
         private void NormalizeHeadDeviceSelections()
         {
+            var previous = _selectedLaserNumber;
             _selectedLaserNumber = NormalizeHeadDeviceNumber(_selectedLaserNumber);
+            if (previous != _selectedLaserNumber)
+            {
+                OnPropertyChanged(nameof(LaserTargetSummary));
+                OnPropertyChanged(nameof(LaserDisplayTitle));
+            }
             _selectedAttenuatorNumber = NormalizeHeadDeviceNumber(_selectedAttenuatorNumber);
             _selectedBetNumber = NormalizeHeadDeviceNumber(_selectedBetNumber);
         }
@@ -2722,7 +2772,10 @@ namespace Drilling.UI.Menu.Menus
                 var registered = communicationMap.TryGetValue(number, out var status);
                 var state = isEnabled ? registered ? ToCommunicationText(status!.ConnectionState) : "OFFLINE" : "NOT USE";
                 var nickName = registered && !string.IsNullOrWhiteSpace(status!.NickName) ? status.NickName : $"{nickPrefix}_{number}";
-                return new ST_MONITOR_HEAD_SELECT_ROW(number, $"H{number + 1:00}", nickName, state, registered, isEnabled && number == selectedHeadNumber, isEnabled);
+                bool multi = tab == "LASER" && MultiLaser;
+                var selected = multi ? _laserTargets.Contains(number) : isEnabled && number == selectedHeadNumber;
+                var name = multi && selected ? $"✓ H{number + 1:00}" : $"H{number + 1:00}";
+                return new ST_MONITOR_HEAD_SELECT_ROW(number, name, nickName, state, registered, selected, isEnabled);
             }
 
             return Enumerable.Range(0, LaserHeadCount).Select(BuildMonitor).ToArray();
@@ -5579,7 +5632,7 @@ namespace Drilling.UI.Menu.Menus
 
         private async Task<ST_DEVICE_COMMAND_RESULT> ExecuteLaserOperation(string label, int number, int value)
         {
-            var name = SelectedLaserName;
+            var name = FormatSelectedHeadDeviceName(number);
             var key = NormalizeMonitorOperation(label);
             if (key == "REFRESH")
             {

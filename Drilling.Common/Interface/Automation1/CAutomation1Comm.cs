@@ -9,6 +9,7 @@
     internal sealed partial class CAutomation1Comm(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTION option) : CCommBase(data, option)
     {
 #region 공유 상태·초기값
+        internal CProtectWindowPermit? ProtectWindow { get; set; }
         private const int DefaultTaskIndex = 1;
         private const int CommandQueuePollIntervalMs = 100;
         private const int CommandQueueCleanupTimeoutMs = 5000;
@@ -132,7 +133,7 @@
                 throw;
             }
             catch (Exception ex) when (ex is Aerotech.Automation1.ControllerOperationException ||
-                ex.GetBaseException() is Aerotech.Automation1.ControllerOperationException or CBufferedTaskException)
+                ex.GetBaseException() is Aerotech.Automation1.ControllerOperationException or CBufferedTaskException or CWindowBlockedException)
             {
                 var response = CreateErrorResponse(ex);
                 LastSent = function;
@@ -826,7 +827,21 @@
                 _ => throw new InvalidOperationException($"Automation1 task command is unknown: {command}")};
         }
 
-        private static string ExecuteCommandFunction(Controller controller, string body)
+        private sealed class CWindowBlockedException(string message) : InvalidOperationException(message);
+
+        private void CheckWindowBeforeDispatch(bool directExposure = false)
+        {
+            // A denied command must not mark the controller offline and prevent STOP/OFF.
+            try
+            {
+                var permit = ProtectWindow ?? throw new InvalidOperationException("PTW · 보호창 확인 기능 미연결");
+                if (directExposure) permit.RequireEmission();
+                else permit.RecheckScriptDispatch();
+            }
+            catch (InvalidOperationException ex) { throw new CWindowBlockedException(ex.Message); }
+        }
+
+        private string ExecuteCommandFunction(Controller controller, string body)
         {
             var fields = SplitPipe(body);
             if (fields.Length < 3)
@@ -837,6 +852,9 @@
             var taskIndex = ReadInt(fields, 1, DefaultTaskIndex, "TASK");
             var aeroScript = fields[2];
             ValidateTask(controller, taskIndex);
+            if (aeroScript.Contains("GalvoLaser.On", StringComparison.OrdinalIgnoreCase) ||
+                aeroScript.Contains("GalvoLaser.Auto", StringComparison.OrdinalIgnoreCase))
+                CheckWindowBeforeDispatch(directExposure: true);
             controller.Runtime.Commands.Execute(aeroScript, taskIndex);
             return $"OK:COMMAND:{taskIndex}";
         }
@@ -920,6 +938,7 @@
 
         private string RunCompiledProgram(Controller controller, int taskIndex, string file, CompiledAeroScript compiled)
         {
+            CheckWindowBeforeDispatch();
             _loadedPrograms.Forget(taskIndex);
             controller.Runtime.Tasks[taskIndex].Program.Run(compiled);
             _loadedPrograms.Started(taskIndex, file);
@@ -1036,6 +1055,7 @@
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     CheckPeerController();
+                    CheckWindowBeforeDispatch();
                     phase = $"T{request.TaskIndex} BeginCommandQueue";
                     var queue = controller.Runtime.Commands.BeginCommandQueue(request.TaskIndex, queueSize, shouldBlockIfFull: false);
                     _loadedPrograms.Forget(request.TaskIndex);
@@ -1043,6 +1063,7 @@
                     commandQueues.Add(entry);
                     commandQueues[^1] = entry with { InitialNumberOfTimesEmptied = queue.Status.NumberOfTimesEmptied };
                 }
+                CheckWindowBeforeDispatch();
                 phase = "feed";
                 FeedAndDrain(controller, commandQueues, feeds, queueSize, timeoutMs, cancellationToken);
             }

@@ -973,23 +973,26 @@
                 <Border Grid.Row="0" Grid.ColumnSpan="3" Style="{StaticResource PanelBorder}" Margin="0,0,0,12">
                     <Grid>
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="190" />
+                            <ColumnDefinition Width="208" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
-                        <StackPanel VerticalAlignment="Center" Margin="4,0,14,0">
-                            <TextBlock Text="{Binding CurrentScreen.Monitor.HeadDeviceSelectorTitle}"
-                                       Style="{StaticResource PanelTitle}"
-                                       FontSize="18" />
-                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                                <TextBlock Text="Selected"
-                                           Style="{StaticResource MonitorSmallText}"
-                                           FontSize="12" />
-                                <TextBlock Text="{Binding CurrentScreen.Monitor.SelectedHeadDeviceName}"
-                                           Foreground="{DynamicResource AccentTextBrush}"
-                                           FontSize="17"
-                                           FontWeight="SemiBold"
-                                           Margin="10,-2,0,0" />
+                        <StackPanel VerticalAlignment="Center" Margin="4,0,12,0">
+                            <StackPanel Orientation="Horizontal"
+                                        IsEnabled="{Binding CurrentScreen.Monitor.CanEditLaserSelection}">
+                                <CheckBox Content="Multi" VerticalAlignment="Center"
+                                          FontWeight="SemiBold" FontSize="15"
+                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                          ToolTip="여러 Head를 선택해 한 명령을 순서대로 실행합니다."
+                                          IsChecked="{Binding CurrentScreen.Monitor.MultiLaser, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                <Button Margin="12,0,0,0" MinWidth="62" Height="28" Padding="8,0"
+                                        Content="{Binding CurrentScreen.Monitor.LaserAllLabel}"
+                                        Visibility="{Binding CurrentScreen.Monitor.MultiLaser, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                        Command="{Binding CurrentScreen.Monitor.ToggleLaserTargetsCommand}" />
                             </StackPanel>
+                            <TextBlock Text="{Binding CurrentScreen.Monitor.LaserTargetSummary}"
+                                       ToolTip="View는 현재 상태를 표시하는 Head입니다. Multi에서는 체크한 Head만 제어합니다."
+                                       Foreground="{DynamicResource AccentTextBrush}" FontSize="14"
+                                       FontWeight="SemiBold" Margin="0,6,0,0" />
                         </StackPanel>
 
                         <ItemsControl Grid.Column="1"
@@ -1073,7 +1076,7 @@
                         </Grid.RowDefinitions>
 
                         <DockPanel>
-                            <TextBlock Text="Laser Control / Command"
+                            <TextBlock Text="{Binding CurrentScreen.Monitor.LaserDisplayTitle}"
                                        Style="{StaticResource PanelTitle}"
                                        FontSize="18" />
                             <TextBlock Text="{Binding CurrentScreen.Monitor.LaserFeedbackText}"

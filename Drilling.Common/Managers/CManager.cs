@@ -95,6 +95,12 @@ public sealed class CManager
         RegisterInterfaceList(interfaceData);
         _settingManager = new CSettingManager(_settingFile, _interfaceFile, _interfaceManager);
         _settingManager.LoadAllSections();
+        _interfaceManager.ProtectWindow.Settings = _settingManager;
+        _interfaceManager.ProtectWindow.ExchangeFailed = detail =>
+        {
+            try { _logManager.WriteStationState("PROTECT_WINDOW", "ERROR", "PTW_EXCHANGE", detail); }
+            finally { _alarmManager.SetAlarm("PROTECT_WINDOW_INTERLOCK"); }
+        };
         var simulatedScanners = _interfaceManager.InitializeSimulatedScannerOutputs(_settingManager.LoadSection(EN_SETTING_TAB.Option));
         AddStartupStep("Initialize Simulated Scanner Outputs", EN_MANAGER_STARTUP_RESULT.Ready,
             $"Initialized {simulatedScanners} simulated scanner(s): Laser ON / Shutter OPEN / Gate ON.");
