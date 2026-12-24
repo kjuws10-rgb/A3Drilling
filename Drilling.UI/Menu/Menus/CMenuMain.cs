@@ -144,7 +144,10 @@
             var connections = interfaceManager.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec).ToDictionary(device => device.Number, device => device.IsSimulation ? EN_COMM_STATE.Simulation : device.ConnectionState);
             SequenceStatus.Refresh(values, map, connections, snapshot.SequenceActions, snapshot.StageRequest);
             if (_selectedParameterTabKey == ParameterTabProtectWindow)
+            {
                 ProtectWindow.RefreshSignals(values, map, connections);
+                ProtectWindow.RefreshPtw(interfaceManager);
+            }
             RunOptions.UpdateReviewAble(ReadReviewAble(values.GetValueOrDefault("HANDSHAKE_PRC_REVIEW_ABLE")));
         }
 
@@ -784,9 +787,9 @@
             var snapshot = stationManager.GetStatus(cancellationToken);
             var parameters = await LoadPreviewParameters(snapshot, cancellationToken);
             var items = LoadLiveInterlockItems(snapshot, parameters, cancellationToken);
-            InterlockItem[] checks = [.. items, CInterLockManager.EvaluateOptic(interfaceManager?.Melsec)];
+            InterlockItem[] checks = [.. items, CInterLockManager.EvaluateOptic(interfaceManager?.Melsec), PtwItem()];
             InterlockItems = CMainInterlockGroups.Build(checks);
-            return checks.Where(item => !CMainInterlockGroups.IsOk(item)).ToArray();
+            return checks.Where(item => item.Group == "PTW" ? item.BlocksAutoRun : !CMainInterlockGroups.IsOk(item)).ToArray();
         }
 
         public async Task RefreshLiveStatus(CancellationToken cancellationToken = default)
@@ -2088,7 +2091,18 @@
 
         // @보호 [MELSEC] 표시 - OPTIC을 표시하되 공통 인터락 목록은 변경하지 않는다.
         private IReadOnlyList<ST_INTERLOCK_GROUP> BuildDisplayedInterlocks(IReadOnlyList<InterlockItem> items) =>
-            CMainInterlockGroups.Build([.. items, CInterLockManager.EvaluateOptic(interfaceManager?.Melsec)]);
+            CMainInterlockGroups.Build([.. items, CInterLockManager.EvaluateOptic(interfaceManager?.Melsec), PtwItem()]);
+
+        private InterlockItem PtwItem()
+        {
+            var permit = interfaceManager?.ProtectWindow.Read();
+            var detail = permit is null ? "WF140 확인 불가" : permit.Value.EmissionBlockReason;
+            var note = permit?.NeedsConfirmation == true
+                ? permit.Value.AutoDryRun ? " · 무출사 AUTO 확인 필요" : " · 수동 예외, AUTO 출사 금지" : "";
+            return new("PTW", detail is null ? EN_INTERLOCK_LEVEL.Ok : EN_INTERLOCK_LEVEL.Error,
+                detail is null ? "OK" : "NOT OK", (detail ?? "WF140 장착") + note)
+                { Group = "PTW", BlocksAutoRun = permit?.CanEnterAuto != true };
+        }
 
         private IReadOnlyList<Drilling.Common.InterLock.ST_INTERLOCK_ITEM> LoadLiveInterlockItems(ST_STATION_PROCESS_STATUS snapshot, IReadOnlyDictionary<string, string> previewParameters, CancellationToken cancellationToken)
         {
@@ -2743,6 +2757,7 @@
             "BET" => 3,
             "ATT" => 4,
             "HEAD" => 5,
+            "PTW" => 6,
             "VISION" => 21,
             "MOTION" => 22,
             "SAFETY" => 23,
@@ -2805,6 +2820,74 @@
     /// <summary>Read-only presentation of recipe limits and the existing shared MELSEC snapshot.</summary>
     public sealed class CMainProtectWindowPanel : INotifyPropertyChanged
     {
+        private CProtectWindowDisplay _presence = Missing("WF140");
+        private CProtectWindowDisplay _exchange = Missing("WF152");
+        private CProtectWindowDisplay _flatness = Missing("WF154");
+        private CProtectWindowDisplay _manualCount = Missing("WF156");
+        private CProtectWindowDisplay _exception = Missing("수동 예외 설정");
+        private CInterfaceManager? _interfaces;
+        private bool _countAllowed;
+        private bool _pending;
+        private string _countHint = "수동 요청 주소 확인 필요";
+        public Func<bool>? CanCount { get; set; }
+        public CProtectWindowDisplay Presence { get => _presence; private set => Set(ref _presence, value); }
+        public CProtectWindowDisplay Exchange { get => _exchange; private set => Set(ref _exchange, value); }
+        public CProtectWindowDisplay Flatness { get => _flatness; private set => Set(ref _flatness, value); }
+        public CProtectWindowDisplay ManualCount { get => _manualCount; private set => Set(ref _manualCount, value); }
+        public CProtectWindowDisplay ExceptionState { get => _exception; private set => Set(ref _exception, value); }
+        public bool CountAllowed { get => _countAllowed; private set => Set(ref _countAllowed, value); }
+        public string CountHint { get => _countHint; private set => Set(ref _countHint, value); }
+
+        internal void RefreshPtw(CInterfaceManager devices)
+        {
+            _interfaces = devices;
+            var s = devices.Melsec.GetPtwSnapshot();
+            var p = devices.ProtectWindow.Read();
+            Presence = s.Exist.Value switch
+            {
+                1 => new("장착", "WF140", Green),
+                0 => new("없음", "WF140 · AUTO 출사 금지", Red),
+                _ => new("확인 불가", $"WF140 · {s.Exist.State}", Red)
+            };
+            ExceptionState = p.ExceptionEnabled ? new("수동 예외 ON", "출사 작업마다 별도 승인", Ochre)
+                : new("수동 예외 OFF", "보호윈도우 미장착 시 출사 차단", Gray);
+            Exchange = Result(s.Exchange, "WF152");
+            Flatness = Result(s.Flatness, "WF154");
+            ManualCount = Result(s.ManualCount, "WF156");
+            if (s.SequenceComplete.Value is null) Complete = Missing($"WF150 · {s.SequenceComplete.State}");
+            if (s.Request.Value is null) Request = Missing($"W804E · {s.Request.State}");
+            CountAllowed = !_pending && s.ManualRequest.Value == 0 && s.ManualCount.Value == 0 &&
+                s.Exist.Value == 1 && p.EmissionBlockReason is null && CanCount?.Invoke() == true;
+            CountHint = s.ManualRequest.State == "MAP" ? "PTW_PROCESS_MANUAL_COUNT 요청 주소 미등록" :
+                CountAllowed ? "Stage 현재 Tray 위치의 사용 매수를 1 증가" : "수동 대기 상태와 보호창 및 요청·응답 0 확인 필요";
+        }
+
+        private static CProtectWindowDisplay Result(ST_PTW_INPUT value, string address) => value.Value switch
+        {
+            1 => new("OK", address, Green),
+            2 => new("NG", address, Red),
+            0 when value.Ng > value.Ok => new("직전 NG", address + " · 현재 대기", Red),
+            0 when value.Ok > value.Ng => new("직전 OK", address + " · 현재 대기", Gray),
+            0 => new("대기", address, Gray),
+            _ => new("확인 불가", address + " · " + value.State, Red)
+        };
+
+        public async Task CountOnce()
+        {
+            if (_pending || !CountAllowed || _interfaces is not { } devices || CanCount?.Invoke() != true) return;
+            _pending = true;
+            CountAllowed = false;
+            try
+            {
+                if (!CRecipeConfirmDialog.ShowConfirmation("보호윈도우 수동 매수", "현재 Tray 위치의 보호윈도우 사용 매수를 1 증가하시겠습니까?", "1매 추가")) return;
+                if (CanCount?.Invoke() != true) throw new InvalidOperationException("수동 대기 상태를 확인해 주세요.");
+                await devices.ProtectWindow.RequestManualCountAsync();
+                CRecipeConfirmDialog.ShowCompletion("보호윈도우", "Stage가 수동 매수 증가를 확인했습니다.");
+            }
+            catch (Exception e) { CRecipeConfirmDialog.ShowWarning("수동 매수 확인 필요", e.Message); }
+            finally { _pending = false; RefreshPtw(devices); }
+        }
+
         public const string CurrentCountId = "PROCESS_SEQUENCE_PTW_PROCESS_COUNT";
         public const string RequestId = "PROCESS_SEQUENCE_TPD_PTW_EXCHANGE_FLAG";
         public const string CompleteId = "PTW_EXCHANGE_SEQ_COMPLETE";

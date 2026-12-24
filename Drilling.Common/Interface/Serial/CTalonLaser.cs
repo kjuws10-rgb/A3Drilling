@@ -1,6 +1,7 @@
 ﻿using System.Globalization;
 using System.IO;
 using Drilling.Common.Alarm;
+using Drilling.Common.Automation;
 using Drilling.Common.Interface;
 using Drilling.Common.InterLock;
 using Drilling.Common.Managers;
@@ -12,6 +13,26 @@ namespace Drilling.Common.Interface;
 [CCommType("ModbusSerial", "TalonLaser")]
 internal sealed class CTalonLaser(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_OPTION option) : CSerialComm(data, option)
 {
+    internal CProtectWindowPermit? ProtectWindow { get; set; }
+
+    internal static bool IsLightCommand(string text)
+    {
+        var key = text.Trim().ToUpperInvariant();
+        if (key is "G:0" or "GEXT:0" or "SHT:0") return false;
+        return key == "ON" || key.StartsWith("G:", StringComparison.Ordinal) ||
+            key.StartsWith("GEXT:", StringComparison.Ordinal) || key.StartsWith("SHT:", StringComparison.Ordinal);
+    }
+
+    // Called with SerialLock held, immediately before the physical write.
+    internal static void RequireCommand(string text, CProtectWindowPermit? permit)
+    {
+        if (text.IndexOfAny(['\r', '\n']) >= 0)
+            throw new InvalidOperationException("Talon · 한 번에 하나의 명령만 허용합니다.");
+        if (!IsLightCommand(text)) return;
+        if (permit is null) throw new InvalidOperationException("PTW · 보호창 확인 기능이 연결되지 않았습니다.");
+        permit.RequireEmission();
+    }
+
     protected override string CommandNewLine
     {
         get
@@ -46,6 +67,16 @@ internal sealed class CTalonLaser(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
                 var response = await Task.Run(() =>
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        RequireCommand(LastSent, ProtectWindow);
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        // A permit denial is not a transport error. Leave OFF/CLOSE available.
+                        return $"BLOCKED · {ex.Message}";
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (expectsResponse) port.DiscardInBuffer();
                     port.Write(LastSent + "\r");
                     // Non-query commands have no device reply. OK means the port accepted the write.
@@ -53,6 +84,11 @@ internal sealed class CTalonLaser(ST_INTERFACE_DATA data, ST_INTERFACE_CONNECT_O
                         ? ReadReply(port.ReadByte, ms => port.ReadTimeout = ms, port.ReadTimeout, cancellationToken)
                         : "OK";
                 }, cancellationToken).ConfigureAwait(false);
+                if (response.StartsWith("BLOCKED · ", StringComparison.Ordinal))
+                {
+                    SetCommandError(response);
+                    return LastReceived = response;
+                }
                 LastReceived = expectsResponse ? response : "";
                 LastError = "";
                 SetState(EN_COMM_STATE.Online);

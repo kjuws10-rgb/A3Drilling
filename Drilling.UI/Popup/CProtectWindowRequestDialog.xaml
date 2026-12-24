@@ -18,23 +18,41 @@
         <Border Grid.Row="1" x:Name="RequestBanner" Background="#288D54" CornerRadius="6">
             <Grid>
                 <Border x:Name="RequestPulse" Background="#003310" Opacity="0" CornerRadius="6" ui:CSignalBlink.IsActive="True"/>
-                <TextBlock Text="보호윈도우 교체 요청 중" Foreground="White" FontSize="48" FontWeight="Bold"
+                <TextBlock Text="보호윈도우 교체 요청 ON" Foreground="White" FontSize="48" FontWeight="Bold"
                            TextWrapping="Wrap" TextAlignment="Center" Margin="24"
                            HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Grid>
         </Border>
-        <Grid Grid.Row="2" Margin="0,14,0,14">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="1.2*"/></Grid.ColumnDefinitions>
-            <TextBlock Text="교체완료 신호상태" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center"/>
-            <Border Grid.Column="1" Background="{Binding Complete.Color}" CornerRadius="5" Padding="14,7" ToolTip="{Binding Complete.Detail}">
-                <TextBlock x:Name="CompletionText" Text="{Binding Complete.Text}" Foreground="White" FontSize="28" FontWeight="Bold"
-                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        <UniformGrid Grid.Row="2" Rows="1" Columns="4" Margin="0,10">
+            <Border Background="{Binding Presence.Color}" Margin="3,0" CornerRadius="5" ToolTip="{Binding Presence.Detail}">
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="WF140 · 장착" Foreground="White" FontSize="13" HorizontalAlignment="Center"/>
+                    <TextBlock Text="{Binding Presence.Text}" Foreground="White" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                </StackPanel>
             </Border>
-        </Grid>
+            <Border Background="{Binding Complete.Color}" Margin="3,0" CornerRadius="5" ToolTip="{Binding Complete.Detail}">
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="WF150 · 시퀀스" Foreground="White" FontSize="13" HorizontalAlignment="Center"/>
+                    <TextBlock x:Name="CompletionText" Text="{Binding Complete.Text}" Foreground="White" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                </StackPanel>
+            </Border>
+            <Border Background="{Binding Exchange.Color}" Margin="3,0" CornerRadius="5" ToolTip="{Binding Exchange.Detail}">
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="WF152 · 교체" Foreground="White" FontSize="13" HorizontalAlignment="Center"/>
+                    <TextBlock Text="{Binding Exchange.Text}" Foreground="White" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                </StackPanel>
+            </Border>
+            <Border Background="{Binding Flatness.Color}" Margin="3,0" CornerRadius="5" ToolTip="{Binding Flatness.Detail}">
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="WF154 · 평탄도" Foreground="White" FontSize="13" HorizontalAlignment="Center"/>
+                    <TextBlock Text="{Binding Flatness.Text}" Foreground="White" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                </StackPanel>
+            </Border>
+        </UniformGrid>
         <Grid Grid.Row="3">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="130"/></Grid.ColumnDefinitions>
             <StackPanel VerticalAlignment="Center">
-                <TextBlock Text="요청 신호가 ON이면 창을 닫아도 1초 이내에 다시 표시됩니다." FontSize="14"/>
+                <TextBlock Text="시퀀스 완료와 교체·평탄도 결과를 함께 확인하세요. 요청이 유지되면 다시 표시됩니다." FontSize="14"/>
                 <TextBlock Text="{Binding Request.Text, StringFormat='교체요청 신호상태: {0}'}" Margin="0,4,0,0"
                            FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}"/>
             </StackPanel>

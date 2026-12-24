@@ -3563,6 +3563,8 @@ namespace Drilling.UI.Menu.Menus
                 else if (!DefaultConfirmation(verify ? "새 가공 검증" : "Default CENTER", $"{recipe.Name} / HEAD {string.Join(", ", heads)}\n{(action == "MEASURE" ? $"이번 CENTER 시험의 {run.Options.InspectionDescription}" : "지정한 Stage Y 위치에서 CENTER 시험 가공" + (action is "ALL" or "VERIFY" ? $"을 모두 마친 후 {run.Options.InspectionDescription}" : ""))}하시겠습니까?\n{run.Options.MachiningDescription}\nVision: {run.Options.VisionDescription}\nHead별 Recipe Power(W)·Frequency를 사용합니다.")) return;
                 DefaultOffset.SetMessage("시작 전 대상 Head 전체 확인 중 · 아직 가공하지 않았습니다.");
                 var firingHeads = action == "MEASURE" || inspectionOnly ? [] : heads;
+                using var approval = firingHeads.Length == 0 ? null :
+                    _defaultManager.Interface().ProtectWindow.BeginManualEmission($"Correction · CENTER 시험 가공 · Head {string.Join(", ", firingHeads)}", token);
                 await PreflightDefault(run, heads, firingHeads, action != "FIRE", token);
                 await EnsureDefaultSource(run, token);
                 if (verify) { run.Verified = false; run.VerifiedResults.Clear(); DefaultOffset.SetVerificationCount(0); }
@@ -3669,6 +3671,7 @@ namespace Drilling.UI.Menu.Menus
             var order = string.Join(" → ", groups.Select(pair => "H" + string.Join("/H", pair.Select(h => h.ToString("00")))));
             var restart = run.Applied ? "\n부분 적용된 값은 이번 측정 시작 전 값으로 복원한 뒤 처음 그룹부터 다시 실행합니다." : "";
             if (!DefaultConfirmation("두 Head씩 가공·검사·적용", $"{run.Recipe.Name}\n{order}\n{run.Options.MachiningDescription}\nVision: {run.Options.VisionDescription}\n\n각 그룹의 가공 → 검사 → 추천값 적용 → 재가공·재검증을 자동으로 진행합니다.\n두 Head 모두 기존 허용오차 이내임을 확인한 뒤 다음 그룹으로 넘어갑니다.\n검증 실패·중단 시 해당 그룹은 적용 전 값으로 복원하고, 앞서 검증한 그룹은 유지합니다.\n한쪽 Head가 UNUSE이면 USE인 Head만 처리합니다.{restart}\n진행하시겠습니까?")) return;
+            using var approval = _defaultManager!.Interface().ProtectWindow.BeginManualEmission($"Correction · CENTER 그룹별 가공 및 재가공 · {order}", token);
             if (run.Applied) await RestoreDefault(run);
             DefaultOffset.SetMessage("짝별 실행 전 USE Head 전체 확인 중");
             await PreflightDefault(run, heads, heads, inspect: true, token);
@@ -3849,7 +3852,7 @@ namespace Drilling.UI.Menu.Menus
                 {
                     deadline.Token.ThrowIfCancellationRequested(); GuardDefaultOperation();
                     pending.Clear(); errors.Clear();
-                    foreach (var item in manager.Station().GetLiveInterlockItems(run.Values, deadline.Token).Where(i => i.BlocksAutoRun && (i.HeadNo.GetValueOrDefault() <= 0 || firingHeads.Contains(i.HeadNo.GetValueOrDefault())) && !i.Signal.EndsWith(" ATT Position", StringComparison.Ordinal)))
+                    foreach (var item in manager.Station().GetLiveInterlockItems(run.Values, deadline.Token, forAuto: false).Where(i => i.BlocksAutoRun && (i.HeadNo.GetValueOrDefault() <= 0 || firingHeads.Contains(i.HeadNo.GetValueOrDefault())) && !i.Signal.EndsWith(" ATT Position", StringComparison.Ordinal)))
                     {
                         var message = $"{(item.HeadNo > 0 ? $"HEAD {item.HeadNo:00}" : "공통")} · {item.Signal}: {item.State} / {item.Detail}";
                         (item.State is "LOADING" or "STALE" ? pending : errors).Add(message);
@@ -3936,6 +3939,7 @@ namespace Drilling.UI.Menu.Menus
             var manager = _defaultManager!; var route = DefaultRoute(run, head);
             CDefaultOffsetCalibration.HeadGeometry(run.Values, head);
             var doeExists = CDefaultOffsetCalibration.DoeExists(run.Values, head);
+            manager.Interface().ProtectWindow.RequireEmission();
             DefaultOffset.SetMessage($"HEAD {head:00} CENTER 시험 가공 준비", 2);
             await EnsureDefaultSource(run, token);
             // ATT is moved to the PowerTable W target and verified below. Its old
@@ -3979,6 +3983,7 @@ namespace Drilling.UI.Menu.Menus
                 var simulatedUpload = manager.automation.IsSimul(route.Controller) && upload.StartsWith("SIM:", StringComparison.OrdinalIgnoreCase) && upload.EndsWith(":OK", StringComparison.OrdinalIgnoreCase);
                 if (!upload.StartsWith("OK", StringComparison.OrdinalIgnoreCase) && !simulatedUpload) throw new IOException("CENTER 스크립트 업로드 실패: " + upload);
                 await EnsureDefaultSource(run, token);
+                using var dispatch = manager.Interface().ProtectWindow.WatchScriptDispatch();
                 started = true;
                 var startedAt = DateTimeOffset.Now;
                 string response;
@@ -3998,6 +4003,7 @@ namespace Drilling.UI.Menu.Menus
                     while (true)
                     {
                         GuardDefaultOperation(); limit.Token.ThrowIfCancellationRequested();
+                        manager.Interface().ProtectWindow.RequireEmission();
                         var status = manager.automation.StatusSnapshots.GetTask(route.Task, route.Controller);
                         var fields = status.Value?.Split(':');
                         if (status.IsFresh(TimeSpan.FromSeconds(2)) && status.UpdatedAt >= startedAt)

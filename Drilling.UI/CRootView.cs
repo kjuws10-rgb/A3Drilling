@@ -99,10 +99,10 @@ namespace Drilling.UI
         private bool _isShiftOffsetDialogOpen;
         private bool _isShiftOffsetRelative;
         private readonly CManualShiftOffsetState _manualShiftOffsets = new();
-        private EN_SYSTEM_MODE _operationMode = EN_SYSTEM_MODE.Manual;
+        private volatile EN_SYSTEM_MODE _operationMode = EN_SYSTEM_MODE.Manual;
         private EN_AUTO_CYCLE_STATE _autoCycleState = EN_AUTO_CYCLE_STATE.Ready;
         private bool _isAutoSequenceInitializing;
-        private bool _preparingAutoTasks;
+        private volatile bool _preparingAutoTasks;
         private CancellationTokenSource? _autoCycleCts;
         private TaskCompletionSource<bool>? _autoCycleCompletion;
         private EN_UI_THEME _currentTheme = EN_UI_THEME.Light;
@@ -836,7 +836,8 @@ namespace Drilling.UI
 
         private async Task ToggleOperationMode(Func<string, string, bool>? confirm = null, Action<string, string>? warn = null)
         {
-            if (_preparingAutoTasks || LaserCommandBusy) return;
+            var ptw = _manager.Interface().ProtectWindow;
+            if (_preparingAutoTasks || LaserCommandBusy || ptw.Confirming || ptw.IsCounting) return;
             var customConfirm = confirm;
             confirm ??= (title, message) => CRecipeConfirmDialog.ShowConfirmation(title, message);
             warn ??= (title, message) => CRecipeConfirmDialog.ShowWarning(title, message);
@@ -870,10 +871,31 @@ namespace Drilling.UI
                         return;
                     try
                     {
+                        long? approvedAbsence = null;
+                        bool ApprovePtw()
+                        {
+                            var signal = _manager.Interface().Melsec.GetPtwSnapshot().Exist;
+                            var status = ptw.Read();
+                            if (!status.CanEnterAuto) throw new InvalidOperationException(status.EmissionBlockReason);
+                            if (!status.NeedsConfirmation) return true;
+                            if (signal.Value != 0) throw new InvalidOperationException("WF140 변경 · 다시 확인해 주세요.");
+                            if (approvedAbsence == signal.Zero) return true;
+                            const string title = "AUTO 전환 · 보호윈도우 없음";
+                            var question = "보호윈도우가 없습니다 (WF140 = 0).\n수동 출사 예외는 AUTO에 적용되지 않습니다.\n"
+                                + (status.AutoDryRun ? "MOF Laser OFF · 무출사 동작만 가능합니다." : "Laser ON 및 출사 가공이 차단됩니다.")
+                                + "\n\nAUTO 모드로 전환하시겠습니까?";
+                            var result = customConfirm?.Invoke(title, question)
+                                ?? CRecipeConfirmDialog.ConfirmProtectWindow(title, question, "AUTO 전환");
+                            QueueStationStateLog("PROTECT_WINDOW", result ? "AUTO_APPROVED" : "AUTO_DENIED", question);
+                            if (!result) return false;
+                            approvedAbsence = signal.Zero;
+                            return true;
+                        }
                         async Task<bool> ConfirmAuto(string tasks)
                         {
+                            if (!ApprovePtw()) return false;
                             var accepted = tasks.Length == 0
-                                ? confirm("MODE 변경", modeQuestion)
+                                ? approvedAbsence.HasValue || confirm("MODE 변경", modeQuestion)
                                 : ConfirmAutoTaskClear(tasks, customConfirm);
                             return accepted && !_pmLockStatus.IsLocked && _operationMode == previousMode &&
                                 _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && await CheckAutoModeInterlocks(warn);
@@ -886,6 +908,11 @@ namespace Drilling.UI
                         await home.WaitForFreshStatus();
                         if (_pmLockStatus.IsLocked || !await CheckAutoModeInterlocks(warn))
                             return;
+                        var currentPtw = ptw.Read();
+                        if (!currentPtw.CanEnterAuto || ptw.IsCounting || (currentPtw.NeedsConfirmation &&
+                            approvedAbsence != _manager.Interface().Melsec.GetPtwSnapshot().Exist.Zero))
+                            throw new InvalidOperationException(currentPtw.EmissionBlockReason + " · 상태가 변경되었습니다. 다시 확인해 주세요.");
+                        if (currentPtw.Absent) ptw.RequireSourcesClosed();
                         home.RequireReady(_manager.Setting().LoadSection(EN_SETTING_TAB.Option));
                     }
                     catch (Exception error)
@@ -1005,6 +1032,12 @@ namespace Drilling.UI
             try
             {
                 var blockers = await ((CMenuMain)_menus[EN_MENU.Main]).GetAutoModeBlockers();
+                if (blockers.FirstOrDefault(item => item.Group == "PTW") is { } window)
+                {
+                    StatusMessage = $"AUTO 전환 불가 · PTW · {window.Detail}";
+                    warn("AUTO 전환 불가", StatusMessage);
+                    return false;
+                }
                 if (blockers.FirstOrDefault(item => item.Group == "OPTIC") is { } optic)
                 {
                     StatusMessage = $"AUTO 전환 불가 · OPTIC W400A · {optic.Detail}";
@@ -2291,6 +2324,9 @@ namespace Drilling.UI
 
                 cycleCts.Token.ThrowIfCancellationRequested();
                 if (!CheckHeavyAlarmForOperation("START")) return;
+                using var approval = _manager.Interface().ProtectWindow.BeginManualEmission($"MAIN START · {recipeFileText}", cycleCts.Token);
+                if (!IsManualStartEligible() || !CheckHeavyAlarmForOperation("START")) return;
+                cycleCts.Token.ThrowIfCancellationRequested();
                 SetAutoCycleState(EN_AUTO_CYCLE_STATE.Running);
                 _stationManager.Start(cycleCts.Token);
                 var finalStatus = await WaitForStationCycleFinished(cycleCts.Token);
@@ -2980,6 +3016,27 @@ namespace Drilling.UI
                         ? "HEAVY 알람"
                         : TryGetManualOperationBlocker(out var reason) ? reason : null;
             var mainStatus = menus.OfType<CMenuMain>().Single();
+            var ptw = interfaceManager.ProtectWindow;
+            ptw.IsManual = () => _operationMode == EN_SYSTEM_MODE.Manual && !_preparingAutoTasks &&
+                !_isAutoSequenceInitializing && !_pmLockStatus.IsLocked && !_heavyRecoveryBlocked &&
+                !_alarmManager.CurAlarm.Any(row => row.Severity == EN_ALARM_LEVEL.Critical);
+            ptw.ConfirmManual = operation =>
+            {
+                bool Confirm()
+                {
+                    if (ptw.IsManual() != true) return false;
+                    var confirmed = CRecipeConfirmDialog.ConfirmProtectWindow("경고 · 보호윈도우 예외",
+                        $"보호윈도우가 없습니다 (WF140 = 0).\n\n{operation}\n\n레이저가 실제로 출사될 수 있습니다. 설비 안전 절차와 작업 구역을 확인하셨습니까?\n이번 작업에 한해 보호윈도우 예외를 적용합니다.",
+                        "이번 작업 승인");
+                    QueueStationStateLog("PROTECT_WINDOW", confirmed ? "MANUAL_APPROVED" : "MANUAL_DENIED", operation);
+                    return confirmed;
+                }
+                var ui = System.Windows.Application.Current?.Dispatcher;
+                return ui is not null && !ui.HasShutdownStarted && (ui.CheckAccess() ? Confirm() : ui.Invoke(Confirm));
+            };
+            mainStatus.ProtectWindow.CanCount = () => ptw.IsManual() && !ptw.Confirming && !LaserCommandBusy &&
+                _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && !_stationManager.StageRequests.IsRunning &&
+                !TryGetManualOperationBlocker(out _);
             var manual = menus.OfType<CMenuManual>().Single();
             manual.OperationAllowed = operation => !_preparingAutoTasks && CheckHeavyAlarmForOperation(operation);
             manual.ConfigureAutomationStatusReader(mainStatus.ReadAutomationControllerStatusSnapshot);

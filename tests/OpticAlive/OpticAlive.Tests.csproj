@@ -11,6 +11,7 @@
     <Compile Include="../../Drilling.Common/Interface/Melsec/CMelsec.cs" />
     <Compile Include="../../Drilling.Common/Interface/Melsec/CMelsec.InterfaceLog.cs" />
     <Compile Include="../../Drilling.Common/Interface/Melsec/CMelsec.Optic.cs" />
+    <Compile Include="../../Drilling.Common/Interface/Melsec/CMelsec.Ptw.cs" />
     <Compile Include="../../Drilling.Common/Interface/Melsec/CStageGlassDataMap.cs" />
   </ItemGroup>
 </Project>

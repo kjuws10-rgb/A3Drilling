@@ -594,6 +594,7 @@
         {
             var axis = ResolveAeroScriptAxis(galvoAxis);
             ValidateTaskIndex(taskIndex);
+            if (isOn) _interfaceManager.ProtectWindow.RequireEmission();
             var output = isOn ? "On" : "Off";
             var response = await ExecuteRaw($"AUTOMATION1:COMMAND|{taskIndex.ToString(CultureInfo.InvariantCulture)}|GalvoLaserOutput({axis}, GalvoLaser.{output})", number, cancellationToken);
             EnsureAutomationResponseSucceeded(response, $"Automation1 laser output command failed. Axis={axis}, Output={output}, Task={taskIndex.ToString(CultureInfo.InvariantCulture)}.");

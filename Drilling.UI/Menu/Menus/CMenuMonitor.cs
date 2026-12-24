@@ -1509,6 +1509,8 @@ namespace Drilling.UI.Menu.Menus
                 return;
             }
 
+            using var approval = laserCommand && NeedsLaserPermit(confirmationKey)
+                ? _interfaceManager.ProtectWindow.BeginManualEmission($"Monitor · H{laserNumber + 1:00} · {label}") : null;
             if (tab != SelectedTab || (tab is "XPS" or "PICO MOTOR" && session != _tiltSession))
                 return;
             if (laserCommand && (!_isManualMode() || !_monitorMenuActive || laserNumber != _selectedLaserNumber ||

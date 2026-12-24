@@ -64,6 +64,7 @@
             var values = _interfaces.Melsec.GetCachedSnapshot([CMainProtectWindowPanel.CurrentCountId, CMainProtectWindowPanel.RequestId, CMainProtectWindowPanel.CompleteId, CMainProtectWindowPanel.TrayCountId], out var map);
             var connections = _interfaces.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec).ToDictionary(device => device.Number, device => device.IsSimulation ? EN_COMM_STATE.Simulation : device.ConnectionState);
             Status.RefreshSignals(values, map, connections);
+            Status.RefreshPtw(_interfaces);
             // Preserve a last-confirmed ON across stale/offline feedback. Only a valid OFF dismisses it.
             if (Status.Request.IsActive is { } active)
                 _pending = active;

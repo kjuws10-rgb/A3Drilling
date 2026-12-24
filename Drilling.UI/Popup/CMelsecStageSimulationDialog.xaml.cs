@@ -257,8 +257,9 @@
         public bool IsText { get; }
         public bool HasValueInput => IsNumeric || IsText;
         public bool IsCount { get; }
+        public bool IsPtwResult { get; }
         public bool IsMeasurement { get; }
-        public string InputHint => IsText ? "MELSEC ASCII 문자열" : IsMeasurement ? "mm 단위의 부호 포함 숫자 (소수 입력 가능)" : "원시 정수: 0~65535";
+        public string InputHint => IsPtwResult ? "0 대기 / 10000 OK / 20000 NG (SIM 3초 후 0)" : IsText ? "MELSEC ASCII 문자열" : IsMeasurement ? "mm 단위의 부호 포함 숫자 (소수 입력 가능)" : "원시 정수: 0~65535";
         public bool IsAlignBusyWord { get; }
 
         public string InputValue
@@ -280,6 +281,7 @@
         public CMelsecStageSimulationRow(ST_MELSEC_MAP_DATA data, Action<int> set, Action<string>? showWarning = null, Action<double>? setMeasurement = null, Action<string>? setText = null)
         {
             Id = data.Id;
+            IsPtwResult = CMelsec.IsPtwResult(Id);
             IsMeasurement = CMelsec.IsDistortionMeasurementSimulationValue(data);
             DeviceNo = data.DeviceNo;
             Scenario = data.Group.ToUpperInvariant() switch
@@ -307,7 +309,11 @@
                 "IPS_IOF_BUFFER_RUN_COMPLETE" => "IOF Buffer Done",
                 CMelsec.StageAlignBusyWordId => "ALIGN BUSY (bit 1)",
                 CMelsec.StageProtectWindowCountId => "Tray Count",
-                CMelsec.StageProtectWindowCompleteId => "교체완료 신호",
+                CMelsec.StageProtectWindowExistId => "보호윈도우 유무",
+                CMelsec.StageProtectWindowCompleteId => "교체 시퀀스 완료",
+                CMelsec.StageProtectWindowExchangeId => "교체 결과",
+                CMelsec.StageProtectWindowFlatnessId => "평탄도 결과",
+                CMelsec.StageProtectWindowManualCountId => "수동 카운트 결과",
                 _ => data.Name
             };
             if (IsMeasurement)
@@ -326,7 +332,7 @@
             Address = CMelsec.IsSimulationOnlyRoute(data) ? $"MELSEC_{data.DeviceNo} / SIM ONLY" : $"MELSEC_{data.DeviceNo} / {data.Address}";
             Description = data.Description;
             IsText = CMelsec.IsStageGlassDataSimulationValue(data) && data.DataType == EN_MELSEC_DATA_TYPE.String;
-            IsNumeric = CMelsec.IsStageAlignSimulationSignal(data) || IsCount || IsMeasurement
+            IsNumeric = CMelsec.IsStageAlignSimulationSignal(data) || IsPtwResult || IsCount || IsMeasurement
                 || (CMelsec.IsStageGlassDataSimulationValue(data) && data.DataType == EN_MELSEC_DATA_TYPE.Word);
             _inputValue = IsText ? "" : IsMeasurement ? "0" : IsAlignBusyWord ? "2" : IsNumeric && !IsCount ? "10000" : "0";
             _readScale = data.ReadScale;
@@ -379,7 +385,13 @@
                     return;
                 }
 
-                Set(value);
+                if (IsPtwResult && value is not (0 or 10000 or 20000))
+                {
+                    warn(InputHint);
+                    return;
+                }
+
+                Set(IsPtwResult ? value / 10000 : value);
             }, _ => _canSet && HasValueInput);
         }
 
@@ -418,6 +430,10 @@
             {
                 text = Convert.ToDouble(sample!.Value, CultureInfo.InvariantCulture).ToString("0.####", CultureInfo.InvariantCulture) + " mm";
                 brush = Brushes.SteelBlue;
+            }
+            else if (IsPtwResult && raw is not null)
+            {
+                text = raw switch { "0" => "0 · 대기", "1" => "10000 · OK", "2" => "20000 · NG", _ => "오류" };
             }
             else if (IsNumeric && raw is not null)
             {

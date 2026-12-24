@@ -101,6 +101,7 @@
         private ST_STATION_STATUS _stationStatus;
         private EN_STATION_SEQUENCE _sequenceState = EN_STATION_SEQUENCE.Ready;
         private CancellationTokenSource? _sequenceCancellation;
+        private ExecutionContext? _mainStartContext;
         private string _sequenceError = "";
         private readonly CSequenceActionStatusStore _manualMofActions = new();
         private CancellationTokenSource? _manualMofCancellation;
@@ -145,7 +146,11 @@
             _recipeManager = recipeManager;
             _zeroLineReview = zeroLineReview;
             if (recipeManager is not null)
+            {
                 _protectWindowUsageRequest = new(recipeManager, interfaceManager, message => AddProcessLog("INFO", "PROTECT_WINDOW", message), protectWindowRetryExhausted);
+                interfaceManager.ProtectWindow.ExchangeBlocker = () => _protectWindowUsageRequest.EmissionBlockReason;
+                _protectWindowUsageRequest.ExchangeFailed = message => interfaceManager.ProtectWindow.ExchangeFailed?.Invoke(message);
+            }
             _reviewOffsetFile = reviewOffsetFile;
             _automationScriptFile = automationScriptFile;
             _automationManager = automationManager;
@@ -309,6 +314,8 @@
                     throw new InvalidOperationException("Review Offset이 변경되어 준비된 가공 모델이 무효화되었습니다. DoReady를 다시 실행해 주세요.");
                 _sequenceCancellation?.Dispose();
                 _sequenceCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                // CtrlThread can already be alive after RESET. Capture only the current MAIN START.
+                _mainStartContext = ExecutionContext.Capture();
                 _sequenceError = "";
                 _sequenceState = EN_STATION_SEQUENCE.PowerCheck;
                 _stationStatus = (_stationStatus with
@@ -419,6 +426,7 @@
                 ).WithSequenceState(EN_STATION_SEQUENCE.Ready);
                 _sequenceCancellation?.Dispose();
                 _sequenceCancellation = null;
+                _mainStartContext = null;
             }
         }
 
@@ -458,8 +466,8 @@
             throw new InvalidOperationException("Process model is not loaded.");
         }
 
-        public IReadOnlyList<ST_INTERLOCK_ITEM> GetLiveInterlockItems(CancellationToken cancellationToken = default) => EvaluateInterlocks(_snapshot.ProcessModel?.Parameters, cancellationToken, cachedStatusOnly: true, requireAllHeadsUsed: true).Items;
-        public IReadOnlyList<ST_INTERLOCK_ITEM> GetLiveInterlockItems(IReadOnlyDictionary<string, string> parameters, CancellationToken cancellationToken = default) => EvaluateInterlocks(parameters, cancellationToken, cachedStatusOnly: true, requireAllHeadsUsed: true).Items;
+        public IReadOnlyList<ST_INTERLOCK_ITEM> GetLiveInterlockItems(CancellationToken cancellationToken = default) => EvaluateInterlocks(_snapshot.ProcessModel?.Parameters, cancellationToken, cachedStatusOnly: true, requireAllHeadsUsed: true, forAuto: true).Items;
+        public IReadOnlyList<ST_INTERLOCK_ITEM> GetLiveInterlockItems(IReadOnlyDictionary<string, string> parameters, CancellationToken cancellationToken = default, bool forAuto = true) => EvaluateInterlocks(parameters, cancellationToken, cachedStatusOnly: true, requireAllHeadsUsed: true, forAuto: forAuto).Items;
         public IReadOnlyList<ST_INTERLOCK_ITEM> GetManualInterlockItems(IReadOnlyDictionary<string, string> parameters, IReadOnlySet<int> selectedHeads, CancellationToken cancellationToken = default)
         {
             var heads = selectedHeads.Where(head => head is >= 1 and <= 8).ToHashSet();
@@ -575,7 +583,10 @@
             });
             // @좌표 [자동공정] 시작위치 - Stage가 Process START 전에 이동하므로 PC에서 중복 이동 명령을 보내지 않는다.
             // MoveStageToScanStart(processModel, cancellationToken);
-            RunScannerProcess(processModel, cancellationToken);
+            // Consume the approval once. A completed/canceled UI scope cannot authorize another run.
+            var context = Interlocked.Exchange(ref _mainStartContext, null);
+            if (context is null) RunScannerProcess(processModel, cancellationToken);
+            else ExecutionContext.Run(context, _ => RunScannerProcess(processModel, cancellationToken), null);
         }
 
         private void MoveStageToScanStart(ST_PROCESS_MODEL processModel, CancellationToken cancellationToken)
@@ -676,6 +687,9 @@
             var script = _lastScript ?? throw new InvalidOperationException("Automation script is not built.");
             var buffered = stage && IsBufferedRunEnabled(processModel.Parameters);
             var heads = script.HeadScripts.Where(head => head.TotalShots > 0);
+            // Both DoReady and Process-only (LoadLatest) must check the actual script before upload.
+            if (stage && processModel.IsAutoRun)
+                RequireScriptPermit(heads, stageAuto: true);
             var failed = 0;
             async Task Send(ST_HEAD_SCRIPT_RESULT head)
             {
@@ -748,10 +762,11 @@
 
             var headScripts = _lastScript.HeadScripts.Where(ShouldIncludeItem).ToArray();
             CheckRunTiming(processModel, headScripts);
+            using var dispatch = WatchScriptDispatch(headScripts, stageAuto: false);
             var bufferedRun = IsBufferedRunEnabled(processModel.Parameters);
             using var queueCountLogger = CQueueCountLogger.Create(this, processModel.RecipeId, bufferedRun, headScripts);
             using var scannerStatusLogger = CScannerStatusLogger.Create(this, processModel.RecipeId, bufferedRun, processModel.Parameters, headScripts);
-            var stopTasksOnExit = false;
+            var attempted = new List<ST_HEAD_SCRIPT_RESULT>(headScripts.Length);
             _snapshot = CreateSnapshot(_snapshot.ProcessModel, runningPreview, EN_SCRIPT_STATUS.Running, EN_PROCESS_STEP.Process, null);
             try
             {
@@ -759,14 +774,19 @@
                 {
                     queueCountLogger.Start();
                     scannerStatusLogger.Start();
+                    attempted.AddRange(headScripts);
                     RunBufferedHeadScripts(processModel, headScripts, cancellationToken);
                 }
                 else
                 {
                     foreach (var headScript in headScripts)
                     {
+                        RequireScriptPermit(headScripts);
                         AddProcessLog("INFO", "A1_RUN", $"Automation1 #{headScript.AutomationNo} Task {headScript.TaskNo} run requested. H{headScript.HeadNo:00}, {headScript.FileName}");
+                        attempted.Add(headScript);
                         var response = _automationManager.RunScript(headScript.FileName, headScript.TaskNo, headScript.AutomationNo, cancellationToken: cancellationToken).GetAwaiter().GetResult();
+                        if (!IsProcessControlSuccessResponse(response))
+                            throw new InvalidOperationException($"H{headScript.HeadNo:00} MAIN START RUN 실패 · {FormatResponseForLog(response)}");
                         AddProcessLog("INFO", "A1_RUN", $"Run command accepted. H{headScript.HeadNo:00}, Automation1 #{headScript.AutomationNo}, Task {headScript.TaskNo}: {response}");
                     }
 
@@ -780,16 +800,28 @@
             }
             catch
             {
-                stopTasksOnExit = !bufferedRun;
+                // The queue worker already owns STOP for buffered execution. A stopped
+                // program may have missed the trailing OFF instruction in either mode.
+                if (!bufferedRun) StopAutomationScriptTasks(attempted, "scanner process ended before task completion");
+                Task.WhenAll(attempted.Where(h => h.HasLaserExposure).Select(TurnOff)).GetAwaiter().GetResult();
                 throw;
             }
             finally
             {
                 scannerStatusLogger.StopAndWriteFinal();
                 queueCountLogger.StopAndWriteFinal();
-                if (stopTasksOnExit)
+            }
+
+            async Task TurnOff(ST_HEAD_SCRIPT_RESULT head)
+            {
+                try
                 {
-                    StopAutomationScriptTasks(headScripts, "scanner process ended before task completion");
+                    using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await TurnOffStoppedHead(processModel, head, cleanup.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    AddProcessLog("ERROR", "A1_RUN", $"MAIN START H{head.HeadNo:00} Galvo OFF 확인 실패 · {ex.Message}");
                 }
             }
         }
@@ -830,6 +862,7 @@
                 while (completedWorkers.Count < workers.Length)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    RequireScriptPermit(headScripts);
                     foreach (var worker in workers)
                     {
                         if (completedWorkers.Contains(worker) || !worker.IsComplete)
@@ -870,6 +903,11 @@
                 StopBufferedRunTasks(headScripts, stopException);
                 WaitForBufferedRunWorkers(workers, 5000, "station stop fallback");
                 throw;
+            }
+            catch (Exception error)
+            {
+                // Preserve the same cancellation and controller STOP path on PTW loss.
+                firstException = error;
             }
 
             if (firstException is not null)
@@ -932,6 +970,7 @@
             while (pendingTargets.Count > 0)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                RequireScriptPermit(headScripts);
                 if (ReadSequenceState() == EN_STATION_SEQUENCE.Stop)
                 {
                     throw new OperationCanceledException(cancellationToken);
@@ -1143,6 +1182,7 @@
                 return new ST_BUFFERED_SCRIPT_RUN_ITEM(script.FilePath, script.FileName, script.TaskNo);
             }
 
+            RequireScriptPermit(headScripts);
             var response = _automationManager.RunBufferedScripts(headScripts.Select(BuildBuffered).ToArray(), automationNo, queueSize, linesPerCommand, timeoutMs, cancellationToken).GetAwaiter().GetResult();
             string SelectItem(global::Drilling.Common.Station.ST_HEAD_SCRIPT_RESULT script)
             {
@@ -1411,14 +1451,18 @@
             CancellationToken cancellationToken, 
             bool cachedStatusOnly = false, 
             bool publish = true, 
-            bool requireAllHeadsUsed = false
+            bool requireAllHeadsUsed = false,
+            bool forAuto = false
         )
         {
             cancellationToken.ThrowIfCancellationRequested();
             var result = _interLockManager.Evaluate(GetDeviceStatus(cancellationToken, cachedStatusOnly));
             if (parameters is not null)
             {
-                var optics = CInterLockManager.EvaluateOptics(parameters, _interfaceManager.GetInterfaceList(), _interfaceManager.OpticSnapshots.GetLaser, _interfaceManager.OpticSnapshots.GetBet, _interfaceManager.AttenuatorSnapshots.GetSnapshot).Concat(CInterLockManager.EvaluateDoeZ(parameters, axis => _automationManager is not null && (_automationManager.IsSimul(axis.AutomationNo) || _automationManager.IsConnect(axis.AutomationNo)) ? _automationManager.StatusSnapshots.GetAxis(axis.AxisReference, axis.AutomationNo, axis.AioNo, axis.ReadExtendedStatus) : new(null, "OFFLINE", "Automation controller is offline.", default))).ToArray();
+                var dryRun = forAuto && _interfaceManager.ProtectWindow.Read().NeedsConfirmation;
+                var optics = CInterLockManager.EvaluateOptics(parameters, _interfaceManager.GetInterfaceList(),
+                    _interfaceManager.OpticSnapshots.GetLaser, _interfaceManager.OpticSnapshots.GetBet,
+                    _interfaceManager.AttenuatorSnapshots.GetSnapshot, dryRun ? _interfaceManager : null).Concat(CInterLockManager.EvaluateDoeZ(parameters, axis => _automationManager is not null && (_automationManager.IsSimul(axis.AutomationNo) || _automationManager.IsConnect(axis.AutomationNo)) ? _automationManager.StatusSnapshots.GetAxis(axis.AxisReference, axis.AutomationNo, axis.AioNo, axis.ReadExtendedStatus) : new(null, "OFFLINE", "Automation controller is offline.", default))).ToArray();
                 result = result with
                 {
                     Items = result.Items.Concat(optics).ToArray(),
@@ -3627,6 +3671,7 @@
                     // Once accepted, Stage travel belongs to this independent
                     // Process Move transaction. MOF STOP stops Tasks only. The
                     // separate Stage STOP can explicitly cancel the owned move.
+                    CheckStageBufferedRuns();
                     var acceptedStage = stage;
                     stage = null;
                     var stageTravel = RunManualMofStageMove(acceptedStage, target, speed);
@@ -3909,11 +3954,14 @@
 
                 _stageMachiningCompleted = true;
                 _scriptCompletedAt = DateTimeOffset.Now;
-                await CountCompletedProtectWindowGlass().ConfigureAwait(false);
+                // An AUTO dry run consumes no window. The Stage completion handshake still applies.
+                var countUsage = !publishProtectWindow || heads.Any(h => h.HasLaserExposure);
+                if (countUsage)
+                    await CountCompletedProtectWindowGlass().ConfigureAwait(false);
                 // Persist actual usage even if the later MELSEC completion/readback fails.
                 if (publishProtectWindow)
                     await StageProcessData().PublishMachiningComplete(token).ConfigureAwait(false);
-                if (publishProtectWindow)
+                if (publishProtectWindow && countUsage)
                     await UpdateProtectWindowUsageRequest(token).ConfigureAwait(false);
                 _snapshot = CreateSnapshot(model, SetHeadStatus(_snapshot.HeadPreviews, EN_PROCESS_STEP.Completed), EN_SCRIPT_STATUS.Completed, EN_PROCESS_STEP.Process, null);
             }
@@ -4059,13 +4107,15 @@
         private async Task UpdateStageProcessOptions(CancellationToken token)
         {
             await StageProcessData().PublishSpeed(StageProcessSpeed(), token).ConfigureAwait(false);
-            await UpdateProtectWindowUsageRequest(token).ConfigureAwait(false);
+            // START 인계에서는 매수만 게시한다. 교체 요청은 정상 가공 완료 직후 한 번만 한다.
+            if (!_stageMachiningCompleted && _stageOwnedTasks.Values.Any(h => h.HasLaserExposure))
+                await UpdateProtectWindowUsageRequest(token, publishOnly: true).ConfigureAwait(false);
         }
 
-        private Task UpdateProtectWindowUsageRequest(CancellationToken token)
+        private Task UpdateProtectWindowUsageRequest(CancellationToken token, bool publishOnly = false)
         {
             var model = GetProcessModel();
-            return _protectWindowUsageRequest?.Update(model.RecipeId, token, model) ?? Task.CompletedTask;
+            return _protectWindowUsageRequest?.Update(model.RecipeId, token, model, publishOnly) ?? Task.CompletedTask;
         }
 
         private async Task VerifyStageReadyPosition(CancellationToken token)
@@ -4230,6 +4280,25 @@
             if (problems.Count != 0) throw new InvalidOperationException(string.Join(Environment.NewLine, problems));
         }
 
+        private IDisposable? WatchScriptDispatch(IEnumerable<ST_HEAD_SCRIPT_RESULT> scripts, bool stageAuto)
+        {
+            var exposure = scripts.Any(head => head.HasLaserExposure);
+            return exposure || stageAuto
+                ? _interfaceManager.ProtectWindow.WatchScriptDispatch(autoDryRun: !exposure, stageAuto: stageAuto)
+                : null;
+        }
+
+        private void RequireScriptPermit(IEnumerable<ST_HEAD_SCRIPT_RESULT> scripts, bool stageAuto = false)
+        {
+            if (scripts.Any(head => head.HasLaserExposure))
+            {
+                if (stageAuto) _interfaceManager.ProtectWindow.RequireAutoEmission(mof: true);
+                else _interfaceManager.ProtectWindow.RequireEmission();
+            }
+            else if (stageAuto)
+                _interfaceManager.ProtectWindow.RequireAutoDryRun();
+        }
+
         private async Task RunStageTasks(CancellationToken token)
         {
             _stageMachiningCompleted = false;
@@ -4248,6 +4317,9 @@
             var buffered = IsBufferedRunEnabled(model.Parameters);
             // Keep the generated files available. Reject the entire group before the first controller RUN.
             CheckRunTiming(model, heads);
+            var stageAuto = !_manualMofRunning;
+            // A buffered worker outlives RUN preparation, so it owns its own dispatch scope below.
+            RequireScriptPermit(heads, stageAuto);
             await RequireStageTasksAvailable(heads, token).ConfigureAwait(false);
             // Reset every controller-local slot before starting any queue. A write must never wait behind a running queue.
             foreach (var head in heads)
@@ -4260,6 +4332,7 @@
             foreach (var head in heads)
             {
                 token.ThrowIfCancellationRequested();
+                RequireScriptPermit(heads, stageAuto);
                 // Register before issuing: a lost acknowledgement can follow an accepted RUN.
                 _automationManager.StatusSnapshots.InvalidateTask(head.TaskNo, head.AutomationNo);
                 if (!buffered)
@@ -4269,6 +4342,7 @@
                     _stageOwnedTasks[key] = head;
                     try
                     {
+                        using var dispatch = WatchScriptDispatch(heads, stageAuto);
                         await _automationManager.RunStagePreparedScript(head.FileName, head.TaskNo, head.AutomationNo, token).ConfigureAwait(false);
                     }
                     catch (CStageStartRejectedException)
@@ -4308,6 +4382,7 @@
                     {
                         try
                         {
+                            using var dispatch = WatchScriptDispatch(heads, stageAuto);
                             return await _automationManager.RunStagePreparedBufferedScripts(scripts, controller,
                                 ReadBufferedRunQueueSize(parameters), ReadBufferedRunLinesPerCommand(parameters),
                                 ReadBufferedRunTimeoutMs(parameters), stop.Token).ConfigureAwait(false);
@@ -4413,6 +4488,14 @@
             }
         }
 
+        private async Task TurnOffStoppedHead(ST_PROCESS_MODEL model, ST_HEAD_SCRIPT_RESULT head, CancellationToken cleanup)
+        {
+            var x = ReadTextAny(model.Parameters, "GX", CreateHeadKeys(head.HeadNo, "X_AXIS"));
+            var laser = ReadTextAny(model.Parameters, x, CreateHeadKeys(head.HeadNo, "LASER_AXIS"));
+            await _automationManager.SetGalvoLaserOutput(laser, false, head.TaskNo, head.AutomationNo, cleanup).ConfigureAwait(false);
+            AddProcessLog("INFO", "A1_RUN", $"Stopped Task Galvo laser OFF command completed. H{head.HeadNo:00}; Automation={head.AutomationNo}; Task={head.TaskNo}; Axis={laser}");
+        }
+
         private async Task StopStageTasks(CancellationToken token)
         {
             async Task EndQueue(int controller, CancellationToken cleanup)
@@ -4447,10 +4530,7 @@
             {
                 if (!_stageOwnedTasks.ContainsKey((head.AutomationNo, head.TaskNo))) return;
                 var model = GetProcessModel();
-                var x = ReadTextAny(model.Parameters, "GX", CreateHeadKeys(head.HeadNo, "X_AXIS"));
-                var laser = ReadTextAny(model.Parameters, x, CreateHeadKeys(head.HeadNo, "LASER_AXIS"));
-                await _automationManager.SetGalvoLaserOutput(laser, false, head.TaskNo, head.AutomationNo, cleanup).ConfigureAwait(false);
-                AddProcessLog("INFO", "A1_RUN", $"Stopped Task Galvo laser OFF command completed. H{head.HeadNo:00}; Automation={head.AutomationNo}; Task={head.TaskNo}; Axis={laser}");
+                await TurnOffStoppedHead(model, head, cleanup).ConfigureAwait(false);
                 if (_automationManager.IsSimul(head.AutomationNo) || ReadBoolAny(model.Parameters, false, "AUTOMATION1_SIMULATOR_USE"))
                     _stageOwnedTasks.TryRemove((head.AutomationNo, head.TaskNo), out _);
             }
@@ -4502,6 +4582,9 @@
 
         private void CheckStageBufferedRuns()
         {
+            // Common monitor for queued and ordinary Tasks, including the Stage START wait.
+            if (!_stageMachiningCompleted && !_stageOwnedTasks.IsEmpty)
+                RequireScriptPermit(_stageOwnedTasks.Values, stageAuto: !_manualMofRunning);
             foreach (var pair in _stageBufferedRuns)
             {
                 var first = pair.Value.Batch.FirstFailure;
@@ -4673,14 +4756,10 @@
         private object? _pendingCycle;
         private object? _currentCycle;
         private object? _acknowledgedCycle;
-        private bool _completionArmed;
         private int? _committedHandoverCount;
         private int _pendingMaximumCount;
         private int _retryLimit;
         private int _retryRequestsIssued;
-        private bool _retryWaitingForCompleteOff;
-        private bool? _lastRequest;
-        private bool? _lastCompletion;
         private string? _lastSignalTrace;
         public string MonitoringError { get; private set; } = "";
 
@@ -4689,7 +4768,7 @@
         private readonly SemaphoreSlim _gate = new(1, 1);
 #endregion
 #region 기본 처리
-        public async Task Update(string recipeId, CancellationToken token = default, object? cycle = null)
+        public async Task Update(string recipeId, CancellationToken token = default, object? cycle = null, bool publishOnly = false)
         {
             token.ThrowIfCancellationRequested();
             await _gate.WaitAsync(token).ConfigureAwait(false);
@@ -4703,32 +4782,29 @@
                 var maximum = Count(CProtectWindowRecipeData.MaximumCountKey);
                 var retryLimit = CProtectWindowRecipeData.ParseRetryCount(Value(CProtectWindowRecipeData.RetryCountKey));
                 WriteLog($"USAGE_CHECK Recipe={recipeId}; Current={current}; Maximum={maximum}; RetryLimit={retryLimit}; ThresholdReached={current >= maximum}; AlreadyAcknowledged={cycle is not null && ReferenceEquals(cycle, _acknowledgedCycle)}");
+                if (publishOnly)
+                    RequireExchangeIdle();
+                if (_pendingRecipeId is not null || (!publishOnly && cycle is not null && ReferenceEquals(cycle, _acknowledgedCycle)))
+                    return;
+
                 await PublishIfChanged(CountId, current, token).ConfigureAwait(false);
                 _currentCycle = cycle;
-                if (_retryWaitingForCompleteOff)
+                if (publishOnly)
                 {
-                    WriteLog($"EXCHANGE_RETRY_HANDSHAKE Recipe={_pendingRecipeId}; waiting for Request=OFF and Complete=OFF before retry {_retryRequestsIssued}/{_retryLimit}.");
+                    RequireExchangeIdle();
                     return;
                 }
-                // Max=0 is immediate, once per glass cycle. A completed exchange must not reassert
-                // from the later COMPLETE-boundary update of that same glass.
-                if (current >= maximum && !(cycle is not null && ReferenceEquals(cycle, _acknowledgedCycle)))
-                {
-                    var values = interfaces.Melsec.GetCachedSnapshot();
-                    if (!Matches(values.GetValueOrDefault(RequestId), 1) || _pendingRecipeId is null)
-                    {
-                        _pendingRecipeId = recipeId;
-                        _pendingCycle = cycle;
-                        _committedHandoverCount = null;
-                        _pendingMaximumCount = maximum;
-                        _retryLimit = retryLimit;
-                        _retryRequestsIssued = 0;
-                        _completionArmed = Matches(values.GetValueOrDefault(CompleteId), 0) || (_lastRequest is null && Matches(values.GetValueOrDefault(RequestId), 1));
-                    }
+                if (current < maximum)
+                    return;
 
-                    WriteLog($"EXCHANGE_REQUEST Recipe={recipeId}; Current={current}; Maximum={maximum}; RetryLimit={retryLimit}; CompletionArmed={_completionArmed}");
-                    await PublishIfChanged(RequestId, 1, token).ConfigureAwait(false);
-                }
+                var snapshot = interfaces.Melsec.GetPtwSnapshot();
+                // A pending external request belongs to the completion monitor. Never claim it as a new request.
+                if (snapshot.Request.Value == 1)
+                    return;
+                if (_emissionBlockReason is not null)
+                    throw new InvalidOperationException(_emissionBlockReason);
+                BeginExchange(recipeId, maximum, retryLimit);
+                await TryStartExchange(snapshot, token).ConfigureAwait(false);
             }
             finally
             {
@@ -4844,7 +4920,7 @@
                 var token = _monitorStop.Token;
                 _monitor = Task.Run(async () =>
                 {
-                    using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+                    using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(200));
                     do
                     {
                         try
@@ -4901,171 +4977,6 @@
                     }
                 }
             }
-        }
-
-        /// <summary>Checks request/completion snapshots. Reads Stage's count only for an armed completion.</summary>
-        public async Task CheckCompletion(Func<string> selectedRecipe, CancellationToken token = default)
-        {
-            // @통신 [보호윈도우] 완료엣지 - Request ON 상태에서 새 Complete ON만 한 번 처리해 같은 Tray Count의 중복 반영을 막는다.
-            await _gate.WaitAsync(token).ConfigureAwait(false);
-            string? offlineDetail = null;
-            var failed = false;
-            try
-            {
-                var values = interfaces.Melsec.GetCachedSnapshot([RequestId, CompleteId, CountId, HandoverCountId], out var map);
-                var devices = interfaces.GetInterfaceCommunicationList(EN_EQP_MODULE.Melsec);
-                bool DeferOffline(string id)
-                {
-                    var route = map.FirstOrDefault(row => row.Use && row.Id.Equals(id, StringComparison.OrdinalIgnoreCase) && row.Address != "UNASSIGNED");
-                    if (route is null || !devices.Any(device => device.Number == route.DeviceNo && !device.IsSimulation && device.ConnectionState == EN_COMM_STATE.Offline))
-                        return false;
-                    offlineDetail = $"MELSEC_{route.DeviceNo} OFFLINE · {id}";
-                    return true;
-                }
-
-                if (DeferOffline(RequestId) || DeferOffline(CompleteId)) return;
-                bool? Signal(string id) => Matches(values.GetValueOrDefault(id), 0) ? false : Matches(values.GetValueOrDefault(id), 1) ? true : null;
-                var request = Signal(RequestId);
-                var complete = Signal(CompleteId);
-                var completionRow = map.FirstOrDefault(row => row.Use && row.Id == CompleteId && row.Direction == Drilling.Common.Interface.EN_MELSEC_DIRECTION.In);
-                if (completionRow is null || !devices.Any(device => device.Number == completionRow.DeviceNo && (device.IsSimulation || device.ConnectionState == EN_COMM_STATE.Online)))
-                    complete = null;
-                var signalTrace = $"Request={request?.ToString() ?? "INVALID"}; Complete={complete?.ToString() ?? "INVALID"}";
-                if (_lastSignalTrace != signalTrace)
-                {
-                    _lastSignalTrace = signalTrace;
-                    var requestRoute = map.FirstOrDefault(row => row.Use && row.Id == RequestId);
-                    WriteLog($"EXCHANGE_SIGNALS {signalTrace}; RequestAddress={requestRoute?.Address}; CompleteAddress={completionRow?.Address}; Recipe={_pendingRecipeId}");
-                }
-
-                if (_retryWaitingForCompleteOff)
-                {
-                    _lastRequest = request;
-                    if (complete is not null)
-                        _lastCompletion = complete;
-                    if (request != false || complete != false)
-                        return;
-
-                    await PublishIfChanged(RequestId, 1, token).ConfigureAwait(false);
-                    _retryWaitingForCompleteOff = false;
-                    _completionArmed = true;
-                    _lastRequest = true;
-                    _lastCompletion = false;
-                    WriteLog($"EXCHANGE_RETRY_REQUEST Recipe={_pendingRecipeId}; Attempt={_retryRequestsIssued}/{_retryLimit}; Request=ON after completion reset.");
-                    return;
-                }
-
-                if (request is null)
-                    return;
-                if (request == false)
-                {
-                    ClearPending();
-                    _lastRequest = false;
-                    if (complete is not null)
-                        _lastCompletion = complete;
-                    return;
-                }
-
-                if (_pendingRecipeId is null)
-                {
-                    // Also handle requests issued from Monitor or left ON across restart.
-                    _pendingRecipeId = selectedRecipe();
-                    _pendingCycle = _currentCycle;
-                    var policy = await LoadPolicy(_pendingRecipeId, token).ConfigureAwait(false);
-                    _pendingMaximumCount = policy.MaximumCount;
-                    _retryLimit = policy.RetryCount;
-                    _retryRequestsIssued = 0;
-                    _completionArmed = complete == false || _lastCompletion == false || _lastRequest is null;
-                    _committedHandoverCount = null;
-                    WriteLog($"EXCHANGE_RECOVERY_REQUEST Recipe={_pendingRecipeId}; Maximum={_pendingMaximumCount}; RetryLimit={_retryLimit}; Complete={complete}; CompletionArmed={_completionArmed}; FirstObservation={_lastRequest is null}");
-                }
-
-                if (complete == false)
-                    _completionArmed = true;
-                _lastRequest = true;
-                if (complete is not null)
-                    _lastCompletion = complete;
-                if (complete != true || !_completionArmed)
-                    return;
-                if (DeferOffline(CountId) || (_committedHandoverCount is null && DeferOffline(HandoverCountId)))
-                    return;
-                // Section completion precedes TPM. Preserve Stage's official count instead of
-                // assuming that every shift/exchange starts a completely unused section at zero.
-                EnsureConnectedRoute(RequestId, map);
-                EnsureConnectedRoute(CountId, map);
-                // @파일 [보호윈도우] 매수반영 - Stage 인계 Tray Count를 Recipe 현재 매수에 먼저 저장한 뒤 출력값과 Retry 여부를 결정한다.
-                if (_committedHandoverCount is null)
-                {
-                    WriteLog($"EXCHANGE_COMPLETE_ACCEPTED Recipe={_pendingRecipeId}; reading {HandoverCountId} before persistence.");
-                    var count = await ReadHandoverCount(map, token).ConfigureAwait(false);
-                    WriteLog($"TRAY_COUNT_RECEIVED Recipe={_pendingRecipeId}; Count={count}; persistence requested.");
-                    _committedHandoverCount = await recipes.SetProtectWindowCount(_pendingRecipeId, count, token).ConfigureAwait(false);
-                    WriteLog($"TRAY_COUNT_PERSISTED Recipe={_pendingRecipeId}; Count={_committedHandoverCount}");
-                }
-
-                await PublishIfChanged(CountId, _committedHandoverCount.Value, token).ConfigureAwait(false);
-                await PublishIfChanged(RequestId, 0, token).ConfigureAwait(false);
-                var completedRecipe = _pendingRecipeId;
-                var completedCount = _committedHandoverCount.Value;
-                var requiresAnotherExchange = completedCount >= _pendingMaximumCount;
-                // @상태 [보호윈도우] 재요청 - 반영된 매수가 Max 이상이면 Complete OFF를 확인한 후 새 Request ON을 보낸다.
-                if (requiresAnotherExchange && _retryRequestsIssued < _retryLimit)
-                {
-                    _retryRequestsIssued++;
-                    _retryWaitingForCompleteOff = true;
-                    _completionArmed = false;
-                    _committedHandoverCount = null;
-                    _lastRequest = false;
-                    _lastCompletion = true;
-                    WriteLog($"EXCHANGE_RETRY_PENDING Recipe={completedRecipe}; TrayCount={completedCount}; Maximum={_pendingMaximumCount}; Attempt={_retryRequestsIssued}/{_retryLimit}; request OFF, waiting for completion OFF.");
-                    return;
-                }
-
-                var exhausted = requiresAnotherExchange;
-                var exhaustedMaximum = _pendingMaximumCount;
-                var exhaustedRetryCount = _retryRequestsIssued;
-                _acknowledgedCycle = _pendingCycle;
-                ClearPending();
-                _lastRequest = false;
-                _lastCompletion = true;
-                if (exhausted)
-                {
-                    // @알람 [보호윈도우] 재시도초과 - LIGHT 알람만 발생시키며 AUTO는 계속 운전한다.
-                    WriteLog($"EXCHANGE_RETRY_EXHAUSTED Recipe={completedRecipe}; TrayCount={completedCount}; Maximum={exhaustedMaximum}; RetryCount={exhaustedRetryCount}; LIGHT alarm requested; AUTO continues.");
-                    NotifyRetryExhausted(new(completedRecipe, completedCount, exhaustedMaximum, exhaustedRetryCount));
-                }
-                else
-                {
-                    WriteLog($"Stage replacement complete: Recipe={completedRecipe}; Stage Tray Count={completedCount}; usage persisted/reported; request OFF. TPM remains separate.");
-                }
-            }
-            catch
-            {
-                failed = true;
-                throw;
-            }
-            finally
-            {
-                if (!failed)
-                {
-                    if (offlineDetail is not null && MonitoringError != offlineDetail)
-                        WriteLog($"EXCHANGE_PAUSED {offlineDetail}");
-                    MonitoringError = offlineDetail ?? "";
-                }
-                _gate.Release();
-            }
-        }
-
-        private void ClearPending()
-        {
-            _pendingRecipeId = null;
-            _pendingCycle = null;
-            _completionArmed = false;
-            _committedHandoverCount = null;
-            _pendingMaximumCount = 0;
-            _retryLimit = 0;
-            _retryRequestsIssued = 0;
-            _retryWaitingForCompleteOff = false;
         }
 
         private async Task<(int MaximumCount, int RetryCount)> LoadPolicy(string recipeId, CancellationToken token)
@@ -5824,6 +5735,8 @@
                 var current = await ReadCurrentSignals(token).ConfigureAwait(false);
                 if (id == PrcProcessAble && value == 1)
                     RequireProcessRequest(current);
+                if (value == 1 && id is PrcProcessAble or PrcProcessStart)
+                    CheckActiveWork();
                 EnsureOpticAuto(token, commitProcess: id == PrcProcessStart && value == 1);
                 var acknowledgedAt = DateTimeOffset.UtcNow;
                 await write(id, value, token).ConfigureAwait(false);

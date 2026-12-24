@@ -11,7 +11,7 @@ public sealed class CPowerMeasureRun(CManager manager, ST_RECIPE_DEFINITION reci
     Func<int, bool, IPowerMeasureTable> tables, Action<ST_POWER_MEASURE_REPORT> saveReport,
     Action<ST_POWER_MEASURE_REPORT>? saveUnifiedReport = null, Action<string>? onLogWarning = null) : IAsyncDisposable, IPowerMeasureTable
 {
-    private readonly CPowerMeasureDeviceSession _session = new(manager, recipe, targets);
+    private readonly CPowerMeasureDeviceSession _session = new(manager, recipe, targets, automatic);
     private readonly DateTimeOffset _started = DateTimeOffset.Now;
     private readonly string _runId = Guid.NewGuid().ToString("N");
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -250,7 +250,7 @@ public sealed class CPowerMeasureRun(CManager manager, ST_RECIPE_DEFINITION reci
     public void SaveMeasurement(int headNo, double angle, double measuredPower, CancellationToken token) => tables(headNo, _session.IsSimulation(headNo)).SaveMeasurement(headNo, angle, measuredPower, token);
 }
 
-internal sealed class CPowerMeasureDeviceSession(CManager manager, ST_RECIPE_DEFINITION recipe, IReadOnlyList<ST_POWER_MEASURE_TARGET> targets) : IPowerMeasureSession, IAsyncDisposable
+internal sealed class CPowerMeasureDeviceSession(CManager manager, ST_RECIPE_DEFINITION recipe, IReadOnlyList<ST_POWER_MEASURE_TARGET> targets, bool automatic = false) : IPowerMeasureSession, IAsyncDisposable
 {
     private sealed record Route(ST_SCANNER_AXIS_SETTING X, ST_SCANNER_AXIS_SETTING Y, int Task, double Frequency, double Speed);
     private readonly Dictionary<int, Route> _routes = [];
@@ -307,6 +307,9 @@ internal sealed class CPowerMeasureDeviceSession(CManager manager, ST_RECIPE_DEF
     // Safety checks during emission remain synchronous and fail closed on stale input.
     public void EnsureStageReady()
     {
+        // The existing 100 ms emission guard cancels the run and invokes EndMeasurement on loss.
+        if (automatic) Interfaces.ProtectWindow.RequireAutoEmission();
+        else Interfaces.ProtectWindow.RequireEmission();
         var (values, map) = StageSnapshot();
         foreach (var id in StageFeedbackIds)
         {
@@ -465,7 +468,12 @@ internal sealed class CPowerMeasureDeviceSession(CManager manager, ST_RECIPE_DEF
             _emitting.TryAdd(target.HeadNo, 0);
             await Automation.SetGalvoLaserOutput(r.X.AxisReference, true, r.Task, r.X.AutomationNo, limit.Token).ConfigureAwait(false);
             _flagMayBeOn = true;
-            await Task.Run(() => Interfaces.Melsec.WriteWord("PROCESS_SEQUENCE_TPM_LASER_ON", 1, limit.Token), limit.Token).ConfigureAwait(false);
+            await Task.Run(() =>
+            {
+                if (automatic) Interfaces.ProtectWindow.RequireAutoEmission();
+                else Interfaces.ProtectWindow.RequireEmission();
+                Interfaces.Melsec.WriteWord("PROCESS_SEQUENCE_TPM_LASER_ON", 1, limit.Token);
+            }, limit.Token).ConfigureAwait(false);
         }
         finally { _emissionGate.Release(); }
     }

@@ -7,6 +7,15 @@ static class Program
 {
     static async Task Main(string[] args)
     {
+        if (args is ["--ptw", var ptwConfig])
+        {
+            await PtwMapTests.Run(ptwConfig);
+            await PtwExchangeTests.Run();
+            await PtwPermitTests.Run(ptwConfig);
+            PtwLaserTests.Run();
+            Console.WriteLine("PTW PASS");
+            return;
+        }
         if (args is ["--mof-timing"])
         {
             MofTimingTests.Run();

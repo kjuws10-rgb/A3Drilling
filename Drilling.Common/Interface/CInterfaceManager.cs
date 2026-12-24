@@ -53,6 +53,7 @@
             _logManager = logManager;
             _betFile = betFile;
             _melsec = new CMelsec(this, _logManager, melsecMap, melsecNetApi);
+            ProtectWindow = new(this);
             StageReviewSequences = new CStageReviewSequences(this);
             AttenuatorSnapshots = new CAttenuatorStatusSnapshotService(
                 () => GetInterfaceList(EN_EQP_MODULE.Attenuator).Select(data => data.Number).ToArray(), 
@@ -125,6 +126,7 @@
             }
         }
 
+        public Drilling.Common.Automation.CProtectWindowPermit ProtectWindow { get; }
         public CMelsec Melsec
         {
             get
@@ -178,6 +180,7 @@
         private CInterfaceDevice CreateDevice(ST_INTERFACE_DATA data)
         {
             var device = new CInterfaceDevice(data, _simulationMode ?? data.IsSimulation);
+            device.ConfigureProtectWindow(ProtectWindow);
             if (_visionLineCapacity is not null)
                 device.ConfigureVisionLineProtocol(_visionLineCapacity);
             if (_automationAxisValidator is not null)
@@ -1031,6 +1034,13 @@
                 if (!IsConnect(data.Device, data.Number))
                     return Fail(EN_TALON_ERROR.Timeout, "OFFLINE");
 
+                // A generic serial driver would miss the final permit check under the Talon port lock.
+                if (CTalonLaser.IsLightCommand(text))
+                {
+                    if (!_devices.TryGetValue(CreateDeviceKey(data.Device, data.Number), out var device) || !device.IsTalonTransport)
+                        return Fail(EN_TALON_ERROR.Error, "PTW · Talon 통신 드라이버 확인 필요");
+                    ProtectWindow.RequireEmission();
+                }
                 var response = suppressLog
                     ? await ExecuteFunctionNoLog(data.Device, data.Number, text, token).ConfigureAwait(false)
                     : await ExecuteFunction(data.Device, data.Number, text, token).ConfigureAwait(false);
@@ -3146,6 +3156,14 @@
 
         public ST_INTERFACE_DATA Data { get; }
         public ST_INTERFACE_CONNECT_OPTION ConnectOption { get; }
+
+        internal bool IsTalonTransport => _comm is CTalonLaser;
+
+        internal void ConfigureProtectWindow(Drilling.Common.Automation.CProtectWindowPermit permit)
+        {
+            if (_comm is CTalonLaser laser) laser.ProtectWindow = permit;
+            if (_comm is CAutomation1Comm automation) automation.ProtectWindow = permit;
+        }
 
         internal void ConfigureVisionLineProtocol(Func<int> capacity)
         {

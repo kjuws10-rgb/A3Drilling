@@ -250,6 +250,9 @@ public sealed partial class CSettingFile(string configRoot) : CSettingFileBase
                 "OPTION", "TEST", CSettingManager.AutoRunMofLaserKey, "AutoRun Mof Laser ON OFF", EN_RECIPE_DATA_TYPE.Bool, "", true, true,
                 "OFF", 0, 1, "평가기간 오토런 내 Mof시 Laser ON 여부 ( ON = LASER ON / OFF - LASER OFF)", 57))
             .Append(new ST_SETTING_FORM_ITEM(
+                "OPTION", "TEST", Drilling.Common.Automation.CProtectWindowPermit.OptionKey, "PTW Manual Emission Exception", EN_RECIPE_DATA_TYPE.Bool, "", true, true,
+                "OFF", 0, 1, "기본 OFF · ON은 보호윈도우가 없을 때 수동 작업별 경고 확인 후 해당 작업만 허용합니다. AUTO 출사 및 통신 이상은 예외 불가", 59))
+            .Append(new ST_SETTING_FORM_ITEM(
                 "OPTION", "TEST", CSettingManager.ManualMofShiftOffsetRangeKey, CManualMofShiftOffset.RangeName, EN_RECIPE_DATA_TYPE.Double, "mm", true, true,
                 CManualMofShiftOffset.DefaultRange.ToString(CultureInfo.InvariantCulture), 0, double.MaxValue,
                 "Manual MOF 동작시 사용할 Shift Offset의 최대 범위 (+-)", 58)))

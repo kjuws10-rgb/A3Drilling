@@ -18,6 +18,8 @@
                 <TextBlock Text="{Binding ConnectionText}" FontSize="14" FontWeight="SemiBold" />
                 <TextBlock Text="SIMULATION Stage 입력. ALIGN 허가/완료: 원시값 10000 → 1 / WFAB3: 2=ALIGN BUSY, 0=해제 / Tray Count: 원시 정수."
                            Margin="0,6,0,0" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" />
+                <TextBlock Text="PTW 유무와 시퀀스 완료는 ON/OFF로 설정합니다. 결과는 0 대기 / 10000 OK / 20000 NG이며 SIM에서 3초 후 0으로 돌아갑니다."
+                           Margin="0,4,0,0" FontSize="13" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondaryBrush}" />
                 <CheckBox Content="Process Move / IOF Stage 자동 응답" IsChecked="{Binding AutomaticReplies}"
                           IsEnabled="{Binding CanChangeAutomaticReplies}" FontSize="14" Margin="0,8,0,0" />
                 <TextBlock Text="수동 신호 시험은 자동 응답을 끄고 시작하세요. DoReady / Process / Review 요청은 계속 직접 변경합니다."

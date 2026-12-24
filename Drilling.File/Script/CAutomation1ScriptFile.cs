@@ -111,7 +111,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
                 var lines = new HeadLines(writer, cancellationToken, CreateBudget(processModel.Parameters, head));
                 WriteHeadLines(lines, processModel, head, createdAt, isBufferedRun, readyRunId, laserEnabled, out suppressed[index]);
                 headScripts[index] = new ST_HEAD_SCRIPT_RESULT(head.HeadNo, head.AutomationNo, head.TaskNo,
-                    head.ScriptFileName, path, head.Shots.Count, lines.Count, createdAt) { MofTiming = lines.Timing };
+                    head.ScriptFileName, path, head.Shots.Count, lines.Count, createdAt) { MofTiming = lines.Timing, HasLaserExposure = lines.HasLaserExposure };
             });
         }
         catch (AggregateException error) when (error.InnerExceptions.Count == 1)
@@ -200,7 +200,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
                 ? lines[++i][SuppressedShotLines.Length..] : "";
             var replayPath = PrepareMofReplay(filePath, script, laserEnabled, suppressed, newline, reader.CurrentEncoding, cancellationToken);
             heads.Add(new(headNo, controller, task, fileName, replayPath, shots, lineCount, createdAt)
-                { MofTiming = budget?.Result() });
+                { MofTiming = budget?.Result(), HasLaserExposure = script.Any(IsExposure) });
         }
         var expectedHeads = processModel.HeadPlans.Where(head => ReadBool(processModel.Parameters, true, CreateHeadKeys(head.HeadNo, "USE")) && head.Shots.Count > 0).Select(head => head.HeadNo).Order().ToArray();
         if (heads.Count != int.Parse(Header("HeadScriptCount"), CultureInfo.InvariantCulture) || heads.Count == 0
@@ -275,15 +275,22 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         return !model.IsAutoRun || ReadOnOff(model.Parameters, false, [CSettingManager.AutoRunMofLaserKey]);
     }
 
+    private static bool IsExposure(string line) =>
+        (line.Contains("GalvoLaser.On", StringComparison.OrdinalIgnoreCase) ||
+         line.Contains("GalvoLaser.Auto", StringComparison.OrdinalIgnoreCase)) &&
+        !line.AsSpan().TrimStart().StartsWith("//", StringComparison.Ordinal);
+
     // Keep the same 1-based suppressed-line references without retaining millions of strings.
     private sealed class HeadLines(StreamWriter writer, CancellationToken token, CMofCycleBudget? budget)
     {
         public CMofRunTiming? Timing => budget?.Result();
+        public bool HasLaserExposure { get; private set; }
         public int Count { get; private set; }
         public void Add(string command)
         {
             if ((Count & 1023) == 0) token.ThrowIfCancellationRequested();
             writer.WriteLine(command);
+            if (!HasLaserExposure && IsExposure(command)) HasLaserExposure = true;
             budget?.Observe(command, Count + 1);
             Count++;
         }

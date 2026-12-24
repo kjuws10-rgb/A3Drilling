@@ -60,6 +60,9 @@ public sealed partial class CMenuMonitor
         ToggleLaserTargetsCommand.NotifyCanExecuteChanged();
     }
 
+    private static bool NeedsLaserPermit(string key) =>
+        key is "LASERON" or "GATEON" or "SHUTTEROPEN" or "EXTGATEON" or "EXTGATEENABLE";
+
     private async Task ExecuteLaserBatch(string label, string key, int value)
     {
         const EN_EQP_MODULE module = EN_EQP_MODULE.TalonLaser;
@@ -87,6 +90,11 @@ public sealed partial class CMenuMonitor
                 NormalizeMonitorScreenTab(_selectedTabAccessor()) != "LASER" || !MultiLaser || !_laserTargets.SetEquals(targets)))
                 return "화면 또는 선택 변경";
             if (LaserBatchBlockReason?.Invoke() is { } blocked) return blocked;
+            if (NeedsLaserPermit(key))
+            {
+                try { _interfaceManager.ProtectWindow.RequireEmission(); }
+                catch (InvalidOperationException ex) { return ex.Message; }
+            }
             if (devices[number] is null || !ReferenceEquals(devices[number], _interfaceManager.GetInterfaceData(module, number)))
                 return "장치 등록 정보 변경";
             if (!_interfaceManager.IsConnect(module, number) || simulation[number] != _interfaceManager.IsSimul(module, number))
@@ -106,6 +114,8 @@ public sealed partial class CMenuMonitor
             (shutdown ? "응답이 없는 Head가 있어도 나머지 대상에 순서대로 요청합니다." :
                 "번호순으로 실행합니다. 실패 시 이후 명령을 중지하며 앞서 적용한 값은 유지됩니다.");
         if (!CRecipeConfirmDialog.ShowConfirmation("Laser · 선택 Head 제어", message, "실행")) return;
+        using var approval = NeedsLaserPermit(key)
+            ? _interfaceManager.ProtectWindow.BeginManualEmission($"Monitor · {label} · {names}") : null;
         if (!_monitorMenuActive || !MultiLaser || !_laserTargets.SetEquals(targets))
         {
             _setStatusMessage("Laser · 화면 또는 선택 변경으로 전체 미전송");
