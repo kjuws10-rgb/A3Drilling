@@ -8,6 +8,11 @@ namespace Drilling.UI.Menu.Menus;
 internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceManager, CMotionManager motionManager) : CtrlThread
 {
     private const int HeadCount = 8;
+    private static readonly ST_ATTENUATOR_STATUS PendingAttenuator = new(
+        double.NaN, double.NaN, "LOADING", CommOk: false, LastError: EN_CONEX_AGP_ERROR.Timeout);
+    private static readonly ST_BET_STATUS PendingBet = new(
+        double.NaN, double.NaN, double.NaN, double.NaN, double.NaN, double.NaN, false, false, false, false,
+        CommOk: false, LastError: EN_BET_ERROR.Timeout, LastCommand: "LOADING");
     private static readonly TimeSpan LoopInterval = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan ActiveInterval = TimeSpan.FromSeconds(0.5);
     private static readonly TimeSpan ActivePowerMeterMeasureInterval = TimeSpan.FromMilliseconds(500);
@@ -62,6 +67,11 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
             snapshot = _snapshot;
 
         var context = GetContext();
+        // An in-flight poll can finish after the operator selects a different head.
+        if (context.SelectedTab == "ATTENUATOR" && snapshot.AttenuatorNumber != context.AttenuatorNumber)
+            return snapshot with { DeviceStatus = snapshot.DeviceStatus with { Attenuator = PendingAttenuator } };
+        if (context.SelectedTab == "BET" && snapshot.BetNumber != context.BetNumber)
+            return snapshot with { DeviceStatus = snapshot.DeviceStatus with { Bet = PendingBet } };
         if (context.SelectedTab != "LASER")
             return snapshot;
 
@@ -228,6 +238,7 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
         {
             return snapshot with
             {
+                AttenuatorNumber = attenuatorNumber,
                 DeviceStatus = snapshot.DeviceStatus with
                 {
                     Attenuator = attenuator
@@ -247,6 +258,7 @@ internal sealed class CMonitorStatusPollingService(CInterfaceManager interfaceMa
         {
             return snapshot with
             {
+                BetNumber = betNumber,
                 DeviceStatus = snapshot.DeviceStatus with
                 {
                     Bet = bet
@@ -430,6 +442,9 @@ internal sealed record ST_MONITOR_STATUS_SNAPSHOT(
     ST_PICO_MOTOR_STATUS PicoMotorStatus
 )
 {
+    public int? AttenuatorNumber { get; init; }
+    public int? BetNumber { get; init; }
+
     public static ST_MONITOR_STATUS_SNAPSHOT Empty { get; } = new(
         new ST_DEVICE_STATUS(
         [], 

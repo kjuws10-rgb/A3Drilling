@@ -376,6 +376,10 @@ public abstract class CBindingBase
     public event EventHandler? JudgeBrushChanged;
     public event EventHandler? KeyChanged;
     public event EventHandler? LabelCanvasTopChanged;
+    public event EventHandler? MultiHeadChanged;
+    public event EventHandler? HeadAllLabelChanged;
+    public event EventHandler? HeadTargetSummaryChanged;
+    public event EventHandler? LaserDisplayTitleChanged;
     public event EventHandler? LaserControlRowsChanged;
     public event EventHandler? LaserGateBrushChanged;
     public event EventHandler? LaserGateTextChanged;
@@ -1938,6 +1942,18 @@ public abstract class CBindingBase
                 break;
             case "LabelCanvasTop":
                 LabelCanvasTopChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "MultiHead":
+                MultiHeadChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "HeadAllLabel":
+                HeadAllLabelChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "HeadTargetSummary":
+                HeadTargetSummaryChanged?.Invoke(this, EventArgs.Empty);
+                break;
+            case "LaserDisplayTitle":
+                LaserDisplayTitleChanged?.Invoke(this, EventArgs.Empty);
                 break;
             case "LaserControlRows":
                 LaserControlRowsChanged?.Invoke(this, EventArgs.Empty);

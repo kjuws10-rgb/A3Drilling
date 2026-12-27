@@ -27,6 +27,18 @@ static class Program
             HeadStatusTests.Run();
             return;
         }
+        if (args is ["--monitor-ui", var appRoot])
+        {
+            MonitorMultiUiTests.Run(appRoot);
+            return;
+        }
+        if (args is ["--monitor-optics"])
+        {
+            await AttPreflightTests.Run();
+            await OpticPollingTests.Run();
+            await MonitorOpticTests.Run();
+            return;
+        }
         if (args is ["--laser-batch"])
         {
             await LaserBatchTests.Run();

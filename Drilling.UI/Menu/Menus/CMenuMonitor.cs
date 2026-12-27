@@ -282,37 +282,8 @@ namespace Drilling.UI.Menu.Menus
             }
 
             SelectHeadDeviceCommand = new CButtonCommand(SelectHeadDeviceCallback, CanSelectHeadDeviceCallback);
-            ToggleLaserTargetsCommand = new CButtonCommand(_ => ToggleLaserTargets(), _ => CanEditLaserSelection);
-            async void ExecuteOperationCallback(object? parameter)
-            {
-                if (IsLaserCommandBusy) return;
-                bool laser = IsLaser && parameter is not ST_PWM_DEVICE_ROW;
-                try
-                {
-                    if (laser)
-                    {
-                        IsLaserCommandBusy = true;
-                        RefreshLaserSelection();
-                    }
-                    await ExecuteOperation(parameter);
-                }
-                catch (Exception exception)
-                {
-                    _setStatusMessage($"Monitor operation failed. {exception.Message}");
-                    if (laser) CRecipeConfirmDialog.ShowWarning("Laser", exception.Message);
-                }
-                finally
-                {
-                    if (laser)
-                    {
-                        IsLaserCommandBusy = false;
-                        RefreshLaserSelection();
-                    }
-                }
-            }
-
-            ExecuteOperationCommand = new CButtonCommand(ExecuteOperationCallback, p => !IsLaserCommandBusy &&
-                (!IsLaser || !MultiLaser || p is ST_PWM_DEVICE_ROW || _laserTargets.Count != 0));
+            ToggleHeadTargetsCommand = new CButtonCommand(_ => ToggleHeadTargets());
+            ExecuteOperationCommand = new CButtonCommand(ExecuteMonitorOperation, CanExecuteMonitorOperation);
             async void SelectMelsecGroupCallback(object? parameter)
             {
                 await SelectMelsecGroup(parameter);
@@ -803,12 +774,7 @@ namespace Drilling.UI.Menu.Menus
             if (!active)
             {
                 StopMelsecRefresh();
-                if (_multiLaser)
-                {
-                    _multiLaser = false;
-                    _laserTargets.Clear();
-                    RefreshLaserSelection();
-                }
+                MultiHead = false;
             }
             _statusPollingService.SetActive(active && !IsLogViewer);
         }
@@ -827,7 +793,7 @@ namespace Drilling.UI.Menu.Menus
         public override async Task<CScreenViewModel> Build(CancellationToken cancellationToken = default)
         {
             var selectedTab = NormalizeMonitorScreenTab(_selectedTabAccessor());
-            if (selectedTab != "LASER") MultiLaser = false;
+            if (selectedTab != SelectedTab) MultiHead = false;
             if (selectedTab != "MELSEC")
                 StopMelsecRefresh();
             _statusPollingService.SetActive(_monitorMenuActive && selectedTab != "LOG VIEWER");
@@ -1080,7 +1046,7 @@ namespace Drilling.UI.Menu.Menus
                     SummaryItems = UpdateDisplayRows(SummaryItems, CreateSummaryItems(selectedTab, snapshot));
                     PwmSettingRows = CreatePwmSettingRows(selectedTab);
                     PwmDeviceRows = UpdateDisplayRows(PwmDeviceRows, CreatePwmDeviceRows(selectedTab, snapshot));
-                    NotifyMonitorLiveProperties(nameof(StatusRows), nameof(OperationButtons), nameof(HeadSelectRows), nameof(LaserControlRows), nameof(LaserFeedbackText), nameof(SelectedHeadDeviceName), nameof(SummaryItems), nameof(PwmSettingRows), nameof(PwmDeviceRows));
+                    NotifyMonitorLiveProperties(nameof(StatusRows), nameof(OperationButtons), nameof(HeadSelectRows), nameof(HeadAllLabel), nameof(LaserControlRows), nameof(LaserFeedbackText), nameof(SelectedHeadDeviceName), nameof(SummaryItems), nameof(PwmSettingRows), nameof(PwmDeviceRows));
                     return Task.CompletedTask;
                 }
 
@@ -1107,13 +1073,14 @@ namespace Drilling.UI.Menu.Menus
                         AttenuatorStatusItems = UpdateDisplayRows(AttenuatorStatusItems, CreateAttenuatorStatusItems(selectedTab, snapshot));
                         AttenuatorSettingItems = UpdateDisplayRows(AttenuatorSettingItems, CreateAttenuatorSettingItems(selectedTab, snapshot));
                         PositionRows = UpdateDisplayRows(PositionRows, CreatePositionRows(selectedTab, snapshot));
-                        NotifyMonitorLiveProperties(nameof(StatusRows), nameof(HeadSelectRows), nameof(SelectedHeadDeviceName), nameof(SummaryItems), nameof(AttenuatorStatusItems), nameof(AttenuatorSettingItems), nameof(PositionRows));
+                        NotifyMonitorLiveProperties(nameof(StatusRows), nameof(HeadSelectRows), nameof(HeadAllLabel), nameof(SelectedHeadDeviceName), nameof(SummaryItems), nameof(AttenuatorStatusItems), nameof(AttenuatorSettingItems), nameof(PositionRows));
                         break;
                     case "BET":
                         HeadSelectRows = UpdateDisplayRows(HeadSelectRows, CreateHeadSelectRows(selectedTab, _selectedBetNumber, EN_EQP_MODULE.Bet, "BET"));
+                        foreach (var row in BetTableRows) row.UpdateFeedback(snapshot.Bet);
                         SummaryItems = UpdateDisplayRows(SummaryItems, CreateSummaryItems(selectedTab, snapshot));
                         PositionRows = UpdateDisplayRows(PositionRows, CreatePositionRows(selectedTab, snapshot));
-                        NotifyMonitorLiveProperties(nameof(StatusRows), nameof(HeadSelectRows), nameof(SelectedHeadDeviceName), nameof(SummaryItems), nameof(PositionRows));
+                        NotifyMonitorLiveProperties(nameof(StatusRows), nameof(HeadSelectRows), nameof(HeadAllLabel), nameof(SelectedHeadDeviceName), nameof(SummaryItems), nameof(PositionRows));
                         break;
                     case "POWER METER":
                         UpdatePowerMeterGraph();
@@ -1223,6 +1190,13 @@ namespace Drilling.UI.Menu.Menus
             hash.Add(selectedTab, StringComparer.OrdinalIgnoreCase);
             AddSequenceHash(ref hash, monitorSnapshot.Communication);
             var snapshot = monitorSnapshot.DeviceStatus;
+            if (IsOpticTab)
+            {
+                hash.Add(MultiHead);
+                foreach (var enabled in _enabledHeadDeviceNumbers) hash.Add(enabled);
+                hash.Add(_enabledHeadDeviceNumbers.Count);
+                foreach (var target in _headTargets) hash.Add(target);
+            }
             switch (selectedTab)
             {
                 case "XPS":
@@ -1231,8 +1205,6 @@ namespace Drilling.UI.Menu.Menus
                     break;
                 case "LASER":
                     hash.Add(_selectedLaserNumber);
-                    hash.Add(MultiLaser);
-                    foreach (var target in _laserTargets) hash.Add(target);
                     hash.Add(snapshot.Laser);
                     hash.Add(monitorSnapshot.TalonStatus);
                     hash.Add(_selectedPowerMeterNumber);
@@ -1325,7 +1297,7 @@ namespace Drilling.UI.Menu.Menus
 
         private async Task SelectTab(object? parameter)
         {
-            if (IsLaserCommandBusy) return;
+            if (IsOpticCommandBusy) return;
             if (parameter is not string tab || string.IsNullOrWhiteSpace(tab))
             {
                 return;
@@ -1339,7 +1311,11 @@ namespace Drilling.UI.Menu.Menus
             }
 
             if (selectedTab != SelectedTab)
+            {
+                if (IsOpticTab) SaveOperationFieldValues(SelectedTab);
+                MultiHead = false;
                 LockTiltOperation();
+            }
             _selectedTabSetter(selectedTab);
             _setStatusMessage($"Monitor tab {selectedTab} selected.");
             _refreshShellStatus();
@@ -1382,6 +1358,17 @@ namespace Drilling.UI.Menu.Menus
                 return;
             }
 
+            if (MultiHead && IsOpticTab)
+            {
+                if (!_headTargets.Add(number)) _headTargets.Remove(number);
+                // Keep the viewer fixed while the approved command still owns its input fields.
+                if (IsOpticCommandBusy)
+                {
+                    RefreshHeadSelection();
+                    return;
+                }
+            }
+
             switch (SelectedTab)
             {
                 case "ATTENUATOR":
@@ -1393,24 +1380,20 @@ namespace Drilling.UI.Menu.Menus
                     break;
                 default:
                     _selectedLaserNumber = number;
-                    if (IsLaser)
-                    {
-                        if (MultiLaser && !_laserTargets.Add(number)) _laserTargets.Remove(number);
-                        RefreshLaserSelection();
-                    }
                     break;
             }
 
-            _setStatusMessage($"Monitor {SelectedTab} H{number + 1:00} selected.");
-            _refreshShellStatus();
-            if (SelectedTab is "ATTENUATOR" or "LASER" && !_liveRefreshRunning
-                && NormalizeMonitorScreenTab(_selectedTabAccessor()) == SelectedTab)
+            if (IsOpticTab)
             {
-                _lastLiveRefreshHash = null;
-                await RefreshLiveData();
-                NotifyMonitorLiveProperties(nameof(SelectedLaserName), nameof(SelectedHeadDeviceName));
+                RefreshHeadSelection();
+                OnPropertyChanged(nameof(SelectedHeadDeviceName));
+                OnPropertyChanged(nameof(SelectedLaserName));
+                if (!_liveRefreshRunning && NormalizeMonitorScreenTab(_selectedTabAccessor()) == SelectedTab)
+                    await RefreshLiveData();
                 return;
             }
+            _setStatusMessage($"Monitor {SelectedTab} H{number + 1:00} selected.");
+            _refreshShellStatus();
             await _refreshCurrentScreen();
         }
 
@@ -1429,8 +1412,8 @@ namespace Drilling.UI.Menu.Menus
 
         private bool CanSelectHeadDevice(object? parameter)
         {
-            if (IsLaserCommandBusy) return false;
-            if (IsLaser && MultiLaser && parameter is ST_MONITOR_HEAD_SELECT_ROW { IsRegistered: false }) return false;
+            if (IsOpticCommandBusy && (!MultiHead || !IsOpticTab)) return false;
+            if (MultiHead && IsOpticTab && parameter is ST_MONITOR_HEAD_SELECT_ROW { IsRegistered: false }) return false;
             return parameter switch
             {
                 ST_MONITOR_HEAD_SELECT_ROW row => row.IsEnabled,
@@ -1496,9 +1479,14 @@ namespace Drilling.UI.Menu.Menus
                 }
             }
 
-            if (laserCommand && MultiLaser)
+            if (laserCommand && MultiHead)
             {
                 await ExecuteLaserBatch(label, confirmationKey, laserValue);
+                return;
+            }
+            if ((IsAttenuator || IsBet) && MultiHead && !ViewerOnly(confirmationKey))
+            {
+                await ExecuteMotionBatch(label, confirmationKey);
                 return;
             }
             var isAttenuatorReset = SelectedTab == "ATTENUATOR" && confirmationKey == "RESET";
@@ -1917,6 +1905,7 @@ namespace Drilling.UI.Menu.Menus
             if (selectedTab != SelectedTab)
                 LockTiltOperation();
             SelectedTab = selectedTab;
+            NotifySelection();
             Title = title;
             Subtitle = subtitle;
             StatusPanelTitle = statusPanelTitle;
@@ -2334,8 +2323,8 @@ namespace Drilling.UI.Menu.Menus
                 ],
                 "ATTENUATOR" => [
                     new("Controller", "CONEX_AGP", "OK", "-", "Attenuator controller"), 
-                    new("Current Position", snapshot.Attenuator.CurrentPosition.ToString("F3", CultureInfo.InvariantCulture), "OK", "DEG", "Current attenuator position"), 
-                    new("Target Position", snapshot.Attenuator.TargetPosition.ToString("F3", CultureInfo.InvariantCulture), "OK", "DEG", "Target attenuator position"), 
+                    new("Current Position", FormatAttPosition(snapshot.Attenuator.CurrentPosition), "OK", "DEG", "Current attenuator position"),
+                    new("Target Position", FormatAttPosition(snapshot.Attenuator.TargetPosition), "OK", "DEG", "Target attenuator position"),
                     new("Moving", snapshot.Attenuator.CommandState, snapshot.Attenuator.CommandState, "-", "Motion state"), 
                     new(
                     "In Position", 
@@ -2461,7 +2450,7 @@ namespace Drilling.UI.Menu.Menus
                 ],
                 "LASER" => CreateLaserOperationButtons(laserStatus, talonStatus),
                 "ATTENUATOR" => [new("MOVE ABS", "Move", "Blue"), new("MOVE REL", "Move", "Blue"), new("HOME", "Home", "Blue"), new("STOP", "Stop", "Red"), new("RESET", "Reset", "Dark")],
-                "BET" => [new("HOME", "Home", "Blue"), new("STOP", "Stop", "Red"), new("RESET ALARM", "Alarm", "Dark")],
+                "BET" => [new("HOME", "Home", "Blue"), new("CANCEL QUEUE", "Stop", "Red"), new("RESET ALARM", "Alarm", "Dark")],
                 _ => [new("REFRESH", "Refresh", "Blue"), new("RESET", "Reset", "Dark")]
             };
         }
@@ -2656,15 +2645,11 @@ namespace Drilling.UI.Menu.Menus
 
         private void NormalizeHeadDeviceSelections()
         {
-            var previous = _selectedLaserNumber;
+            var previous = GetSelectedHeadNumber(SelectedTab);
             _selectedLaserNumber = NormalizeHeadDeviceNumber(_selectedLaserNumber);
-            if (previous != _selectedLaserNumber)
-            {
-                OnPropertyChanged(nameof(LaserTargetSummary));
-                OnPropertyChanged(nameof(LaserDisplayTitle));
-            }
             _selectedAttenuatorNumber = NormalizeHeadDeviceNumber(_selectedAttenuatorNumber);
             _selectedBetNumber = NormalizeHeadDeviceNumber(_selectedBetNumber);
+            if (previous != GetSelectedHeadNumber(SelectedTab) && IsOpticTab) NotifySelection();
         }
 
         private int NormalizeHeadDeviceNumber(int number)
@@ -2772,8 +2757,8 @@ namespace Drilling.UI.Menu.Menus
                 var registered = communicationMap.TryGetValue(number, out var status);
                 var state = isEnabled ? registered ? ToCommunicationText(status!.ConnectionState) : "OFFLINE" : "NOT USE";
                 var nickName = registered && !string.IsNullOrWhiteSpace(status!.NickName) ? status.NickName : $"{nickPrefix}_{number}";
-                bool multi = tab == "LASER" && MultiLaser;
-                var selected = multi ? _laserTargets.Contains(number) : isEnabled && number == selectedHeadNumber;
+                bool multi = MultiHead && tab is "LASER" or "ATTENUATOR" or "BET";
+                var selected = multi ? _headTargets.Contains(number) : isEnabled && number == selectedHeadNumber;
                 var name = multi && selected ? $"✓ H{number + 1:00}" : $"H{number + 1:00}";
                 return new ST_MONITOR_HEAD_SELECT_ROW(number, name, nickName, state, registered, selected, isEnabled);
             }
@@ -2813,8 +2798,8 @@ namespace Drilling.UI.Menu.Menus
                 ],
                 "LASER" => [],
                 "ATTENUATOR" => [
-                    new("Cur Pos", snapshot.Attenuator.CurrentPosition.ToString("F3", CultureInfo.InvariantCulture), "DEG", "Accent"), 
-                    new("Target", snapshot.Attenuator.TargetPosition.ToString("F3", CultureInfo.InvariantCulture), "DEG", "Warn"), 
+                    new("Cur Pos", FormatAttPosition(snapshot.Attenuator.CurrentPosition), "DEG", "Accent"),
+                    new("Target", FormatAttPosition(snapshot.Attenuator.TargetPosition), "DEG", "Warn"),
                     new("State", snapshot.Attenuator.CommandState, "", IsAttenuatorMoving(snapshot.Attenuator.CommandState) ? "Warn" : "Ok"), 
                     new("Home Type", FormatHomeType(snapshot.Attenuator.HomeType), "", FormatKnownState(snapshot.Attenuator.HomeType) == "OK" ? "Ok" : "Warn"), 
                     new("Neg Limit", FormatNullableDouble(snapshot.Attenuator.NegativeSoftwareLimit), "DEG", FormatKnownState(snapshot.Attenuator.NegativeSoftwareLimit) == "OK" ? "Ok" : "Warn"), 
@@ -5685,30 +5670,50 @@ namespace Drilling.UI.Menu.Menus
                 return await ReadAttenuatorSettings();
             }
 
-            var command = key switch
+            var command = ReadAttenuatorCommand(key);
+            if (string.IsNullOrWhiteSpace(command.Name) || !double.IsFinite(command.Parameter))
+                return new(false, $"ATT 명령 또는 입력값 확인 필요 · {label}");
+            if (IsAttenuatorSetting(command.Command))
             {
-                "MOVEABS" => (Command: EN_ATTENUATOR_COMMAND.MoveAbs, Parameter: ReadOperationField("Target Position", 55.0), Name: "MOVE ABS"),
-                "MOVEREL" => (Command: EN_ATTENUATOR_COMMAND.MoveRel, Parameter: ReadOperationField("Relative Move", 0.0), Name: "MOVE REL"),
-                "SETHOMETYPE" => (Command: EN_ATTENUATOR_COMMAND.SetHomeType, Parameter: ReadOperationField("Home Type", 4.0), Name: "SET HOME TYPE"),
-                "SETNEGLIMIT" or "SETNEGATIVELIMIT" or "SETNEGATIVESOFTWARELIMIT" => (Command: EN_ATTENUATOR_COMMAND.SetNegativeSoftwareLimit, Parameter: ReadOperationField("Negative Limit", 0.0), Name: "SET NEG LIMIT"),
-                "SETPOSLIMIT" or "SETPOSITIVELIMIT" or "SETPOSITIVESOFTWARELIMIT" => (Command: EN_ATTENUATOR_COMMAND.SetPositiveSoftwareLimit, Parameter: ReadOperationField("Positive Limit", 360.0), Name: "SET POS LIMIT"),
-                "SETIGAIN" => (Command: EN_ATTENUATOR_COMMAND.SetIGain, Parameter: ReadOperationField("I Gain", 800.0), Name: "SET I GAIN"),
-                "SETPGAIN" => (Command: EN_ATTENUATOR_COMMAND.SetPGain, Parameter: ReadOperationField("P Gain", 10.0), Name: "SET P GAIN"),
-                "SETIF" or "SETINTERPOLATIONFACTOR" => (Command: EN_ATTENUATOR_COMMAND.SetInterpolationFactor, Parameter: ReadOperationField("Interpolation Factor", 1000.0), Name: "SET IF"),
+                var check = _interfaceManager.CheckAttenuatorSetting(command.Command, command.Parameter);
+                if (!check.IsSuccess) return check;
+            }
+            var head = _selectedAttenuatorNumber;
+            bool moving = command.Command is EN_ATTENUATOR_COMMAND.MoveAbs or EN_ATTENUATOR_COMMAND.MoveRel or EN_ATTENUATOR_COMMAND.Home;
+            if (moving) BeginMotion(new OpticTargets(this, SelectedTab, EN_EQP_MODULE.Attenuator, [head]));
+            ST_DEVICE_COMMAND_RESULT result;
+            try
+            {
+                result = await _interfaceManager.ExecuteAttenuatorCommand(head, command.Command, command.Parameter, AttMotionToken);
+            }
+            catch (OperationCanceledException) when (AttMotionToken.IsCancellationRequested)
+            {
+                return new(false, $"H{head + 1:00} ATT · STOP 요청으로 이동 대기 취소");
+            }
+            finally
+            {
+                if (moving) await EndMotion();
+            }
+            ShowAttenuatorLimitMessage(result);
+            var message = result.IsSuccess ? $"H{head + 1:00} CONEX_AGP {command.Name} command OK. Response: {result.Message}" : $"H{head + 1:00} CONEX_AGP {command.Name} command failed. {result.Message}";
+            return new ST_DEVICE_COMMAND_RESULT(result.IsSuccess, message);
+        }
+
+        private (EN_ATTENUATOR_COMMAND Command, double Parameter, string Name) ReadAttenuatorCommand(string key) =>
+            key switch
+            {
+                "MOVEABS" => (Command: EN_ATTENUATOR_COMMAND.MoveAbs, Parameter: ReadOperationField("Target Position", double.NaN), Name: "MOVE ABS"),
+                "MOVEREL" => (Command: EN_ATTENUATOR_COMMAND.MoveRel, Parameter: ReadOperationField("Relative Move", double.NaN), Name: "MOVE REL"),
+                "SETHOMETYPE" => (Command: EN_ATTENUATOR_COMMAND.SetHomeType, Parameter: ReadOperationField("Home Type", double.NaN), Name: "SET HOME TYPE"),
+                "SETNEGLIMIT" or "SETNEGATIVELIMIT" or "SETNEGATIVESOFTWARELIMIT" => (Command: EN_ATTENUATOR_COMMAND.SetNegativeSoftwareLimit, Parameter: ReadOperationField("Negative Limit", double.NaN), Name: "SET NEG LIMIT"),
+                "SETPOSLIMIT" or "SETPOSITIVELIMIT" or "SETPOSITIVESOFTWARELIMIT" => (Command: EN_ATTENUATOR_COMMAND.SetPositiveSoftwareLimit, Parameter: ReadOperationField("Positive Limit", double.NaN), Name: "SET POS LIMIT"),
+                "SETIGAIN" => (Command: EN_ATTENUATOR_COMMAND.SetIGain, Parameter: ReadOperationField("I Gain", double.NaN), Name: "SET I GAIN"),
+                "SETPGAIN" => (Command: EN_ATTENUATOR_COMMAND.SetPGain, Parameter: ReadOperationField("P Gain", double.NaN), Name: "SET P GAIN"),
+                "SETIF" or "SETINTERPOLATIONFACTOR" => (Command: EN_ATTENUATOR_COMMAND.SetInterpolationFactor, Parameter: ReadOperationField("Interpolation Factor", double.NaN), Name: "SET IF"),
                 "HOME" => (Command: EN_ATTENUATOR_COMMAND.Home, Parameter: 0.0, Name: "HOME"),
                 "STOP" => (Command: EN_ATTENUATOR_COMMAND.Stop, Parameter: 0.0, Name: "STOP"),
                 "RESET" or "RESETALARM" => (Command: EN_ATTENUATOR_COMMAND.ResetController, Parameter: 0.0, Name: "RESET"),
                 _ => (Command: EN_ATTENUATOR_COMMAND.Refresh, Parameter: 0.0, Name: "")};
-            if (string.IsNullOrWhiteSpace(command.Name))
-            {
-                return new ST_DEVICE_COMMAND_RESULT(false, $"Unknown CONEX_AGP monitor command: {label}");
-            }
-
-            var result = await _interfaceManager.ExecuteAttenuatorCommand(_selectedAttenuatorNumber, command.Command, command.Parameter);
-            ShowAttenuatorLimitMessage(result);
-            var message = result.IsSuccess ? $"H{_selectedAttenuatorNumber + 1:00} CONEX_AGP {command.Name} command OK. Response: {result.Message}" : $"H{_selectedAttenuatorNumber + 1:00} CONEX_AGP {command.Name} command failed. {result.Message}";
-            return new ST_DEVICE_COMMAND_RESULT(result.IsSuccess, message);
-        }
 
         private static void ShowAttenuatorLimitMessage(ST_DEVICE_COMMAND_RESULT result)
         {
@@ -5720,7 +5725,8 @@ namespace Drilling.UI.Menu.Menus
 
         private async Task<ST_DEVICE_COMMAND_RESULT> ReadAttenuatorSettings()
         {
-            var currentStatus = await Task.Run(() => _interfaceManager.RefreshAttenuatorStatus(_selectedAttenuatorNumber));
+            var head = _selectedAttenuatorNumber;
+            var currentStatus = await Task.Run(() => _interfaceManager.RefreshAttenuatorStatus(head));
             var state = currentStatus.CommandState.Trim().ToUpperInvariant();
             (EN_ATTENUATOR_COMMAND Command, string Name)[] commands = state switch
             {
@@ -5743,27 +5749,32 @@ namespace Drilling.UI.Menu.Menus
             };
             if (commands.Length == 0)
             {
-                return new ST_DEVICE_COMMAND_RESULT(false, $"H{_selectedAttenuatorNumber + 1:00} CONEX_AGP READ SETTINGS is not allowed in {state} state.");
+                return new ST_DEVICE_COMMAND_RESULT(false, $"H{head + 1:00} CONEX_AGP READ SETTINGS is not allowed in {state} state.");
             }
 
             var failures = new List<string>();
             foreach (var command in commands)
             {
-                var result = await _interfaceManager.ExecuteAttenuatorCommand(_selectedAttenuatorNumber, command.Command);
+                var result = await _interfaceManager.ExecuteAttenuatorCommand(head, command.Command);
                 if (!result.IsSuccess)
                 {
                     failures.Add($"{command.Name}: {result.Message}");
                 }
             }
 
-            var status = await Task.Run(() => _interfaceManager.RefreshAttenuatorStatus(_selectedAttenuatorNumber));
+            var status = await Task.Run(() => _interfaceManager.RefreshAttenuatorStatus(head));
+            if (!_monitorMenuActive || !IsAttenuator || head != _selectedAttenuatorNumber)
+                return new(false, "조회 Head가 변경되어 입력값을 유지합니다.");
             StoreAttenuatorConfigurationFields(status);
+            foreach (var field in OperationFields.Where(f => f.CommandLabel.StartsWith("SET ", StringComparison.Ordinal)))
+                if (_operationFieldValues.TryGetValue(CreateOperationFieldKey("ATTENUATOR", field.Parameter), out var setting))
+                    field.Value = setting;
             if (failures.Count > 0)
             {
-                return new ST_DEVICE_COMMAND_RESULT(false, $"H{_selectedAttenuatorNumber + 1:00} CONEX_AGP READ SETTINGS partial failed. {string.Join(" / ", failures)}");
+                return new ST_DEVICE_COMMAND_RESULT(false, $"H{head + 1:00} CONEX_AGP READ SETTINGS partial failed. {string.Join(" / ", failures)}");
             }
 
-            return new ST_DEVICE_COMMAND_RESULT(true, $"H{_selectedAttenuatorNumber + 1:00} CONEX_AGP READ SETTINGS command OK.");
+            return new ST_DEVICE_COMMAND_RESULT(true, $"H{head + 1:00} CONEX_AGP READ SETTINGS command OK.");
         }
 
         private void StoreAttenuatorConfigurationFields(ST_ATTENUATOR_STATUS status)
@@ -5837,7 +5848,6 @@ namespace Drilling.UI.Menu.Menus
                 "SETMAG" or "MOVEMAG" => (Command: EN_BET_COMMAND.MoveMagnification, Parameter1: targetMag, Parameter2: 0.0, Name: "MOVE MAG"),
                 "SETDIV" or "MOVEDIV" => (Command: EN_BET_COMMAND.MoveDivergence, Parameter1: 0.0, Parameter2: targetDiv, Name: "MOVE DIV"),
                 "HOME" => (Command: EN_BET_COMMAND.InitMotor, Parameter1: 0.0, Parameter2: 0.0, Name: "HOME"),
-                "STOP" => (Command: EN_BET_COMMAND.Stop, Parameter1: 0.0, Parameter2: 0.0, Name: "STOP"),
                 "RESETALARM" => (Command: EN_BET_COMMAND.ResetAlarm, Parameter1: 0.0, Parameter2: 0.0, Name: "RESET ALARM"),
                 _ => (Command: EN_BET_COMMAND.Refresh, Parameter1: 0.0, Parameter2: 0.0, Name: "")};
             if (string.IsNullOrWhiteSpace(command.Name))
@@ -7141,7 +7151,8 @@ namespace Drilling.UI.Menu.Menus
 
             global::Drilling.UI.Menu.Menus.ST_MONITOR_BET_TABLE_ROW BuildMonitor(global::Drilling.Common.Interface.ST_BET_TABLE_DATA row)
             {
-                var active = IsInPosition(row.Magnification, snapshot.Bet.CurrentMagnification) && IsInPosition(row.Divergence, snapshot.Bet.CurrentDivergence);
+                var active = snapshot.Bet.CommOk && IsInPosition(row.Magnification, snapshot.Bet.CurrentMagnification) &&
+                    IsInPosition(row.Divergence, snapshot.Bet.CurrentDivergence);
                 return new ST_MONITOR_BET_TABLE_ROW(
                     row.Index.ToString(CultureInfo.InvariantCulture), 
                     row.Description, 
@@ -7191,7 +7202,7 @@ namespace Drilling.UI.Menu.Menus
             var moving = IsAttenuatorMoving(snapshot.Attenuator.CommandState);
             var alarmOn = !snapshot.Attenuator.CommOk || snapshot.Attenuator.LastError != EN_CONEX_AGP_ERROR.Ok;
             return[
-                new("Cur Pos", snapshot.Attenuator.CurrentPosition.ToString("F3", CultureInfo.InvariantCulture), "DEG", "Accent"), 
+                new("Cur Pos", FormatAttPosition(snapshot.Attenuator.CurrentPosition), "DEG", "Accent"),
                 new("State", snapshot.Attenuator.CommandState, "", moving ? "Warn" : "Ok"), 
                 new("In Position", inPosition ? "YES" : "NO", "", inPosition ? "Ok" : "Warn"), 
                 new("Alarm", alarmOn ? "OCCUR" : "CLEAR", "", alarmOn ? "Warn" : "Ok")
@@ -7241,8 +7252,8 @@ namespace Drilling.UI.Menu.Menus
             }
 
             return[
-                new("Target Position", snapshot.Attenuator.TargetPosition.ToString("F3"), "DEG", "Warn"), 
-                new("Position Error", Math.Abs(snapshot.Attenuator.CurrentPosition - snapshot.Attenuator.TargetPosition).ToString("F3"), "DEG", "Warn"), 
+                new("Target Position", FormatAttPosition(snapshot.Attenuator.TargetPosition), "DEG", "Warn"),
+                new("Position Error", FormatAttPosition(Math.Abs(snapshot.Attenuator.CurrentPosition - snapshot.Attenuator.TargetPosition)), "DEG", "Warn"),
                 new("In Position", IsInPosition(snapshot.Attenuator.CurrentPosition, snapshot.Attenuator.TargetPosition) ? "YES" : "NO", "", "Ok"), 
                 new("Moving", snapshot.Attenuator.CommandState, "", "Ok"), 
                 new("Last Update", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), "")
@@ -7342,8 +7353,12 @@ namespace Drilling.UI.Menu.Menus
             return value.ToString("F3", CultureInfo.InvariantCulture);
         }
 
+        private static string FormatAttPosition(double value) =>
+            double.IsFinite(value) ? value.ToString("F3", CultureInfo.InvariantCulture) : "-";
+
         private static string FormatBETStep(double value)
         {
+            if (!double.IsFinite(value)) return "-";
             return Math.Clamp((int)Math.Round(value), 0, 4500).ToString(CultureInfo.InvariantCulture);
         }
 
@@ -8379,6 +8394,22 @@ namespace Drilling.UI.Menu.Menus
 
         public string State { get; set; }
         public bool IsSelected { get; set; }
+
+        internal void UpdateFeedback(ST_BET_STATUS feedback)
+        {
+            // Preserve the editable table while switching heads and clear the old ACTIVE marker on a pending read.
+            bool active = feedback.CommOk &&
+                int.TryParse(Mag, NumberStyles.Integer, CultureInfo.InvariantCulture, out var mag) &&
+                int.TryParse(Div, NumberStyles.Integer, CultureInfo.InvariantCulture, out var div) &&
+                Math.Abs(mag - feedback.CurrentMagnification) <= 0.001 && Math.Abs(div - feedback.CurrentDivergence) <= 0.001;
+            if (active == IsSelected) return;
+            IsSelected = active;
+            State = active ? "ACTIVE" : "";
+            OnPropertyChanged(nameof(IsSelected));
+            OnPropertyChanged(nameof(State));
+            OnPropertyChanged(nameof(StateBrush));
+            OnPropertyChanged(nameof(RowBrush));
+        }
 
         public string MoveCommandLabel
         {

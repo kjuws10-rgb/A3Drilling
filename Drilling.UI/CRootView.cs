@@ -383,10 +383,10 @@ namespace Drilling.UI
 
                 if (!_isAlarmNavigation && value is not null && IsOperationNavigationLocked(value.Menu))
                 {
-                    var laser = _selectedMenu.Menu == EN_MENU.Monitor && LaserCommandBusy;
-                    StatusMessage = laser ? "레이저 명령 결과를 확인한 후 이동해 주세요." : "Review is running. Stop the current Review before changing the menu.";
+                    var optic = _selectedMenu.Menu == EN_MENU.Monitor && OpticCommandBusy;
+                    StatusMessage = optic ? "광학 장치 명령 결과를 확인한 후 이동해 주세요." : "Review is running. Stop the current Review before changing the menu.";
                     OnPropertyChanged(nameof(SelectedMenu));
-                    if (laser) CRecipeConfirmDialog.ShowWarning("Laser", StatusMessage);
+                    if (optic) CRecipeConfirmDialog.ShowWarning("Monitor", StatusMessage);
                     else CRecipeConfirmDialog.ShowWarning("검사 진행 중", "검사를 중지한 후 이동해 주세요.");
                     return;
                 }
@@ -638,12 +638,12 @@ namespace Drilling.UI
             }
         }
 
-        private bool LaserCommandBusy => _menus.TryGetValue(EN_MENU.Monitor, out var menu)
-            && menu is CMenuMonitor { IsLaserCommandBusy: true };
+        private bool OpticCommandBusy => _menus.TryGetValue(EN_MENU.Monitor, out var menu)
+            && menu is CMenuMonitor { IsOpticCommandBusy: true };
 
         private bool CanStartAutoCycle()
         {
-            return !LaserCommandBusy && !_preparingAutoTasks && !_isAutoSequenceInitializing && !_isShiftOffsetDialogOpen && !_manualShiftOffsets.IsPending && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && IsManualStartEligible();
+            return !OpticCommandBusy && !_preparingAutoTasks && !_isAutoSequenceInitializing && !_isShiftOffsetDialogOpen && !_manualShiftOffsets.IsPending && _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && IsManualStartEligible();
         }
 
         private bool CanStopAutoCycle()
@@ -837,7 +837,7 @@ namespace Drilling.UI
         private async Task ToggleOperationMode(Func<string, string, bool>? confirm = null, Action<string, string>? warn = null)
         {
             var ptw = _manager.Interface().ProtectWindow;
-            if (_preparingAutoTasks || LaserCommandBusy || ptw.Confirming || ptw.IsCounting) return;
+            if (_preparingAutoTasks || OpticCommandBusy || ptw.Confirming || ptw.IsCounting) return;
             var customConfirm = confirm;
             confirm ??= (title, message) => CRecipeConfirmDialog.ShowConfirmation(title, message);
             warn ??= (title, message) => CRecipeConfirmDialog.ShowWarning(title, message);
@@ -857,7 +857,7 @@ namespace Drilling.UI
             }
             else if (!confirm("MODE 변경", modeQuestion))
                 return;
-            if (_preparingAutoTasks || LaserCommandBusy || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready || _operationMode != previousMode)
+            if (_preparingAutoTasks || OpticCommandBusy || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready || _operationMode != previousMode)
                 return;
             try
             {
@@ -927,7 +927,7 @@ namespace Drilling.UI
                         return;
                     }
                     // A mode change, PM lock or alarm can occur while awaiting the final status read.
-                    if (_pmLockStatus.IsLocked || LaserCommandBusy || _operationMode != previousMode || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready ||
+                    if (_pmLockStatus.IsLocked || OpticCommandBusy || _operationMode != previousMode || _autoCycleState != EN_AUTO_CYCLE_STATE.Ready ||
                         _isAutoSequenceInitializing || !CheckHeavyAlarmForOperation("AUTO"))
                         return;
                     if (_menus.TryGetValue(EN_MENU.Monitor, out var monitorMenu) && monitorMenu is CMenuMonitor monitor)
@@ -1112,7 +1112,7 @@ namespace Drilling.UI
             // cancelled. Its execution gate stays held until cleanup finishes.
             return _selectedMenu.Menu switch
             {
-                EN_MENU.Monitor => LaserCommandBusy && targetMenu != EN_MENU.Alarm,
+                EN_MENU.Monitor => OpticCommandBusy && targetMenu != EN_MENU.Alarm,
                 EN_MENU.Correction => _menus.TryGetValue(EN_MENU.Correction, out var correction)
                     && correction is CMenuCorrection { BlocksMenuNavigation: true },
                 _ => false
@@ -3013,7 +3013,7 @@ namespace Drilling.UI
             foreach (var menu in menus)
                 menu.OperationAllowed = CheckHeavyAlarmForOperation;
             reviewMenu.OperationAllowed = CheckHeavyAlarmForOperation;
-            menus.OfType<CMenuMonitor>().Single().LaserBatchBlockReason = () =>
+            menus.OfType<CMenuMonitor>().Single().OpticBatchBlockReason = () =>
                 _preparingAutoTasks || _isAutoSequenceInitializing || _operationMode != EN_SYSTEM_MODE.Manual
                     ? "MANUAL 모드에서만 실행할 수 있습니다."
                     : _pmLockStatus.IsLocked ? "PM LOCK"
@@ -3039,7 +3039,7 @@ namespace Drilling.UI
                 var ui = System.Windows.Application.Current?.Dispatcher;
                 return ui is not null && !ui.HasShutdownStarted && (ui.CheckAccess() ? Confirm() : ui.Invoke(Confirm));
             };
-            mainStatus.ProtectWindow.CanCount = () => ptw.IsManual() && !ptw.Confirming && !LaserCommandBusy &&
+            mainStatus.ProtectWindow.CanCount = () => ptw.IsManual() && !ptw.Confirming && !OpticCommandBusy &&
                 _autoCycleState == EN_AUTO_CYCLE_STATE.Ready && !_stationManager.StageRequests.IsRunning &&
                 !TryGetManualOperationBlocker(out _);
             var manual = menus.OfType<CMenuManual>().Single();

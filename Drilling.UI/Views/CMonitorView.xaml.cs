@@ -359,7 +359,7 @@ public partial class CMonitorView : UserControl
         if (dialog.ShowDialog() == true)
         {
             row.Setting.Value = dialog.ResultValue;
-            button.Content = dialog.ResultValue;
+            button.SetCurrentValue(ContentControl.ContentProperty, dialog.ResultValue);
         }
     }
 
@@ -494,7 +494,7 @@ public partial class CMonitorView : UserControl
         if (dialog.ShowDialog() == true)
         {
             row.Value = dialog.ResultValue;
-            button.Content = dialog.ResultValue;
+            button.SetCurrentValue(ContentControl.ContentProperty, dialog.ResultValue);
         }
     }
 
@@ -537,7 +537,7 @@ public partial class CMonitorView : UserControl
                 break;
         }
 
-        button.Content = dialog.ResultValue;
+        button.SetCurrentValue(ContentControl.ContentProperty, dialog.ResultValue);
     }
 
     private void OpenBetPositionInput(object sender, RoutedEventArgs e)
@@ -555,7 +555,7 @@ public partial class CMonitorView : UserControl
         if (dialog.ShowDialog() == true)
         {
             row.Value = dialog.ResultValue;
-            button.Content = dialog.ResultValue;
+            button.SetCurrentValue(ContentControl.ContentProperty, dialog.ResultValue);
         }
     }
 

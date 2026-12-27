@@ -56,12 +56,12 @@ public static class LaserBatchTests
             var monitor = new CMenuMonitor(devices, null!, null!, null!, null!, null!, null!,
                 () => "test", () => "LASER", _ => { }, _ => { }, () => { }, () => Task.CompletedTask, () => true);
             typeof(CMenuMonitor).GetProperty("SelectedTab")!.SetValue(monitor, "LASER");
-            monitor.MultiLaser = true;
+            monitor.MultiHead = true;
             Require(!monitor.ExecuteOperationCommand.CanExecute("LASER ON"), "Multi starts empty");
-            monitor.ToggleLaserTargetsCommand.Execute(null);
+            monitor.ToggleHeadTargetsCommand.Execute(null);
             Require(monitor.HeadSelectRows.Count(r => r.IsSelected) == 8 && monitor.ExecuteOperationCommand.CanExecute("GATE ON"),
                 "select all enabled heads");
-            monitor.ToggleLaserTargetsCommand.Execute(null);
+            monitor.ToggleHeadTargetsCommand.Execute(null);
             Require(monitor.HeadSelectRows.All(r => !r.IsSelected), "clear all");
             var operation = typeof(CMenuMonitor).GetMethod("ExecuteLaserOperation",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
@@ -84,9 +84,9 @@ public static class LaserBatchTests
                     Require(await devices.ReadTalonCommandFeedbackAsync(n, CMonitorLaserBatch.Query(key)) == ST_TALON_STATUS.Empty,
                         $"unselected H{n + 1:00}");
             }
-            monitor.ToggleLaserTargetsCommand.Execute(null);
+            monitor.ToggleHeadTargetsCommand.Execute(null);
             monitor.SetPollingActive(false);
-            Require(!monitor.MultiLaser && monitor.HeadSelectRows.Count(r => r.IsSelected) == 1, "deactivation clears targets");
+            Require(!monitor.MultiHead && monitor.HeadSelectRows.Count(r => r.IsSelected) == 1, "deactivation clears targets");
             Console.WriteLine("PASS Talon SIM H01/H04/H08 only, Multi/All/Clear, 12 command readbacks and unavailable feedback");
         }
         finally { await devices.Destroy(); }

@@ -1174,7 +1174,7 @@
             {
                 if (command is EN_ATTENUATOR_COMMAND.MoveAbs or EN_ATTENUATOR_COMMAND.MoveRel)
                 {
-                    return await ExecuteAttenuatorMoveWithinLimits(number, command, parameter, cancellationToken, suppressCommandLog);
+                    return await CheckOrExecuteAttenuatorMoveWithinLimits(number, command, parameter, cancellationToken, suppressCommandLog, executeMove: true);
                 }
 
                 return await ExecuteAttenuatorCommandCore(number, command, parameter, cancellationToken, suppressCommandLog);
@@ -2052,7 +2052,33 @@
             _attenuatorLimitSettings = settingsProvider ?? throw new ArgumentNullException(nameof(settingsProvider));
         }
 
-        private async Task<ST_DEVICE_COMMAND_RESULT> ExecuteAttenuatorMoveWithinLimits(int number, EN_ATTENUATOR_COMMAND command, double parameter, CancellationToken cancellationToken, bool suppressCommandLog)
+        /// <summary>Check the encoded setting without sending a command or changing device state.</summary>
+        public ST_DEVICE_COMMAND_RESULT CheckAttenuatorSetting(EN_ATTENUATOR_COMMAND command, double parameter)
+        {
+            if (command is not (EN_ATTENUATOR_COMMAND.SetHomeType or EN_ATTENUATOR_COMMAND.SetNegativeSoftwareLimit or
+                EN_ATTENUATOR_COMMAND.SetPositiveSoftwareLimit or EN_ATTENUATOR_COMMAND.SetIGain or
+                EN_ATTENUATOR_COMMAND.SetPGain or EN_ATTENUATOR_COMMAND.SetInterpolationFactor))
+                return new(false, "ATT 설정 명령을 확인하세요.");
+
+            try
+            {
+                return string.IsNullOrWhiteSpace(CConex_AGP.Build(command, parameter))
+                    ? new(false, "ATT 설정 명령을 확인하세요.")
+                    : new(true, "ATT 설정값 형식 확인 완료");
+            }
+            catch (ArgumentOutOfRangeException ex)
+            {
+                return new(false, $"ATT {command} 설정값을 확인하세요. {ex.Message}");
+            }
+        }
+
+        /// <summary>Read TH for this head and validate PR without sending it. Execution repeats the check under the same lock.</summary>
+        public Task<ST_DEVICE_COMMAND_RESULT> CheckAttenuatorRelativeMoveAsync(int number, double offset, CancellationToken cancellationToken) =>
+            CheckOrExecuteAttenuatorMoveWithinLimits(number, EN_ATTENUATOR_COMMAND.MoveRel, offset, cancellationToken,
+                suppressCommandLog: true, executeMove: false);
+
+        private async Task<ST_DEVICE_COMMAND_RESULT> CheckOrExecuteAttenuatorMoveWithinLimits(int number,
+            EN_ATTENUATOR_COMMAND command, double parameter, CancellationToken cancellationToken, bool suppressCommandLog, bool executeMove)
         {
             var gate = _attenuatorMoveLocks.GetOrAdd(number, _ => new SemaphoreSlim(1, 1));
             await gate.WaitAsync(cancellationToken);
@@ -2115,6 +2141,9 @@
                     }
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!executeMove)
+                    return new(true, $"H{number + 1:00} ATT 상대 이동 범위 확인 완료");
                 return await ExecuteAttenuatorCommandCore(number, command, transmittedParameter, cancellationToken, suppressCommandLog);
             }
             catch (Exception exception)when (exception is not OperationCanceledException)
