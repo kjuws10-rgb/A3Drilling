@@ -12,7 +12,15 @@
             => BuildCore(parameters, manualMof: false);
 
         public static ST_SHOT_COORDINATE_PLAN BuildManualMof(IReadOnlyDictionary<string, string> parameters, IReadOnlySet<int>? selectedHeads = null)
-            => BuildCore(parameters, manualMof: true, selectedHeads);
+            => BuildForMof(parameters, manualMof: true, selectedHeads);
+
+        // 검사·표시용 Build와 분리해 가공할 때만 라인 내 SHOT 순서를 바꾼다.
+        internal static ST_SHOT_COORDINATE_PLAN BuildForMof(IReadOnlyDictionary<string, string> parameters, bool manualMof,
+            IReadOnlySet<int>? selectedHeads)
+        {
+            ArgumentNullException.ThrowIfNull(parameters);
+            return BuildCore(parameters, manualMof, selectedHeads, shotDirection: CSettingManager.ReadMofShotDirection(parameters));
+        }
 
         public static (ST_SHOT_COORDINATE_PLAN Plan, IReadOnlyList<ST_DESIGN_SHOT_POINT> DesignShots) BuildForDisplay(
             IReadOnlyDictionary<string, string> parameters)
@@ -23,7 +31,8 @@
         }
 
         private static ST_SHOT_COORDINATE_PLAN BuildCore(IReadOnlyDictionary<string, string> parameters, bool manualMof,
-            IReadOnlySet<int>? selectedHeads = null, Action<IReadOnlyList<ST_DESIGN_SHOT_POINT>>? captureDesign = null)
+            IReadOnlySet<int>? selectedHeads = null, Action<IReadOnlyList<ST_DESIGN_SHOT_POINT>>? captureDesign = null,
+            int shotDirection = 0)
         {
             ArgumentNullException.ThrowIfNull(parameters);
             // @좌표 [자동공정] 좌표계획 - AK Margin은 합성된 Setting 맵에서 필수로 읽고 Recipe 기본값으로 대체하지 않는다.
@@ -264,7 +273,7 @@
                 };
             }
 
-            var shots = OrderShots(calculatedShots, stageScanDirectionY).Select(SelectItem).ToArray();
+            var shots = OrderShots(calculatedShots, stageScanDirectionY, shotDirection).Select(SelectItem).ToArray();
             return new ST_SHOT_COORDINATE_PLAN(headCount, cellCount, glassSizeX, glassSizeY, shots);
         }
 
@@ -360,7 +369,7 @@
             return designShots;
         }
 
-        private static IReadOnlyList<ST_HEAD_SHOT_POINT> OrderShots(IReadOnlyList<ST_HEAD_SHOT_POINT> shots, double stageScanDirectionY)
+        private static IReadOnlyList<ST_HEAD_SHOT_POINT> OrderShots(IReadOnlyList<ST_HEAD_SHOT_POINT> shots, double stageScanDirectionY, int shotDirection)
         {
             double SelectGroupKey(global::Drilling.Common.Recipe.ST_HEAD_SHOT_POINT shot)
             {
@@ -416,9 +425,16 @@
                 foreach (var headGroup in headGroups)
                 {
                     var headRowShots = headGroup.ToArray();
-                    // Process each head row from the local machining-axis minus side to plus side.
-                    var rowShots = UseScannerGyForMachiningSort(headRowShots) ? headRowShots.OrderBy(SelectScannerGy).ThenBy(SelectCellNo).ThenBy(SelectCellShotNo) : headRowShots.OrderBy(SelectScannerGx).ThenBy(SelectCellNo).ThenBy(SelectCellShotNo);
-                    orderedShots.AddRange(rowShots);
+                    // 동일한 Encoder 대기 위치와 Head 안에서만 정렬한다. 설계 X는 축 반전·보정 전 좌표다.
+                    var rowShots = shotDirection switch
+                    {
+                        1 => headRowShots.OrderBy(shot => shot.DesignX),
+                        2 => headRowShots.OrderByDescending(shot => shot.DesignX),
+                        _ => UseScannerGyForMachiningSort(headRowShots)
+                            ? headRowShots.OrderBy(SelectScannerGy)
+                            : headRowShots.OrderBy(SelectScannerGx)
+                    };
+                    orderedShots.AddRange(rowShots.ThenBy(SelectCellNo).ThenBy(SelectCellShotNo));
                 }
             }
 

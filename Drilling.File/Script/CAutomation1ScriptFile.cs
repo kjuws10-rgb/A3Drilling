@@ -150,6 +150,12 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
             ?? throw new InvalidDataException($"스크립트 목록 정보가 없습니다: {key} / {manifest}");
         if (!Header("RecipeId").Equals(processModel.RecipeId, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException($"마지막 스크립트의 Recipe({Header("RecipeId")})가 현재 Recipe({processModel.RecipeId})와 다릅니다. {manifest}");
+        // PROCESS 단독 실행은 기존 스크립트를 재사용한다. 방향 기록이 없는 구버전은 스캐너별 오름차순이다.
+        var savedDirection = lines.Any(line => line.StartsWith("MofShotDirection=", StringComparison.Ordinal))
+            ? Header("MofShotDirection") : "0";
+        var direction = CSettingManager.ReadMofShotDirection(processModel.Parameters).ToString(CultureInfo.InvariantCulture);
+        if (savedDirection != direction)
+            throw new InvalidDataException($"MOF Shot Direction이 다릅니다. 저장값 {savedDirection}, 현재 설정 {direction}. DoReady를 다시 실행하세요.");
         var createdAt = DateTimeOffset.ParseExact(Header("CreatedAt"), "yyyy-MM-dd HH:mm:ss.fff zzz", CultureInfo.InvariantCulture);
         var heads = new List<ST_HEAD_SCRIPT_RESULT>();
         var laserEnabled = IsMofLaserEnabled(processModel);
@@ -325,6 +331,7 @@ public sealed class CAutomation1ScriptFile : CAutomationScriptFileBase
         yield return $"RecipeId={model.RecipeId}";
         yield return $"CreatedAt={createdAt:yyyy-MM-dd HH:mm:ss.fff zzz}";
         yield return $"HeadScriptCount={scripts.Count}";
+        yield return $"MofShotDirection={CSettingManager.ReadMofShotDirection(model.Parameters)}";
         foreach (var script in scripts)
         {
             yield return $"[H{script.HeadNo:00}]";

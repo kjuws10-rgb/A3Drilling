@@ -327,7 +327,7 @@ namespace Drilling.UI
                 monitor.SetPollingActive(false);
             if (_menus.TryGetValue(EN_MENU.Manual, out var manualMenu) && manualMenu is CMenuManual manual)
             {
-                manual.StopStageDisplayTimer();
+                manual.OnDeactivated();
                 manual.FinishManualAlignOnExit();
             }
             _protectWindowNotice?.Dispose();
@@ -351,6 +351,13 @@ namespace Drilling.UI
 
             set
             {
+                if (value is not null && IsControllerNavigationLocked(value.Menu))
+                {
+                    StatusMessage = "ALL HOME 또는 ALL ENABLE 진행 중입니다. 완료 후 메뉴를 이동해 주세요.";
+                    OnPropertyChanged(nameof(SelectedMenu));
+                    return;
+                }
+
                 // A queued command can still reach the setter while the modal progress window is open.
                 if (value is not null && value.Menu != _selectedMenu.Menu && RecipeOperationInProgress)
                 {
@@ -1078,6 +1085,11 @@ namespace Drilling.UI
                 return false;
             }
             _menus.TryGetValue(EN_MENU.Manual, out var menu);
+            if (menu is CMenuManual { IsControllerAxesBusy: true })
+            {
+                warn(operation == "AUTO" ? "AUTO 전환 불가" : "공정 시작 불가", "ALL HOME 또는 ALL ENABLE 완료 후 실행해 주세요.");
+                return false;
+            }
             if (menu is CMenuManual { IsMotionAuxZeroBusy: true })
             {
                 warn(operation == "AUTO" ? "AUTO 전환 불가" : "공정 시작 불가", "AUX ZERO SET 완료 후 실행해 주세요.");
@@ -1096,8 +1108,14 @@ namespace Drilling.UI
             return false;
         }
 
+        private bool IsControllerNavigationLocked(EN_MENU target) =>
+            target != EN_MENU.Manual && _selectedMenu?.Menu == EN_MENU.Manual &&
+            _menus.TryGetValue(EN_MENU.Manual, out var menu) && menu is CMenuManual { IsControllerAxesBusy: true };
+
         private bool CanAccessMenu(EN_MENU menu)
         {
+            if (IsControllerNavigationLocked(menu))
+                return false;
             if (_operationMode == EN_SYSTEM_MODE.Auto)
                 return IsAutoMenu(menu);
             return _pmLockStatus.IsLocked || _autoCycleState == EN_AUTO_CYCLE_STATE.Ready || IsAutoMenu(menu);
@@ -3044,6 +3062,7 @@ namespace Drilling.UI
                 !TryGetManualOperationBlocker(out _);
             var manual = menus.OfType<CMenuManual>().Single();
             manual.OperationAllowed = operation => !_preparingAutoTasks && CheckHeavyAlarmForOperation(operation);
+            manual.ControllerAxesBusyChanged += ApplyMenuAccessForOperationMode;
             manual.ConfigureAutomationStatusReader(mainStatus.ReadAutomationControllerStatusSnapshot);
             manual.MotionAuxZeroAllowed = () => _operationMode == EN_SYSTEM_MODE.Manual && !_pmLockStatus.IsLocked
                 && !TryGetManualOperationBlocker(out _);

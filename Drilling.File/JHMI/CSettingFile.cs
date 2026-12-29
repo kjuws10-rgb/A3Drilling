@@ -378,6 +378,10 @@ public sealed partial class CSettingFile(string configRoot) : CSettingFileBase
 
     private static IEnumerable<ST_SETTING_FORM_ITEM> CreateScannerFormItems()
     {
+        yield return new("OPTION", "SCANNER", CSettingManager.MofShotDirectionKey, "MOF Shot Direction",
+            EN_RECIPE_DATA_TYPE.Int, "", true, true,
+            CSettingManager.DefaultMofShotDirection.ToString(CultureInfo.InvariantCulture), 0, 2,
+            "0 = 스캐너별 오름차순 / 1 = 설계기준 - -> + / 2 = 설계기준 + -> -", 83);
         yield return new("OPTION", "SCANNER", CSettingManager.MofZeroToleranceKey, "MOF Zero Tolerance",
             EN_RECIPE_DATA_TYPE.Int, "count", true, true,
             CSettingManager.DefaultMofZeroTolerance.ToString(CultureInfo.InvariantCulture), 0, CSettingManager.MaxMofZeroTolerance,

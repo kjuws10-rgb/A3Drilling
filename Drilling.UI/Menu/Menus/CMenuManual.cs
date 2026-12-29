@@ -138,7 +138,9 @@
         public bool IsManualStageMovePending => _manualStageMoveOperation?.CanStop == true;
         public bool IsManualAlignPending => _mofAlign?.IsPending == true;
         internal void FinishManualAlignOnExit() => _mofAlign?.FinishOnExit();
-        public bool HasActiveOperation => IsMotionAuxZeroBusy || IsManualStageMovePending || IsManualAlignPending
+        internal bool IsControllerAxesBusy => _controllerAxisBusy.Count != 0;
+        internal event Action? ControllerAxesBusyChanged;
+        public bool HasActiveOperation => IsControllerAxesBusy || IsMotionAuxZeroBusy || IsManualStageMovePending || IsManualAlignPending
             || _mofRun?.IsBusy == true
             || _powerMeasurePanel?.IsRunning == true
             || _isVisionProtocolBusy
@@ -219,7 +221,7 @@
             SelectHeadCommand = new CButtonCommand(ToggleManualHead, parameter => !IsMotionAuxZeroBusy && _powerMeasurePanel?.IsRunning != true && _mofRun?.IsBusy != true && selectHeadCommand.CanExecute(parameter));
             SelectManualHeadsCommand = new CButtonCommand(SelectManualHeads, _ => !IsMotionAuxZeroBusy && _powerMeasurePanel?.IsRunning != true && _mofRun?.IsBusy != true && selectHeadCommand.CanExecute(null));
             selectHeadCommand.CanExecuteChanged += (_, _) => SelectManualHeadsCommand.NotifyCanExecuteChanged();
-            SelectManualControlTabCommand = new CButtonCommand(SelectManualControlTab, _ => !IsMotionAuxZeroBusy);
+            SelectManualControlTabCommand = new CButtonCommand(SelectManualControlTab, _ => !IsMotionAuxZeroBusy && !IsControllerAxesBusy);
             async void SelectSettingCallback(object? parameter)
             {
                 await SelectSetting(parameter);
@@ -377,13 +379,13 @@
             bool CanRunControllerAxes(object? parameter) =>
                 parameter is ST_MANUAL_HEAD_GROUP group && !_controllerAxisBusy.Contains(group.AutomationNo);
             EnableAutomationControllerAxesCommand = new CButtonCommand(
-                async parameter => await RunControllerAxes(parameter, enableOnly: true), CanRunControllerAxes);
+                async parameter => await RunControllerAxes(parameter, EnableAutomationControllerAxes), CanRunControllerAxes);
             HomeAutomationControllerAxesCommand = new CButtonCommand(
-                async parameter => await RunControllerAxes(parameter, enableOnly: false), CanRunControllerAxes);
+                async parameter => await RunControllerAxes(parameter, HomeAutomationControllerAxes), CanRunControllerAxes);
             async void DisableControllerMofCallback(object? parameter) => await DisableControllerMof(parameter);
             DisableControllerMofCommand = new CButtonCommand(DisableControllerMofCallback);
             ShowResetSequenceCommand = new CButtonCommand(ShowResetSequenceDialog);
-            SelectManualWorkspaceCommand = new CButtonCommand(SelectManualWorkspace, _ => !IsMotionAuxZeroBusy);
+            SelectManualWorkspaceCommand = new CButtonCommand(SelectManualWorkspace, _ => !IsMotionAuxZeroBusy && !IsControllerAxesBusy);
             SelectStageAxisCommand = new CButtonCommand(SelectStageAxis);
             StageAbsMoveCommand = new CButtonCommand(StageAbsMove);
             StageRelMoveCommand = new CButtonCommand(StageRelMove);
@@ -2629,25 +2631,38 @@
             return targets;
         }
 
-        private async Task RunControllerAxes(object? parameter, bool enableOnly)
+        private async Task RunControllerAxes(object? parameter, Func<ST_MANUAL_HEAD_GROUP, CancellationToken, Task> run)
         {
-            if (parameter is not ST_MANUAL_HEAD_GROUP group || !_controllerAxisBusy.Add(group.AutomationNo))
+            var token = _menuLifetimeCancellation.Token;
+            if (token.IsCancellationRequested || parameter is not ST_MANUAL_HEAD_GROUP group ||
+                !_controllerAxisBusy.Add(group.AutomationNo))
                 return;
+
             try
             {
-                EnableAutomationControllerAxesCommand.NotifyCanExecuteChanged();
-                HomeAutomationControllerAxesCommand.NotifyCanExecuteChanged();
-                if (enableOnly)
-                    await EnableAutomationControllerAxes(group, _menuLifetimeCancellation.Token);
-                else
-                    await HomeAutomationControllerAxes(group);
+                RefreshControllerCommands();
+                await run(group, token);
+            }
+            catch (OperationCanceledException)
+            {
+                // 메뉴 종료로 취소된 경우에는 후속 안내를 생략한다. 이미 전송한 동작은 정지하지 않는다.
+                if (!token.IsCancellationRequested)
+                    _setStatusMessage($"{group.Title} 동작 확인이 취소되었습니다. 축 상태를 확인해 주세요.");
             }
             finally
             {
                 _controllerAxisBusy.Remove(group.AutomationNo);
-                EnableAutomationControllerAxesCommand.NotifyCanExecuteChanged();
-                HomeAutomationControllerAxesCommand.NotifyCanExecuteChanged();
+                RefreshControllerCommands();
             }
+        }
+
+        private void RefreshControllerCommands()
+        {
+            EnableAutomationControllerAxesCommand.NotifyCanExecuteChanged();
+            HomeAutomationControllerAxesCommand.NotifyCanExecuteChanged();
+            SelectManualControlTabCommand.NotifyCanExecuteChanged();
+            SelectManualWorkspaceCommand.NotifyCanExecuteChanged();
+            ControllerAxesBusyChanged?.Invoke();
         }
 
         private async Task EnableAutomationControllerAxes(ST_MANUAL_HEAD_GROUP group, CancellationToken token)
@@ -2692,6 +2707,7 @@
                 // 먼저 전체 Task를 확인하고 실제 RUN 직전에도 컨트롤러에서 대기 상태를 재검사한다.
                 foreach (var task in tasks)
                 {
+                    token.ThrowIfCancellationRequested();
                     await automation.EnsureTaskCanStart(task.TaskNo, controller, token);
                 }
 
@@ -2699,10 +2715,13 @@
                 {
                     if (!CanContinue()) return;
                     var saved = SaveControllerAxisScript(group, task, enableOnly: true, token);
+                    token.ThrowIfCancellationRequested();
                     var upload = await automation.UploadScript(saved.FilePath, saved.FileName, controller, token);
+                    token.ThrowIfCancellationRequested();
                     EnsureAutomationResponse(upload, $"{command} upload T{task.TaskNo}");
                     if (!CanContinue()) return;
                     var response = await automation.RunEnableScriptIfIdle(saved.FileName, task.TaskNo, controller, task.AxisReferences, token);
+                    token.ThrowIfCancellationRequested();
                     EnsureAutomationResponse(response, $"{command} run T{task.TaskNo}");
                     started.Add(task.TaskNo);
                     // Enable은 첫 조회 전에 완료될 수 있다. Task 완료 후 실제 축별 Able/Fault를 별도로 확인한다.
@@ -2713,6 +2732,7 @@
 
                 await WaitAxesReady(new(group.Title, controller, false), axes, status => status.Able && !status.HasError,
                     "ALL ENABLE", ResetSequenceEnableTimeout, token);
+                token.ThrowIfCancellationRequested();
                 foreach (var axis in axes)
                     automation.StatusSnapshots.InvalidateAxis(axis.AxisReference, controller, axis.AioNo, axis.ReadExtendedStatus);
                 _lastResult = $"Completed {axes.Count} axes";
@@ -2751,13 +2771,8 @@
             return script.Save(token);
         }
 
-        private async Task HomeAutomationControllerAxes(object? parameter, CancellationToken cancellationToken = default)
+        private async Task HomeAutomationControllerAxes(ST_MANUAL_HEAD_GROUP group, CancellationToken cancellationToken)
         {
-            if (parameter is not ST_MANUAL_HEAD_GROUP group)
-            {
-                return;
-            }
-
             var commandName = $"CONTROLLER_{group.AutomationNo + 1}_ALL_HOME";
             if (TryBlockManualAutomationCommand(commandName))
             {
@@ -2815,7 +2830,7 @@
                 return;
             }
 
-            CancelStatusPolling();
+            cancellationToken.ThrowIfCancellationRequested();
             _lastCommand = commandName;
             _lastResult = "Building";
             RefreshCommandStateRows();
@@ -2825,42 +2840,33 @@
                 var runItems = new List<ST_CONTROLLER_HOME_RUN>(homeTasks.Count);
                 foreach (var homeTask in homeTasks)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var savedScript = SaveControllerAxisScript(group, homeTask, enableOnly: false, cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
                     var uploadResponse = await _manager.automation.UploadScript(savedScript.FilePath, savedScript.FileName, group.AutomationNo, cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
                     EnsureAutomationResponse(uploadResponse, $"{commandName} upload T{homeTask.TaskNo}");
                     var runResponse = await _manager.automation.RunScript(savedScript.FileName, homeTask.TaskNo, group.AutomationNo, cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
                     EnsureAutomationResponse(runResponse, $"{commandName} run T{homeTask.TaskNo}");
                     runItems.Add(new ST_CONTROLLER_HOME_RUN(homeTask.TaskNo, savedScript.FileName, runResponse));
                 }
 
                 _lastResult = $"Running {runItems.Count} task(s)";
                 _setStatusMessage($"{group.Title} all home scripts uploaded and started: {FormatControllerHomeRunSummary(runItems)}");
-                var statusCancellation = CreateStatusPollingCancellation(cancellationToken);
-                var statusToken = statusCancellation.Token;
-                try
+                // 컨트롤러마다 완료를 따로 확인한다. 다른 명령의 상태 조회 취소와 공유하지 않는다.
+                foreach (var runItem in runItems)
                 {
-                    foreach (var runItem in runItems)
-                    {
-                        await WaitManualTaskCompleted(runItem.InitialResponse, requireExecutionStart: !_manager.automation.IsSimul(group.AutomationNo), automationNo: group.AutomationNo, taskNo: runItem.TaskNo, cancellationToken: statusToken);
-                    }
-
-                    statusToken.ThrowIfCancellationRequested();
+                    await WaitManualTaskCompleted(runItem.InitialResponse, requireExecutionStart: !_manager.automation.IsSimul(group.AutomationNo),
+                        automationNo: group.AutomationNo, taskNo: runItem.TaskNo, cancellationToken: cancellationToken);
                 }
-                finally
-                {
-                    ReleaseStatusPollingCancellation(statusCancellation);
-                }
+                cancellationToken.ThrowIfCancellationRequested();
 
                 _lastResult = $"Completed {runItems.Count} task(s)";
                 _setStatusMessage($"{group.Title} all home completed: {FormatControllerHomeRunSummary(runItems)}");
                 RefreshCommandStateRows();
                 _refreshShellStatus();
                 await _refreshCurrentScreen();
-            }
-            catch (OperationCanceledException)
-            {
-            // 화면을 벗어나면 완료 상태 조회와 후속 팝업만 중단한다.
-            // 이미 Automation1에 전달된 실제 Home 스크립트는 별도의 정지 명령 없이 계속된다.
             }
             catch (Exception exception)when (exception is InvalidDataException or InvalidOperationException or IOException or TimeoutException or KeyNotFoundException)
             {
@@ -6433,6 +6439,7 @@
 
         private void SelectManualControlTab(object? parameter)
         {
+            if (IsControllerAxesBusy) return;
             var tab = parameter?.ToString()?.Trim().ToUpperInvariant();
             if (tab is not ("CONTROLLER" or "MOTION" or "SCAN" or "POWERMEASURE" or "MOF") || tab == _manualControlTab)
                 return;
@@ -6628,6 +6635,7 @@
 
         private void SelectManualWorkspace(object? parameter)
         {
+            if (IsControllerAxesBusy) return;
             var workspace = parameter?.ToString()?.ToUpperInvariant();
             if (workspace is not ("SCANNER" or "STAGE_VISION"))
                 return;

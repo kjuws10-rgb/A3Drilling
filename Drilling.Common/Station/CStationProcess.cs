@@ -1711,9 +1711,7 @@
             var inputs = indexed is null ? parameters : sourceParameters;
             // @보호 [수동MOF] 시작검증 - APPLY 이후 Head 선택이나 Recipe가 바뀔 수 있어 현재 가공 범위로 다시 배정한다. AUTO는 Shift가 0이다.
             var hasShift = ReadDoubleAny(parameters, 0, "SHIFT_OFFSET_X") != 0 || ReadDoubleAny(parameters, 0, "SHIFT_OFFSET_Y") != 0;
-            var coordinatePlan = manualHeads is not null || hasShift
-                ? CShotCoordinatePlanBuilder.BuildManualMof(inputs, manualHeads)
-                : CShotCoordinatePlanBuilder.Build(inputs);
+            var coordinatePlan = CShotCoordinatePlanBuilder.BuildForMof(inputs, manualHeads is not null || hasShift, manualHeads);
             // @좌표 [0선방어] 현재 요청의 Chess 필터 전 원본만 전달한다. 수동 Shift 계획은 재사용하지 않는다.
             if (manualHeads is null && !hasShift)
                 capture?.Invoke(new CDoReadyCoordinates(parameters, coordinatePlan));

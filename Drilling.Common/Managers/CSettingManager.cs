@@ -15,6 +15,8 @@ namespace Drilling.Common.Managers
 
     public sealed class CSettingManager(CSettingFileBase settingFile, CInterfaceFileBase interfaceFile, CInterfaceManager interfaceManager)
     {
+        public const string MofShotDirectionKey = "MOF_SHOT_DIRECTION";
+        public const int DefaultMofShotDirection = 1;
         public const string MofZeroToleranceKey = "MOF_ZERO_TOLERANCE_COUNT";
         public const int DefaultMofZeroTolerance = 5;
         public const int MaxMofZeroTolerance = CProcessMofZeroOperation.MaximumToleranceCounts;
@@ -109,6 +111,17 @@ namespace Drilling.Common.Managers
                 // 단일 항목 변경 시 캐시의 다른 설정값을 파일에 덮어쓰지 않는다.
                 SaveSection(section, [target with { Value = value }], cancellationToken);
             }
+        }
+
+        public static int ReadMofShotDirection(IReadOnlyDictionary<string, string> parameters)
+            => parameters.TryGetValue(MofShotDirectionKey, out var value) ? ParseMofShotDirection(value) : DefaultMofShotDirection;
+
+        private static int ParseMofShotDirection(string? value)
+        {
+            if (value is null) return DefaultMofShotDirection;
+            if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var direction) || direction is < 0 or > 2)
+                throw new InvalidDataException("Setting > Scanner > MOF Shot Direction은 0, 1, 2 중 하나로 설정하세요.");
+            return direction;
         }
 
         public int GetMofZeroTolerance(CancellationToken token = default)
@@ -302,6 +315,7 @@ namespace Drilling.Common.Managers
                         ? p with { Value = value } : p).ToArray();
                     _ = CDistortionMode.Read(merged);
                     _ = ReadMofZeroTolerance(merged);
+                    _ = ParseMofShotDirection(merged.SingleOrDefault(p => p.Key.Equals(MofShotDirectionKey, StringComparison.OrdinalIgnoreCase))?.Value);
                     var shiftRange = merged.FirstOrDefault(p => p.Key.Equals(ManualMofShiftOffsetRangeKey, StringComparison.OrdinalIgnoreCase));
                     if (shiftRange is not null && !CManualMofShiftOffset.TryParseRange(shiftRange.Value, out _))
                         throw new InvalidDataException(CManualMofShiftOffset.InvalidRangeMessage);
